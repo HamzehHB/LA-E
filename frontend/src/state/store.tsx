@@ -1,10 +1,18 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { AppState, ConfigResourceState, CurrentRunView } from "../contracts/ui";
+import type {
+  AppState,
+  ConfigResourceState,
+  CurrentRunView,
+  DomainTruncationRange,
+  LocalHistoryTruncationNotice,
+  TruncationSequenceDomain,
+} from "../contracts/ui";
 import type {
   FolderPurpose,
   PendingSyncApprovalInfo,
   RunEvent,
   TranslateResponse,
+  TransportErrorEvent,
   VaultChangeDiff,
   VaultSyncStatusResponse,
 } from "../contracts/transport";
@@ -41,6 +49,8 @@ const initialState: AppState = {
   resources: initialResources(),
   run: { ...FIXTURE_RUN },
   runEvents: [],
+  transportEviction: null,
+  localHistoryTruncation: null,
   recentAudits: [...FIXTURE_AUDITS],
   recentStaging: [...FIXTURE_STAGING],
   composerOpen: false,
@@ -126,6 +136,8 @@ interface Store {
   dismissLiveError: () => void;
   /** Apply a stream event to update store state and lifecycle. */
   applyEvent: (event: RunEvent) => void;
+  /** Report a transport-level SSE error without injecting it into RunEvent reducers. */
+  reportTransportError: (err: TransportErrorEvent) => void;
   actionInFlight: boolean;
   /** Pending live payloads surfaced from the SSE stream. */
   liveApproval: {
@@ -154,7 +166,566 @@ const Ctx = StoreContext;
 
 const THEME_KEY = "lae-theme";
 const WELCOME_KEY = "lae-welcomed";
-const MAX_RUN_EVENTS = 200;
+export const MAX_RUN_EVENTS = 200;
+/**
+ * Explicit bounded capacity for per-Run deduplication identity records:
+ * 2x MAX_RUN_EVENTS (400 records) covers the active 200-event retained history
+ * plus one full 200-event rolling reconnect/replay window in O(1) amortized lookups
+ * and strictly bounded memory per Run.
+ */
+export const MAX_DEDUP_RECORDS = MAX_RUN_EVENTS * 2;
+
+/**
+ * Explicit transport-only delivery metadata excluded from logical event identity.
+ * All other payload fields (including `seq`, `run_seq`, unknown future fields,
+ * and nested structures) participate in canonical identity comparison.
+ */
+export const TRANSPORT_ONLY_EVENT_KEYS: readonly string[] = Object.freeze(["replayed"]);
+const TRANSPORT_ONLY_KEY_SET: ReadonlySet<string> = new Set(TRANSPORT_ONLY_EVENT_KEYS);
+
+function isPositiveIntSeq(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v > 0;
+}
+
+function canonicalSerializeValue(
+  val: unknown,
+  ancestors: WeakSet<object>,
+  excludeKeys?: ReadonlySet<string>,
+): string {
+  if (val === null) return "null";
+  if (val === undefined) return "undef";
+  const t = typeof val;
+  if (t === "boolean") return val ? "bool:true" : "bool:false";
+  if (t === "number") {
+    const n = val as number;
+    if (Number.isNaN(n)) return "num:NaN";
+    if (n === Infinity) return "num:Infinity";
+    if (n === -Infinity) return "num:-Infinity";
+    if (Object.is(n, -0)) return "num:-0";
+    return `num:${String(n)}`;
+  }
+  if (t === "bigint") return `bigint:${(val as bigint).toString()}`;
+  if (t === "string") return `str:${JSON.stringify(val)}`;
+  if (t === "symbol") return `sym:${JSON.stringify(String(val))}`;
+  if (t === "function") return `fn:${JSON.stringify((val as (...args: unknown[]) => unknown).name || "")}`;
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return `date:${Number.isNaN(ms) ? "Invalid" : val.toISOString()}`;
+  }
+  if (val instanceof RegExp) {
+    return `regexp:${JSON.stringify(val.toString())}`;
+  }
+  const obj = val as object;
+  if (ancestors.has(obj)) return "cycle";
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(val)) {
+      const parts: string[] = [];
+      for (let i = 0; i < val.length; i++) {
+        parts.push(
+          Object.prototype.hasOwnProperty.call(val, i)
+            ? canonicalSerializeValue(val[i], ancestors)
+            : "hole",
+        );
+      }
+      return `arr:[${parts.join(",")}]`;
+    }
+    const rec = val as Record<string, unknown>;
+    const keys = Object.keys(rec)
+      .filter((k) => !excludeKeys?.has(k))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const entries = keys.map(
+      (k) => `${JSON.stringify(k)}:${canonicalSerializeValue(rec[k], ancestors)}`,
+    );
+    return `obj:{${entries.join(",")}}`;
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+/**
+ * Lossless canonical representation of the complete logical event payload.
+ * Preserves all known fields (`strategy`, `unit_count`, `unit_ids`, `error_code`, etc.),
+ * nested objects/arrays, array order, explicit `null` vs `undefined` vs missing keys,
+ * and unknown future fields, normalizing only object key order and excluding
+ * `replayed` transport-delivery metadata at the top level.
+ */
+export function canonicalizeEventPayload(event: RunEvent): string {
+  return canonicalSerializeValue(event, new WeakSet<object>(), TRANSPORT_ONLY_KEY_SET);
+}
+
+/**
+ * Compute domain-separated logical event identity keys when sequence metadata is available.
+ * Keeps `seq` and `run_seq` strictly separated and uses the complete canonical payload
+ * so distinct payloads sharing a sequence number are never collapsed as duplicates.
+ * Unsequenced mock events return [] and are never merged.
+ */
+export function runEventLogicalKeys(event: RunEvent, runId: string): string[] {
+  const keys: string[] = [];
+  const canonical = canonicalizeEventPayload(event);
+  if (isPositiveIntSeq(event.seq)) {
+    keys.push(`seq:${event.seq}:${canonical}`);
+  }
+  if (isPositiveIntSeq(event.run_seq) && runId) {
+    keys.push(`run_seq:${runId}:${event.run_seq}:${canonical}`);
+  }
+  return keys;
+}
+
+export type DedupUncertaintyReason = "expired_sequence_range" | "watermark_history_lost";
+
+export interface DedupEvaluationResult {
+  status: "duplicate" | "unique" | "unclassified_after_expiry";
+  expiredCount: number;
+  dedupWindowExpired: boolean;
+  watermarkHistoryLost: boolean;
+  uncertaintyReason?: DedupUncertaintyReason;
+}
+
+export interface BoundedEventDeduplicator {
+  readonly maxRecords: number;
+  readonly size: number;
+  /** Count of live index keys in the global `seq` index Map (`<= maxRecords`). */
+  readonly seqIndexSize: number;
+  /** Count of live index keys in the per-Run `run_seq` index Map (`<= maxRecords`). */
+  readonly runSeqIndexSize: number;
+  /** Combined count of live index entries across both sequence-domain index Maps (`seqIndexSize + runSeqIndexSize`, bounded `<= 2 * maxRecords`). */
+  readonly indexSize: number;
+  readonly expiredCount: number;
+  /** Maximum number of per-Run `run_seq` expiration watermarks retained concurrently. */
+  readonly maxRunWatermarks: number;
+  /** Count of currently retained per-Run `run_seq` expiration watermarks (`<= maxRunWatermarks`). */
+  readonly runWatermarkCount: number;
+  /** True once any per-Run `run_seq` watermark has been evicted due to capacity in the current lifecycle. */
+  readonly watermarkHistoryLost: boolean;
+  /** Cumulative count of evicted per-Run `run_seq` watermarks in the current lifecycle. */
+  readonly evictedRunWatermarkCount: number;
+  evaluateAndRecord(event: RunEvent, runId: string): DedupEvaluationResult;
+  reset(): void;
+}
+
+interface StoredDedupRecord {
+  seq?: number;
+  runSeq?: number;
+  runId?: string;
+  seqKey?: string;
+  runSeqKey?: string;
+  canonicalPayload: string;
+}
+
+interface RunWatermarkEntry {
+  maxExpiredRunSeq: number;
+  /** True iff no watermark eviction had occurred before this Run's watermark was first inserted and it has never been evicted. */
+  complete: boolean;
+}
+
+/**
+ * Create a count-bounded FIFO event deduplicator with domain-separated indices.
+ *
+ * Memory-bound and fail-closed eviction guarantees:
+ * - Stored records are strictly count-bounded at `maxRecords` (`size <= maxRecords`).
+ * - Each sequence-domain index Map is bounded by retained records (`seqIndexSize <= size <= maxRecords`,
+ *   `runSeqIndexSize <= size <= maxRecords`), so combined `indexSize = seqIndexSize + runSeqIndexSize`
+ *   never exceeds `2 * maxRecords`, and FIFO eviction removes corresponding entries from both Maps.
+ * - Per-Run `run_seq` expiration watermarks are scoped by `run_id` and count-bounded at `maxRunWatermarks`
+ *   (defaulting to `maxRecords`). Once any Run's watermark is evicted, `watermarkHistoryLost` becomes true
+ *   for the current deduplicator lifecycle until explicit `reset()`.
+ * - Runs whose `complete` watermark remains continuously retained preserve exact per-Run `run_seq` bounds
+ *   without cross-Run numeric contamination; any `run_seq` event whose `run_id` lacks a continuously
+ *   retained complete watermark after eviction (including evicted Runs or new Runs on an un-reset reusable
+ *   instance) fails closed to `unclassified_after_expiry` (`uncertaintyReason: "watermark_history_lost"`)
+ *   rather than `unique`, while global `seq` remains independent.
+ * - Because individual canonicalized event payloads vary in serialized length, this guarantees a strict
+ *   record, index, and watermark count bound rather than a strict byte-level memory bound.
+ */
+export function createBoundedEventDeduplicator(
+  maxRecords = MAX_DEDUP_RECORDS,
+  maxRunWatermarks?: number,
+): BoundedEventDeduplicator {
+  const cap = Math.max(1, Math.floor(maxRecords));
+  const watermarkCap =
+    maxRunWatermarks === undefined ? cap : Math.max(1, Math.floor(maxRunWatermarks));
+  const records: StoredDedupRecord[] = [];
+  const bySeqKey = new Map<string, Set<string>>();
+  const byRunSeqKey = new Map<string, Set<string>>();
+  let expiredCount = 0;
+  let maxExpiredSeq: number | undefined;
+  const maxExpiredRunSeqByRun = new Map<string, RunWatermarkEntry>();
+  let runSeqWatermarkHistoryLost = false;
+  let evictedRunWatermarkCount = 0;
+
+  const addIndex = (map: Map<string, Set<string>>, key: string, payload: string) => {
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = new Set<string>();
+      map.set(key, bucket);
+    }
+    bucket.add(payload);
+  };
+
+  const removeIndex = (map: Map<string, Set<string>>, key: string, payload: string) => {
+    const bucket = map.get(key);
+    if (!bucket) return;
+    bucket.delete(payload);
+    if (bucket.size === 0) {
+      map.delete(key);
+    }
+  };
+
+  const evictOldestIfNeeded = () => {
+    while (records.length >= cap) {
+      const oldest = records.shift();
+      if (!oldest) break;
+      if (oldest.seqKey) removeIndex(bySeqKey, oldest.seqKey, oldest.canonicalPayload);
+      if (oldest.runSeqKey) removeIndex(byRunSeqKey, oldest.runSeqKey, oldest.canonicalPayload);
+      expiredCount += 1;
+      if (oldest.seq !== undefined) {
+        maxExpiredSeq = maxExpiredSeq === undefined ? oldest.seq : Math.max(maxExpiredSeq, oldest.seq);
+      }
+      if (oldest.runSeq !== undefined && oldest.runId) {
+        const prevEntry = maxExpiredRunSeqByRun.get(oldest.runId);
+        if (prevEntry !== undefined) {
+          prevEntry.maxExpiredRunSeq = Math.max(prevEntry.maxExpiredRunSeq, oldest.runSeq);
+        } else {
+          const hadPriorHistoryLoss = runSeqWatermarkHistoryLost;
+          if (maxExpiredRunSeqByRun.size >= watermarkCap) {
+            const oldestRunKey = maxExpiredRunSeqByRun.keys().next().value;
+            if (oldestRunKey !== undefined) {
+              maxExpiredRunSeqByRun.delete(oldestRunKey);
+              runSeqWatermarkHistoryLost = true;
+              evictedRunWatermarkCount += 1;
+            }
+          }
+          maxExpiredRunSeqByRun.set(oldest.runId, {
+            maxExpiredRunSeq: oldest.runSeq,
+            complete: !hadPriorHistoryLoss,
+          });
+        }
+      }
+    }
+  };
+
+  return {
+    get maxRecords() {
+      return cap;
+    },
+    get size() {
+      return records.length;
+    },
+    get seqIndexSize() {
+      return bySeqKey.size;
+    },
+    get runSeqIndexSize() {
+      return byRunSeqKey.size;
+    },
+    get indexSize() {
+      return bySeqKey.size + byRunSeqKey.size;
+    },
+    get expiredCount() {
+      return expiredCount;
+    },
+    get maxRunWatermarks() {
+      return watermarkCap;
+    },
+    get runWatermarkCount() {
+      return maxExpiredRunSeqByRun.size;
+    },
+    get watermarkHistoryLost() {
+      return runSeqWatermarkHistoryLost;
+    },
+    get evictedRunWatermarkCount() {
+      return evictedRunWatermarkCount;
+    },
+    evaluateAndRecord(event: RunEvent, runId: string): DedupEvaluationResult {
+      const hasGlobalSeq = isPositiveIntSeq(event.seq);
+      const hasRunSeq = isPositiveIntSeq(event.run_seq) && Boolean(runId);
+
+      // Never deduplicate unsequenced events via fabricated identities.
+      if (!hasGlobalSeq && !hasRunSeq) {
+        return {
+          status: "unique",
+          expiredCount,
+          dedupWindowExpired: expiredCount > 0,
+          watermarkHistoryLost: runSeqWatermarkHistoryLost,
+        };
+      }
+
+      const canonicalPayload = canonicalizeEventPayload(event);
+      const seqKey = hasGlobalSeq ? `seq:${event.seq}` : undefined;
+      const runSeqKey = hasRunSeq ? `run_seq:${runId}:${event.run_seq}` : undefined;
+
+      const matchedSeq = seqKey ? Boolean(bySeqKey.get(seqKey)?.has(canonicalPayload)) : false;
+      const matchedRunSeq = runSeqKey
+        ? Boolean(byRunSeqKey.get(runSeqKey)?.has(canonicalPayload))
+        : false;
+      if (matchedSeq || matchedRunSeq) {
+        return {
+          status: "duplicate",
+          expiredCount,
+          dedupWindowExpired: expiredCount > 0,
+          watermarkHistoryLost: runSeqWatermarkHistoryLost,
+        };
+      }
+
+      // Detect whether this sequence falls inside an already-expired range in its own domain,
+      // or whether bounded per-Run watermark history was lost so uniqueness can no longer be proved.
+      const fallsInExpiredSeq =
+        hasGlobalSeq && maxExpiredSeq !== undefined && event.seq! <= maxExpiredSeq;
+      const runWatermarkEntry = hasRunSeq ? maxExpiredRunSeqByRun.get(runId) : undefined;
+      const fallsInExpiredRunSeq =
+        hasRunSeq &&
+        runWatermarkEntry !== undefined &&
+        event.run_seq! <= runWatermarkEntry.maxExpiredRunSeq;
+      const runSeqHistoryUncertain =
+        hasRunSeq &&
+        runSeqWatermarkHistoryLost &&
+        (runWatermarkEntry === undefined || !runWatermarkEntry.complete);
+      const fallsInExpiredRange = expiredCount > 0 && (fallsInExpiredSeq || fallsInExpiredRunSeq);
+      const isUnclassified = fallsInExpiredRange || runSeqHistoryUncertain;
+      const uncertaintyReason: DedupUncertaintyReason | undefined = fallsInExpiredRange
+        ? "expired_sequence_range"
+        : runSeqHistoryUncertain
+          ? "watermark_history_lost"
+          : undefined;
+
+      evictOldestIfNeeded();
+
+      const rec: StoredDedupRecord = {
+        seq: isPositiveIntSeq(event.seq) ? event.seq : undefined,
+        runSeq: hasRunSeq && isPositiveIntSeq(event.run_seq) ? event.run_seq : undefined,
+        runId: hasRunSeq ? runId : undefined,
+        seqKey,
+        runSeqKey,
+        canonicalPayload,
+      };
+      records.push(rec);
+      if (seqKey) addIndex(bySeqKey, seqKey, canonicalPayload);
+      if (runSeqKey) addIndex(byRunSeqKey, runSeqKey, canonicalPayload);
+
+      return {
+        status: isUnclassified ? "unclassified_after_expiry" : "unique",
+        expiredCount,
+        dedupWindowExpired: expiredCount > 0,
+        watermarkHistoryLost: runSeqWatermarkHistoryLost,
+        ...(uncertaintyReason ? { uncertaintyReason } : {}),
+      };
+    },
+    reset() {
+      records.length = 0;
+      bySeqKey.clear();
+      byRunSeqKey.clear();
+      expiredCount = 0;
+      maxExpiredSeq = undefined;
+      maxExpiredRunSeqByRun.clear();
+      runSeqWatermarkHistoryLost = false;
+      evictedRunWatermarkCount = 0;
+    },
+  };
+}
+
+export interface RetentionAppendResult {
+  events: RunEvent[];
+  localHistoryTruncation: LocalHistoryTruncationNotice | null;
+  wasDuplicate: boolean;
+}
+
+/**
+ * Append a run-scoped event to bounded frontend history with explicit
+ * sequence-domain-separated truncation accounting and bounded duplicate recognition.
+ */
+export function appendRunEventWithRetention(
+  currentEvents: readonly RunEvent[],
+  event: RunEvent,
+  runId: string,
+  prevTruncation: LocalHistoryTruncationNotice | null | undefined,
+  deduplicator?: BoundedEventDeduplicator,
+  limit = MAX_RUN_EVENTS,
+  preEvaluatedDedup?: DedupEvaluationResult,
+): RetentionAppendResult {
+  const sameRunPrev =
+    prevTruncation && prevTruncation.runId === runId ? prevTruncation : null;
+
+  const dedupRes =
+    preEvaluatedDedup ?? (deduplicator ? deduplicator.evaluateAndRecord(event, runId) : undefined);
+
+  if (dedupRes?.status === "duplicate") {
+    return {
+      events: [...currentEvents],
+      localHistoryTruncation: sameRunPrev,
+      wasDuplicate: true,
+    };
+  }
+
+  let dropped: RunEvent[] = [];
+  let retained: RunEvent[];
+  if (currentEvents.length < limit) {
+    retained = [...currentEvents, event];
+  } else {
+    const dropCount = currentEvents.length - limit + 1;
+    dropped = currentEvents.slice(0, dropCount);
+    retained = [...currentEvents.slice(dropCount), event];
+  }
+
+  const newDroppedCount = (sameRunPrev?.droppedCount ?? 0) + dropped.length;
+  const expiredDetected = Boolean(
+    sameRunPrev?.dedupIdentityExpired ||
+      dedupRes?.dedupWindowExpired ||
+      dedupRes?.status === "unclassified_after_expiry",
+  );
+  const unclassifiedIncrement = dedupRes?.status === "unclassified_after_expiry" ? 1 : 0;
+
+  if (newDroppedCount === 0 && !sameRunPrev && unclassifiedIncrement === 0) {
+    return {
+      events: retained,
+      localHistoryTruncation: null,
+      wasDuplicate: false,
+    };
+  }
+
+  // Strictly separated Global `seq` domain bounds (never combined with `run_seq`)
+  const prevHadSeqRange = Boolean(sameRunPrev?.seqRange);
+  const prevDroppedHadConsistentSeq =
+    sameRunPrev && sameRunPrev.droppedCount > 0 ? prevHadSeqRange : true;
+  const newDroppedAllHaveSeq = dropped.every((d) => isPositiveIntSeq(d.seq));
+  const retainedAllHaveSeq = retained.every((r) => isPositiveIntSeq(r.seq));
+  const anySeqSeen =
+    prevHadSeqRange ||
+    dropped.some((d) => isPositiveIntSeq(d.seq)) ||
+    retained.some((r) => isPositiveIntSeq(r.seq));
+
+  let seqRange: DomainTruncationRange | undefined;
+  if (
+    newDroppedCount > 0 &&
+    prevDroppedHadConsistentSeq &&
+    newDroppedAllHaveSeq &&
+    retainedAllHaveSeq
+  ) {
+    const droppedSeqs: number[] = [];
+    if (sameRunPrev?.seqRange) {
+      droppedSeqs.push(sameRunPrev.seqRange.minDropped, sameRunPrev.seqRange.maxDropped);
+    }
+    for (const d of dropped) {
+      droppedSeqs.push(d.seq!);
+    }
+    const retainedSeqs = retained.map((r) => r.seq!);
+    seqRange = {
+      minDropped: Math.min(...droppedSeqs),
+      maxDropped: Math.max(...droppedSeqs),
+      ...(retainedSeqs.length > 0 ? { minRetained: Math.min(...retainedSeqs) } : {}),
+    };
+  }
+
+  // Strictly separated Per-Run `run_seq` domain bounds
+  // Suppressed when `run_seq` spans multiple distinct Query Units OR mixes known
+  // Query Unit attribution with missing/empty `query_unit_id` values.
+  let sawUnattributedRunSeq = Boolean(sameRunPrev?.runSeqSawUnattributed);
+  const distinctRunSeqUnits = new Set<string>();
+  if (sameRunPrev?.runSeqUnitId) {
+    distinctRunSeqUnits.add(sameRunPrev.runSeqUnitId);
+  }
+  for (const e of [...dropped, ...retained]) {
+    if (!isPositiveIntSeq(e.run_seq)) continue;
+    const uid = typeof e.query_unit_id === "string" ? e.query_unit_id.trim() : "";
+    if (uid) {
+      distinctRunSeqUnits.add(uid);
+    } else {
+      sawUnattributedRunSeq = true;
+    }
+  }
+  const runSeqSuppressedForMultiUnit =
+    Boolean(sameRunPrev?.runSeqSuppressedForMultiUnit) || distinctRunSeqUnits.size > 1;
+  const runSeqSuppressedForAmbiguousUnit =
+    Boolean(sameRunPrev?.runSeqSuppressedForAmbiguousUnit) ||
+    (distinctRunSeqUnits.size >= 1 && sawUnattributedRunSeq);
+  const runSeqRangeSuppressed =
+    runSeqSuppressedForMultiUnit || runSeqSuppressedForAmbiguousUnit;
+  const nextRunSeqUnitId =
+    !runSeqRangeSuppressed && distinctRunSeqUnits.size === 1
+      ? Array.from(distinctRunSeqUnits)[0]
+      : undefined;
+
+  const prevHadRunSeqRange = Boolean(sameRunPrev?.runSeqRange);
+  const prevDroppedHadConsistentRunSeq =
+    sameRunPrev && sameRunPrev.droppedCount > 0 ? prevHadRunSeqRange : true;
+  const newDroppedAllHaveRunSeq = dropped.every((d) => isPositiveIntSeq(d.run_seq));
+  const retainedAllHaveRunSeq = retained.every((r) => isPositiveIntSeq(r.run_seq));
+  const anyRunSeqSeen =
+    prevHadRunSeqRange ||
+    Boolean(sameRunPrev?.runSeqSuppressedForMultiUnit) ||
+    Boolean(sameRunPrev?.runSeqSuppressedForAmbiguousUnit) ||
+    dropped.some((d) => isPositiveIntSeq(d.run_seq)) ||
+    retained.some((r) => isPositiveIntSeq(r.run_seq));
+
+  let runSeqRange: DomainTruncationRange | undefined;
+  if (
+    !runSeqRangeSuppressed &&
+    newDroppedCount > 0 &&
+    prevDroppedHadConsistentRunSeq &&
+    newDroppedAllHaveRunSeq &&
+    retainedAllHaveRunSeq
+  ) {
+    const droppedRunSeqs: number[] = [];
+    if (sameRunPrev?.runSeqRange) {
+      droppedRunSeqs.push(sameRunPrev.runSeqRange.minDropped, sameRunPrev.runSeqRange.maxDropped);
+    }
+    for (const d of dropped) {
+      droppedRunSeqs.push(d.run_seq!);
+    }
+    const retainedRunSeqs = retained.map((r) => r.run_seq!);
+    runSeqRange = {
+      minDropped: Math.min(...droppedRunSeqs),
+      maxDropped: Math.max(...droppedRunSeqs),
+      ...(retainedRunSeqs.length > 0 ? { minRetained: Math.min(...retainedRunSeqs) } : {}),
+    };
+  }
+
+  let sequenceDomain: TruncationSequenceDomain;
+  if (seqRange && runSeqRange) {
+    sequenceDomain = "both";
+  } else if (seqRange) {
+    sequenceDomain = "seq";
+  } else if (runSeqRange) {
+    sequenceDomain = "run_seq";
+  } else if (
+    (anySeqSeen && anyRunSeqSeen && !runSeqRangeSuppressed) ||
+    (anySeqSeen && !seqRange) ||
+    (anyRunSeqSeen && !runSeqRange && !runSeqRangeSuppressed)
+  ) {
+    sequenceDomain = "mixed";
+  } else {
+    sequenceDomain = "unavailable";
+  }
+
+  const expiredDedupRecords = Math.max(
+    sameRunPrev?.expiredDedupRecords ?? 0,
+    dedupRes?.expiredCount ?? 0,
+  );
+  const unclassifiedAfterDedupExpiry =
+    (sameRunPrev?.unclassifiedAfterDedupExpiry ?? 0) + unclassifiedIncrement;
+
+  const localHistoryTruncation: LocalHistoryTruncationNotice = {
+    runId,
+    retainedLimit: limit,
+    droppedCount: newDroppedCount,
+    sequenceDomain,
+    ...(seqRange ? { seqRange } : {}),
+    ...(runSeqRange ? { runSeqRange } : {}),
+    ...(nextRunSeqUnitId ? { runSeqUnitId: nextRunSeqUnitId } : {}),
+    ...(sawUnattributedRunSeq ? { runSeqSawUnattributed: true } : {}),
+    ...(runSeqSuppressedForMultiUnit ? { runSeqSuppressedForMultiUnit: true } : {}),
+    ...(runSeqSuppressedForAmbiguousUnit ? { runSeqSuppressedForAmbiguousUnit: true } : {}),
+    ...(expiredDetected ? { dedupIdentityExpired: true } : {}),
+    ...(expiredDedupRecords > 0 ? { expiredDedupRecords } : {}),
+    ...(unclassifiedAfterDedupExpiry > 0 ? { unclassifiedAfterDedupExpiry } : {}),
+    detectedAt: sameRunPrev?.detectedAt ?? new Date().toISOString(),
+  };
+
+  return {
+    events: retained,
+    localHistoryTruncation,
+    wasDuplicate: false,
+  };
+}
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   // Live client: created once, token stays in module memory (never stored).
@@ -196,6 +767,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const isStoppedRef = useRef<boolean>(false);
   const previousRunIdRef = useRef<string>("");
   const retiredRunIdsRef = useRef<Set<string>>(new Set());
+  const deduplicatorRef = useRef<BoundedEventDeduplicator>(
+    createBoundedEventDeduplicator(MAX_DEDUP_RECORDS),
+  );
+  const seenEventRunIdRef = useRef<string>("");
 
   const retireRunId = (id: string) => {
     if (id && !id.startsWith("run-fixture")) {
@@ -207,7 +782,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const reportTransportError = (err: TransportErrorEvent) => {
+    setLiveConnected(false);
+    if (err.error === "transport_eviction") {
+      setLiveError("transport_eviction");
+      setState((s) => ({
+        ...s,
+        transportEviction: {
+          cursor: err.cursor,
+          minSeq: err.min_seq,
+          totalEvicted: err.total_evicted,
+          detectedAt: new Date().toISOString(),
+        },
+      }));
+      return;
+    }
+    setLiveError("transport_error");
+  };
+
   const applyEvent = (event: RunEvent) => {
+    if (!event || typeof event.kind !== "string" || !event.kind.trim()) {
+      return;
+    }
     const runId = typeof event.run_id === "string" ? event.run_id : "";
     const stage = typeof event.stage === "string" ? event.stage : "";
     const message = typeof event.message === "string" ? event.message : "";
@@ -268,6 +864,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       isStoppedRef.current = true;
     }
 
+    const effectiveRunId = runId || currentRunIdRef.current;
+    if (effectiveRunId && seenEventRunIdRef.current !== effectiveRunId) {
+      deduplicatorRef.current.reset();
+      seenEventRunIdRef.current = effectiveRunId;
+    }
+    const dedupRes = deduplicatorRef.current.evaluateAndRecord(event, effectiveRunId);
+    if (dedupRes.status === "duplicate") {
+      // Duplicate or replayed delivery of an already-received logical event within
+      // the bounded dedup window: preserve retained events and counters unchanged.
+      return;
+    }
+
     // Retain a bounded, run-scoped event log for Current Audit + timeline.
     setState((s) => {
       const rid = typeof event.run_id === "string" ? event.run_id : "";
@@ -281,11 +889,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (isFixture && event.kind !== "run_started") {
         return s;
       }
-      const baseEvents = isFixture ? [] : s.runEvents;
-      const next = baseEvents.length >= MAX_RUN_EVENTS
-        ? [...baseEvents.slice(baseEvents.length - MAX_RUN_EVENTS + 1), event]
-        : [...baseEvents, event];
-      return { ...s, runEvents: next };
+      const isNewRun = event.kind === "run_started" && Boolean(rid) && (isFixture || s.run.run_id !== rid);
+      const baseEvents = isFixture || isNewRun ? [] : s.runEvents;
+      const retention = appendRunEventWithRetention(
+        baseEvents,
+        event,
+        rid || effectiveRunId,
+        isNewRun ? null : s.localHistoryTruncation,
+        undefined,
+        MAX_RUN_EVENTS,
+        dedupRes,
+      );
+      return {
+        ...s,
+        runEvents: retention.events,
+        localHistoryTruncation: retention.localHistoryTruncation,
+        ...(isNewRun ? { transportEviction: null } : {}),
+      };
     });
 
     // Stale event protection: If this run has been stopped or rejected,
@@ -694,6 +1314,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     currentRunIdRef.current = "";
     isStoppedRef.current = false;
+    deduplicatorRef.current.reset();
+    seenEventRunIdRef.current = "";
     setState((s) => ({
       ...s,
       lastSubmittedText: inputText,
@@ -722,6 +1344,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setState((s) => ({
       ...s,
       runEvents: [],
+      transportEviction: null,
+      localHistoryTruncation: null,
       inputOutcome: null,
       inputErrorCode: null,
       run: {
@@ -1626,6 +2250,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       actionInFlight,
       applyEvent,
+      reportTransportError,
       dismissLiveError: () => {
         setLiveError(null);
       },
@@ -1650,6 +2275,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLiveConnected(false);
         setLiveError(message);
       },
+      (err) => reportTransportError(err),
     );
     void live.health().then(
       async () => {

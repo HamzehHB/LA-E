@@ -1347,7 +1347,13 @@ export function Composer() {
         )}
         {liveError && (
           <p role="alert" className="err-text composer-err">
-            {liveError === "connection_unavailable" ? t("input.error.connection_unavailable") : liveError}
+            {liveError === "connection_unavailable"
+              ? t("input.error.connection_unavailable")
+              : liveError === "transport_eviction"
+                ? t("input.error.transport_eviction")
+                : liveError === "transport_error"
+                  ? t("input.error.transport_error")
+                  : liveError}
           </p>
         )}
       </form>

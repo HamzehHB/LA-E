@@ -387,3 +387,49 @@ def test_cache_cleanup_on_exception_and_safestop(tmp_path):
     finally:
         _vector.build_vector_components = real_build
         TemporaryEmbeddingCache.__init__ = real_init
+
+
+def test_retrieval_method_validation_telemetry(tmp_path):
+    """Substage 1: retrieval_method_validation emits phased telemetry and fails closed."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    audit = tmp_path / "audit"
+    audit.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    # 1. Lexical: succeeds without vector db
+    launcher._execute_run(
+        run_id="run-val-lex",
+        input_text="A valid input text exploring quiet observation in everyday moments.",
+        mode_value="examples",
+        retrieval_mode="lexical",
+    )
+    events = launcher.events.since(0)
+    val_events = [e for e in events if e.get("operation") == "retrieval_method_validation" and e.get("run_id") == "run-val-lex"]
+    assert len(val_events) == 2
+    assert val_events[0]["phase"] == "started"
+    assert val_events[1]["phase"] == "completed"
+    assert val_events[1]["strategy"] == "lexical"
+
+    # 2. Semantic without vector DB: fails closed with retrieval_readiness_failed
+    with pytest.raises(AdapterError) as exc_info:
+        launcher._execute_run(
+            run_id="run-val-sem-fail",
+            input_text="A valid input text exploring quiet observation in everyday moments.",
+            mode_value="examples",
+            retrieval_mode="semantic",
+        )
+    assert exc_info.value.kind == "validation_error"
+    events = launcher.events.since(0)
+    val_events = [e for e in events if e.get("operation") == "retrieval_method_validation" and e.get("run_id") == "run-val-sem-fail"]
+    assert len(val_events) == 2
+    assert val_events[0]["phase"] == "started"
+    assert val_events[1]["phase"] == "failed"
+    assert val_events[1]["error_code"] == "retrieval_readiness_failed"

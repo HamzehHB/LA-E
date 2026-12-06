@@ -131,12 +131,14 @@ class EvidenceFirstPipeline:
         if hasattr(self.retriever, "set_validated_core") and callable(self.retriever.set_validated_core):
             self.retriever.set_validated_core(self.validated_core)
 
-    def _observe(self, kind: str, stage: str, message: str = "", run_id: str = "") -> None:
+    def _observe(self, kind: str, stage: str, message: str = "", run_id: str = "", query_unit_id: str = "") -> None:
         if self._stage_observer is None:
             return
         payload = {"kind": kind, "stage": stage, "message": message}
         if run_id:
             payload["run_id"] = run_id
+        if query_unit_id:
+            payload["query_unit_id"] = query_unit_id
         try:
             self._stage_observer(payload)
         except Exception:
@@ -218,7 +220,7 @@ class EvidenceFirstPipeline:
         if hasattr(self.retriever, "set_validated_core") and callable(self.retriever.set_validated_core):
             self.retriever.set_validated_core(eff_core)
         uid = query.id if isinstance(query, KnowledgeUnit) else ""
-        self._observe("stage_started", "retrieval", uid, run_id=run_id)
+        self._observe("stage_started", "retrieval", uid, run_id=run_id, query_unit_id=uid)
 
         ret_kwargs: dict[str, Any] = {}
         ret_sig = inspect.signature(self.retriever.retrieve)
@@ -240,56 +242,56 @@ class EvidenceFirstPipeline:
         if is_canc or (isinstance(retrieval.metadata, dict) and retrieval.metadata.get("cancelled")):
             return None
 
-        self._observe("stage_completed", "retrieval", uid, run_id=run_id)
-        self._observe("stage_started", "comparison", uid, run_id=run_id)
+        self._observe("stage_completed", "retrieval", uid, run_id=run_id, query_unit_id=uid)
+        self._observe("stage_started", "comparison", uid, run_id=run_id, query_unit_id=uid)
         comparisons = tuple(self.comparator.compare(query, retrieval.candidates))
-        self._observe("stage_completed", "comparison", uid, run_id=run_id)
+        self._observe("stage_completed", "comparison", uid, run_id=run_id, query_unit_id=uid)
         for item in comparisons:
             if not isinstance(item, ComparisonResult):
                 raise TypeError("comparator must return ComparisonResult items")
-        self._observe("stage_started", "relation", uid, run_id=run_id)
+        self._observe("stage_started", "relation", uid, run_id=run_id, query_unit_id=uid)
         relation = self.relation_detector.detect(query, comparisons)
-        self._observe("stage_completed", "relation", uid, run_id=run_id)
+        self._observe("stage_completed", "relation", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(relation, RelationDetectionResult):
             raise TypeError("detector must return a RelationDetectionResult")
-        self._observe("stage_started", "core", uid, run_id=run_id)
+        self._observe("stage_started", "core", uid, run_id=run_id, query_unit_id=uid)
         ca_sig = inspect.signature(self.core_analyzer.analyze)
         if "context" in ca_sig.parameters:
             core = self.core_analyzer.analyze(query, cores, context=eff_core)
         else:
             core = self.core_analyzer.analyze(query, cores)
-        self._observe("stage_completed", "core", uid, run_id=run_id)
+        self._observe("stage_completed", "core", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(core, CoreAnalysisResult):
             raise TypeError("analyzer must return a CoreAnalysisResult")
-        self._observe("stage_started", "classification", uid, run_id=run_id)
+        self._observe("stage_started", "classification", uid, run_id=run_id, query_unit_id=uid)
         classification = self.classifier.classify(query)
-        self._observe("stage_completed", "classification", uid, run_id=run_id)
+        self._observe("stage_completed", "classification", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(classification, ClassificationResult):
             raise TypeError("classifier must return a ClassificationResult")
-        self._observe("stage_started", "proposal", uid, run_id=run_id)
+        self._observe("stage_started", "proposal", uid, run_id=run_id, query_unit_id=uid)
         proposal = self.proposal_builder.build(query, classification=classification,
             retrieval=retrieval, comparisons=comparisons, relation=relation,
             core=core, destination=self.destination)
-        self._observe("stage_completed", "proposal", uid, run_id=run_id)
+        self._observe("stage_completed", "proposal", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(proposal, Proposal):
             raise TypeError("proposal builder must return a Proposal")
-        self._observe("stage_started", "confidence", uid, run_id=run_id)
+        self._observe("stage_started", "confidence", uid, run_id=run_id, query_unit_id=uid)
         confidence = self.confidence_guard.assess(query, proposal, classification=classification,
             retrieval=retrieval, comparisons=comparisons, relation=relation, core=core)
-        self._observe("stage_completed", "confidence", uid, run_id=run_id)
+        self._observe("stage_completed", "confidence", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(confidence, ConfidenceAssessment):
             raise TypeError("confidence guard must return a ConfidenceAssessment")
-        self._observe("stage_started", "knowledge_filter", uid, run_id=run_id)
+        self._observe("stage_started", "knowledge_filter", uid, run_id=run_id, query_unit_id=uid)
         filter_outcome = self.knowledge_filter.filter(query, proposal, classification=classification,
             retrieval=retrieval, comparisons=comparisons, relation=relation,
             core=core, confidence=confidence)
-        self._observe("stage_completed", "knowledge_filter", uid, run_id=run_id)
+        self._observe("stage_completed", "knowledge_filter", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(filter_outcome, FilterOutcome):
             raise TypeError("knowledge filter must return a FilterOutcome")
-        self._observe("stage_started", "representation", uid, run_id=run_id)
+        self._observe("stage_started", "representation", uid, run_id=run_id, query_unit_id=uid)
         generated = self.output_generator.generate(query, proposal=proposal,
             classification=classification, confidence=confidence)
-        self._observe("stage_completed", "representation", uid, run_id=run_id)
+        self._observe("stage_completed", "representation", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(generated, GeneratedNote):
             raise TypeError("output generator must return a GeneratedNote")
         return IntegratedUnitResult(query_unit=query, retrieval_result=retrieval,

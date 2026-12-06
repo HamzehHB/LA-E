@@ -5833,7 +5833,7 @@ def test_p4_inc1_t11_replay_continuity_and_live_handoff():
     l3 = resp_live.readline().decode("utf-8")
     l4 = resp_live.readline().decode("utf-8")
     assert l1 == "id: 1\n"
-    assert l2 == "event: message\n"
+    assert l2 == "event: replay\n"
     assert l4 == "\n"
 
     # Producer overflows buffer past client cursor 1
@@ -5893,9 +5893,9 @@ def test_p4_inc1_t12_transport_sse_snapshot_headers():
     assert resp.getheader("X-Buffer-Max-Seq") == "2"
     assert resp.getheader("X-Events-Evicted") == "0"
 
-    # Verify per-event flushed delivery for event 1
+    # Verify per-event flushed delivery for event 1 (replayed from snapshot)
     assert resp.readline().decode("utf-8") == "id: 1\n"
-    assert resp.readline().decode("utf-8") == "event: message\n"
+    assert resp.readline().decode("utf-8") == "event: replay\n"
     ev1_line = resp.readline().decode("utf-8")
     assert ev1_line.startswith("data: ")
     ev1 = json.loads(ev1_line[len("data: "):].strip())
@@ -5903,9 +5903,9 @@ def test_p4_inc1_t12_transport_sse_snapshot_headers():
     assert ev1["run_id"] == "run-t12"
     assert resp.readline().decode("utf-8") == "\n"
 
-    # Verify per-event flushed delivery for event 2
+    # Verify per-event flushed delivery for event 2 (replayed from snapshot)
     assert resp.readline().decode("utf-8") == "id: 2\n"
-    assert resp.readline().decode("utf-8") == "event: message\n"
+    assert resp.readline().decode("utf-8") == "event: replay\n"
     ev2_line = resp.readline().decode("utf-8")
     assert ev2_line.startswith("data: ")
     ev2 = json.loads(ev2_line[len("data: "):].strip())
@@ -6051,3 +6051,109 @@ def test_p4_inc1_t15_post_seal_diagnostic_schema_compliance():
         assert record["reason"] == "run_sealed"
         assert "arbitrary_payload_key" not in record
         assert "message" not in record
+
+
+def test_p4_sse_replay_framing_preserves_identity_and_stored_events():
+    """Pre-connect buffered events emit with `event: replay`, post-connect live events
+    emit with `event: message`, stored events are unmutated, and identity/ordering
+    fields (`seq`, `run_seq`, `timestamp`) remain identical across replay/reconnect.
+    """
+    launcher, server = _server()
+    try:
+        seq1 = launcher.events.append({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "retrieval_method_validation",
+            "phase": "completed",
+            "strategy": "lexical",
+            "run_id": "run-replay-1",
+            "message": "method ok",
+            "timestamp": "2026-01-01T00:00:01+00:00",
+        })
+        seq2 = launcher.events.append({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "query_preparation",
+            "query_unit_id": "qu-1",
+            "phase": "completed",
+            "run_id": "run-replay-1",
+            "message": "prepared",
+            "timestamp": "2026-01-01T00:00:02+00:00",
+        })
+        assert (seq1, seq2) == (1, 2)
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        conn.request("GET", "/api/events?after=0", headers={TOKEN_HEADER: launcher.token, "Connection": "close"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+
+        def _read_sse_frame(r):
+            lines = []
+            while True:
+                line = r.readline().decode("utf-8")
+                if not line or line == "\n":
+                    break
+                lines.append(line.rstrip("\r\n"))
+            return lines
+
+        f1 = _read_sse_frame(resp)
+        f2 = _read_sse_frame(resp)
+        assert f1[0] == "id: 1"
+        assert f1[1] == "event: replay"
+        p1 = json.loads(f1[2][len("data: "):])
+        assert "replayed" not in p1
+        assert p1["seq"] == 1
+        assert p1["run_seq"] == 1
+        assert p1["timestamp"] == "2026-01-01T00:00:01+00:00"
+
+        assert f2[0] == "id: 2"
+        assert f2[1] == "event: replay"
+        p2 = json.loads(f2[2][len("data: "):])
+        assert "replayed" not in p2
+        assert p2["seq"] == 2
+        assert p2["run_seq"] == 2
+        assert p2["query_unit_id"] == "qu-1"
+
+        # Append live event AFTER snapshot handoff with identical semantic payload as seq2
+        seq3 = launcher.events.append({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "query_preparation",
+            "query_unit_id": "qu-1",
+            "phase": "completed",
+            "run_id": "run-replay-1",
+            "message": "prepared",
+            "timestamp": "2026-01-01T00:00:02+00:00",
+        })
+        assert seq3 == 3
+
+        f3 = _read_sse_frame(resp)
+        assert f3[0] == "id: 3"
+        assert f3[1] == "event: message"
+        p3 = json.loads(f3[2][len("data: "):])
+        assert "replayed" not in p3
+        assert p3["seq"] == 3
+        assert p3["run_seq"] == 3
+        assert p3["message"] == p2["message"]
+        assert p3["timestamp"] == p2["timestamp"]
+        conn.close()
+
+        # Verify stored events in RunEventLog were never mutated by replay framing
+        stored = launcher.events.since(0)
+        assert len(stored) == 3
+        for item in stored:
+            assert "replayed" not in item
+
+        # Reconnect with after=1 -> seq 2 and seq 3 both replay with identical payloads
+        conn2 = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        conn2.request("GET", "/api/events?after=1", headers={TOKEN_HEADER: launcher.token, "Connection": "close"})
+        resp2 = conn2.getresponse()
+        r2 = _read_sse_frame(resp2)
+        r3 = _read_sse_frame(resp2)
+        assert r2[1] == "event: replay"
+        assert r3[1] == "event: replay"
+        assert json.loads(r2[2][len("data: "):]) == p2
+        assert json.loads(r3[2][len("data: "):]) == p3
+        conn2.close()
+    finally:
+        server.shutdown()

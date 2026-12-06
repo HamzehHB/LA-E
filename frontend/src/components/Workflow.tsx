@@ -1,21 +1,112 @@
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "../state/store";
 import { translate } from "../i18n/resources";
-import { deriveWorkflow, isTerminalSuccess, deriveActiveRetrievalSubstep, deriveRetrievalSubsteps } from "./workflowStages";
+import {
+  deriveWorkflow,
+  isTerminalSuccess,
+  deriveActiveSubstep,
+  deriveActiveRetrievalState,
+  deriveRetrievalSubsteps,
+  deriveRetrievalUnitSubsteps,
+  deriveStageSubsteps,
+  deriveWorkflowRetrievalCheckC,
+  type ActiveSubstepState,
+  type RetrievalSubstepStatus,
+  type SubstageStateResult,
+} from "./workflowStages";
+
+function renderActiveSubstepBadge(
+  sub: ActiveSubstepState,
+  t: (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) => string,
+  key?: string,
+) {
+  return (
+    <span
+      key={key}
+      className={`badge info ${sub.isRunning ? "running" : sub.phase === "completed" ? "completed" : "unknown"}`}
+      data-phase={sub.phase}
+      data-query-unit-id={sub.queryUnitId ?? undefined}
+    >
+      {sub.isRunning ? "▶ " : sub.phase === "completed" ? "✓ " : "• "}
+      {t((`ui.substep.${sub.operation}`) as Parameters<typeof translate>[1]) || sub.operation.replace(/_/g, " ")} {sub.isRunning ? `(${t("ui.substep.running")})` : sub.phase === "completed" ? `(${t("ui.substep.completed")})` : `(${t((`ui.substep.${sub.phase}`) as Parameters<typeof translate>[1]) || sub.phase})`}
+      {sub.queryUnitId ? ` · ${t("ui.workflow.queryUnitLabel", { id: sub.queryUnitId })}` : ""}
+    </span>
+  );
+}
 
 function eventLine(kind: string, stage: string, message: string, operation?: string): string {
   const where = stage ? (operation ? ` [${stage}:${operation}]` : ` [${stage}]`) : "";
   return `${where} ${message || kind}`.trim();
 }
 
+function renderSubstepPill(
+  sub: RetrievalSubstepStatus | SubstageStateResult,
+  t: (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) => string,
+) {
+  const subKey = `ui.substep.${sub.key}` as Parameters<typeof translate>[1];
+  const subLabel = t(subKey) || sub.label;
+  const statusVal = sub.status || sub.state;
+  const statusKey = (`ui.substep.${statusVal}`) as Parameters<typeof translate>[1];
+  const statusLabel = t(statusKey) || statusVal;
+  const evVal = sub.evidence;
+  const evidenceKey = evVal && evVal !== "none"
+    ? ((`ui.substep.evidence.${evVal}`) as Parameters<typeof translate>[1])
+    : undefined;
+  const evidenceLabel = evidenceKey ? t(evidenceKey) : undefined;
+  const hasConflict = Boolean(sub.has_conflict);
+  return (
+    <li
+      key={sub.key}
+      className={`substep-pill substep-${sub.state} substep-status-${statusVal}${hasConflict ? " substep-conflict" : ""}`}
+      data-substep={sub.key}
+      data-state={sub.state}
+      data-status={statusVal}
+      data-evidence={evVal || "none"}
+      data-conflict={hasConflict ? "true" : undefined}
+      data-query-unit-id={sub.queryUnitId ?? undefined}
+      aria-label={`${subLabel}: ${statusLabel}`}
+      title={evidenceLabel ? t("ui.workflow.evidenceTag", { evidence: evidenceLabel }) : undefined}
+    >
+      <span className="substep-dot" aria-hidden="true" />
+      <span className="substep-label">{subLabel}</span>
+      {hasConflict && (
+        <span
+          className="substep-conflict-tag"
+          data-conflict="true"
+          title={t("ui.substep.conflictTooltip")}
+        >
+          {t("ui.substep.conflict")}
+        </span>
+      )}
+      {evidenceLabel && (
+        <span className="substep-evidence-tag" data-evidence={evVal}>
+          {evidenceLabel}
+        </span>
+      )}
+    </li>
+  );
+}
+
 export function CurrentAudit() {
   const { state, liveCancel, liveAvailable } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   const [collapsed, setCollapsed] = useState(false);
   const [enlarged, setEnlarged] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
   const events = state.runEvents;
-  const activeSubstep = deriveActiveRetrievalSubstep(events, state.run.run_id, Boolean(state.run.stopped));
+  const isRetrievalStage = state.run.current_stage === "retrieval";
+  const activeInputSubstep = deriveActiveSubstep("input", events, state.run.run_id, Boolean(state.run.stopped));
+  const activeIngestionSubstep = deriveActiveSubstep("ingestion", events, state.run.run_id, Boolean(state.run.stopped));
+  const activeRetrievalState = isRetrievalStage
+    ? deriveActiveRetrievalState(events, state.run.run_id, Boolean(state.run.stopped))
+    : undefined;
+  const activeSubstep =
+    state.run.current_stage === "input"
+      ? activeInputSubstep
+      : state.run.current_stage === "ingestion"
+        ? activeIngestionSubstep
+        : undefined;
 
   const runActive =
     liveAvailable &&
@@ -33,9 +124,9 @@ export function CurrentAudit() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [events.length, state.run.status, state.run.stop_reason]);
 
-  // §9/§13: Current Audit exists ONLY while a run is producing events.
-  // When idle (no events), it is hidden entirely and the 13 stars show.
-  if (events.length === 0) return null;
+  // §9/§13: Current Audit exists ONLY while a run is producing events or recorded incomplete history.
+  // When idle (no events and no incomplete-history notices), it is hidden entirely and the 13 stars show.
+  if (events.length === 0 && !state.transportEviction && !state.localHistoryTruncation) return null;
 
   return (
     <section
@@ -47,15 +138,27 @@ export function CurrentAudit() {
           <span className="pulsing-radar" aria-hidden="true" />
           <h2>{t("ui.current.title")}</h2>
           <span className="badge ok">{state.run.current_stage || t("ui.status.active")}</span>
-          {state.run.current_stage === "retrieval" && activeSubstep && (
-            <span
-              className={`badge info ${activeSubstep.isRunning ? "running" : activeSubstep.phase === "completed" ? "completed" : "unknown"}`}
-              data-phase={activeSubstep.phase}
-            >
-              {activeSubstep.isRunning ? "▶ " : activeSubstep.phase === "completed" ? "✓ " : "• "}
-              {t((`ui.substep.${activeSubstep.operation}`) as Parameters<typeof translate>[1]) || activeSubstep.operation.replace(/_/g, " ")} {activeSubstep.isRunning ? `(${t("ui.substep.running")})` : activeSubstep.phase === "completed" ? `(${t("ui.substep.completed")})` : `(${t((`ui.substep.${activeSubstep.phase}`) as Parameters<typeof translate>[1]) || activeSubstep.phase})`}
-            </span>
-          )}
+          {(state.run.current_stage === "input" ||
+            state.run.current_stage === "ingestion") &&
+            activeSubstep &&
+            renderActiveSubstepBadge(activeSubstep, t)}
+          {isRetrievalStage &&
+            activeRetrievalState &&
+            (activeRetrievalState.units.length > 1 ? (
+              activeRetrievalState.units.map((u) =>
+                renderActiveSubstepBadge(u, t, u.queryUnitId),
+              )
+            ) : activeRetrievalState.primary ? (
+              renderActiveSubstepBadge(activeRetrievalState.primary, t)
+            ) : activeRetrievalState.orderingUnavailable ? (
+              <span
+                className="badge info unknown"
+                data-testid="active-substep-ordering-unavailable"
+                data-phase="unknown"
+              >
+                • {t("ui.current.retrievalOrderingUnavailable")}
+              </span>
+            ) : null)}
         </div>
         <div className="head-controls">
           {runActive && (
@@ -102,6 +205,35 @@ export function CurrentAudit() {
               <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
             </div>
           ))}
+          {state.transportEviction && (
+            <div
+              className="ev ev-transport-eviction"
+              data-testid="current-audit-transport-eviction"
+            >
+              <span className="ev-body">
+                [transport_eviction]{" "}
+                {t("ui.workflow.transportEvictionNotice", {
+                  cursor: state.transportEviction.cursor,
+                  minSeq: state.transportEviction.minSeq,
+                  totalEvicted: state.transportEviction.totalEvicted,
+                })}
+              </span>
+            </div>
+          )}
+          {state.localHistoryTruncation && (
+            <div
+              className="ev ev-local-truncation"
+              data-testid="current-audit-local-truncation"
+            >
+              <span className="ev-body">
+                [local_truncation]{" "}
+                {t("ui.workflow.localTruncationNotice", {
+                  retainedLimit: state.localHistoryTruncation.retainedLimit,
+                  droppedCount: state.localHistoryTruncation.droppedCount,
+                })}
+              </span>
+            </div>
+          )}
           {state.run.stop_reason && (
             <div className="ev ev-stopped">
               <span className="ev-body">[stopped] {state.run.stop_reason}</span>
@@ -115,15 +247,28 @@ export function CurrentAudit() {
 
 export function Workflow() {
   const { state } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   const stages = deriveWorkflow(state.run, state.runEvents);
   const success = isTerminalSuccess(state.runEvents);
   const isRejected = state.run.stopped || state.run.review_state === "live_rejected" || state.run.review_state === "mock_rejected";
   const retrievalStage = stages.find((s) => s.key === "retrieval");
+  const inputSubsteps = deriveStageSubsteps("input", state.runEvents, state.run.run_id);
+  const ingestionSubsteps = deriveStageSubsteps("ingestion", state.runEvents, state.run.run_id);
   const retrievalSubsteps = deriveRetrievalSubsteps(
     retrievalStage?.state ?? "pending",
     state.runEvents,
     state.run.run_id,
+  );
+  const retrievalUnitViews = deriveRetrievalUnitSubsteps(
+    retrievalStage?.state ?? "pending",
+    state.runEvents,
+    state.run.run_id,
+  );
+  const retrievalCheckC = deriveWorkflowRetrievalCheckC(
+    state.run.run_id,
+    state.runEvents,
+    state.retrievalType,
   );
 
   return (
@@ -131,22 +276,103 @@ export function Workflow() {
       <div className="panel-head">
         <h2>{t("ui.workflow.title")}</h2>
       </div>
+      {state.transportEviction && (
+        <div
+          role="status"
+          className="transport-eviction-banner"
+          data-testid="transport-eviction-notice"
+          data-transport-eviction="true"
+        >
+          <strong>{t("ui.workflow.transportEvictionTitle")}: </strong>
+          <span>
+            {t("ui.workflow.transportEvictionNotice", {
+              cursor: state.transportEviction.cursor,
+              minSeq: state.transportEviction.minSeq,
+              totalEvicted: state.transportEviction.totalEvicted,
+            })}
+          </span>
+        </div>
+      )}
+      {state.localHistoryTruncation && (
+        <div
+          role="status"
+          className="local-truncation-banner"
+          data-testid="local-truncation-notice"
+          data-local-truncation="true"
+          data-dropped-count={String(state.localHistoryTruncation.droppedCount)}
+          data-retained-limit={String(state.localHistoryTruncation.retainedLimit)}
+          data-sequence-domain={state.localHistoryTruncation.sequenceDomain}
+          data-run-seq-multi-unit-suppressed={
+            state.localHistoryTruncation.runSeqSuppressedForMultiUnit ? "true" : undefined
+          }
+          data-run-seq-ambiguous-unit-suppressed={
+            state.localHistoryTruncation.runSeqSuppressedForAmbiguousUnit ? "true" : undefined
+          }
+          data-dedup-expired={
+            state.localHistoryTruncation.dedupIdentityExpired ? "true" : undefined
+          }
+        >
+          <strong>{t("ui.workflow.localTruncationTitle")}: </strong>
+          <span>
+            {t("ui.workflow.localTruncationNotice", {
+              retainedLimit: state.localHistoryTruncation.retainedLimit,
+              droppedCount: state.localHistoryTruncation.droppedCount,
+            })}
+          </span>
+        </div>
+      )}
       <div className="workflow-scroll">
         <ol
           className="timeline"
           data-terminal={success ? "success" : isRejected ? "rejected" : undefined}
+          data-history-complete={
+            state.transportEviction || state.localHistoryTruncation ? "false" : undefined
+          }
         >
           {stages.map((s) => {
-            const showRetrievalSubsteps =
-              s.key === "retrieval" &&
+            const isInput = s.key === "input";
+            const isIngestion = s.key === "ingestion";
+            const isRetrieval = s.key === "retrieval";
+
+            const showInputSubsteps =
+              isInput &&
               (s.state === "current" ||
                s.state === "stopped" ||
-               retrievalSubsteps.some((sub) => sub.state !== "pending"));
+               inputSubsteps.some((sub) => sub.status !== "unknown" || sub.evidence !== "none"));
+
+            const showIngestionSubsteps =
+              isIngestion &&
+              (s.state === "current" ||
+               s.state === "stopped" ||
+               ingestionSubsteps.some((sub) => sub.status !== "unknown" || sub.evidence !== "none"));
+
+            const showRetrievalSubsteps =
+              isRetrieval &&
+              (s.state === "current" ||
+               s.state === "stopped" ||
+               retrievalSubsteps.some((sub) => sub.status !== "unknown" || sub.evidence !== "none") ||
+               retrievalUnitViews.length > 0);
+
+            const hasSubsteps = showInputSubsteps || showIngestionSubsteps || showRetrievalSubsteps;
+            const currentSubsteps = isInput
+              ? inputSubsteps
+              : isIngestion
+                ? ingestionSubsteps
+                : isRetrieval
+                  ? retrievalSubsteps
+                  : [];
+
+            const substepsAria = isInput
+              ? t("ui.workflow.inputSubstepsAria")
+              : isIngestion
+                ? t("ui.workflow.ingestionSubstepsAria")
+                : t("ui.workflow.retrievalSubstepsAria") || t("ui.workflow.substepsAria");
+
             return (
               <li
                 key={s.key}
                 data-state={s.state}
-                className={showRetrievalSubsteps ? "has-substeps" : undefined}
+                className={hasSubsteps ? "has-substeps" : undefined}
                 aria-label={`${s.label}: ${t(
                   (s.state === "completed"
                     ? "ui.stage.completed"
@@ -164,25 +390,77 @@ export function Workflow() {
                 <span className="node" aria-hidden="true" />
                 <div className="timeline-content">
                   <span className="grp">{s.label}</span>
-                  {showRetrievalSubsteps && (
-                    <ol className="timeline-substeps" aria-label={t("ui.workflow.substepsAria")}>
-                      {retrievalSubsteps.map((sub) => {
-                        const subKey = `ui.substep.${sub.key}` as Parameters<typeof translate>[1];
-                        const subLabel = t(subKey) || sub.label;
-                        return (
-                          <li
-                            key={sub.key}
-                            className={`substep-pill substep-${sub.state}`}
-                            data-substep={sub.key}
-                            data-state={sub.state}
-                            aria-label={`${subLabel}: ${t((`ui.substep.${sub.state}`) as Parameters<typeof translate>[1]) || sub.state}`}
+                  {hasSubsteps && (
+                    <ol className="timeline-substeps" aria-label={substepsAria}>
+                      {currentSubsteps.map((sub) => renderSubstepPill(sub, t))}
+                    </ol>
+                  )}
+                  {isRetrieval && retrievalUnitViews.length > 0 && (
+                    <div
+                      className="retrieval-unit-substeps"
+                      data-testid="retrieval-unit-substeps"
+                    >
+                      {retrievalUnitViews.map((unitView) => (
+                        <div
+                          key={unitView.queryUnitId}
+                          className="retrieval-unit-group"
+                          data-retrieval-unit={unitView.queryUnitId}
+                        >
+                          <span className="retrieval-unit-heading">
+                            {t("ui.workflow.queryUnitLabel", { id: unitView.queryUnitId })}
+                          </span>
+                          <ol
+                            className="timeline-substeps retrieval-unit-list"
+                            aria-label={t("ui.workflow.retrievalUnitSubstepsAria", {
+                              id: unitView.queryUnitId,
+                            })}
                           >
-                            <span className="substep-dot" aria-hidden="true" />
-                            <span className="substep-label">{subLabel}</span>
-                          </li>
+                            {unitView.substeps.map((sub) => renderSubstepPill(sub, t))}
+                          </ol>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {isRetrieval && retrievalCheckC.length > 0 && (
+                    <div
+                      className="retrieval-check-c"
+                      data-testid="retrieval-check-c"
+                      aria-label={t("ui.workflow.checkCAria")}
+                    >
+                      {retrievalCheckC.map((entry) => {
+                        const statusKey = (`ui.substep.${entry.result.status}`) as Parameters<typeof translate>[1];
+                        const statusLabel = t(statusKey) || entry.result.status;
+                        const evidenceKey = (`ui.substep.evidence.${entry.result.evidence}`) as Parameters<typeof translate>[1];
+                        const evidenceLabel = t(evidenceKey) || entry.result.evidence;
+                        return (
+                          <div
+                            key={entry.queryUnitId}
+                            className={`check-c-entry check-c-status-${entry.result.status}${entry.result.hasConflict ? " check-c-conflict" : ""}`}
+                            data-check-c-unit={entry.queryUnitId}
+                            data-status={entry.result.status}
+                            data-evidence={entry.result.evidence}
+                            data-conflict={entry.result.hasConflict ? "true" : "false"}
+                            data-structural-gap={entry.result.structuralGap ? "true" : "false"}
+                            data-unavailable-reason={entry.result.unavailableReason ?? undefined}
+                          >
+                            <span className="check-c-unit">{t("ui.workflow.queryUnitLabel", { id: entry.queryUnitId })}</span>
+                            <span className="check-c-status">{statusLabel}</span>
+                            {entry.result.hasConflict && (
+                              <span
+                                className="substep-conflict-tag"
+                                data-conflict="true"
+                                title={t("ui.substep.conflictTooltip")}
+                              >
+                                {t("ui.substep.conflict")}
+                              </span>
+                            )}
+                            <span className="substep-evidence-tag" data-evidence={entry.result.evidence}>
+                              {evidenceLabel}
+                            </span>
+                          </div>
                         );
                       })}
-                    </ol>
+                    </div>
                   )}
                 </div>
               </li>

@@ -61,28 +61,37 @@ def test_live_run_emits_granular_ingestion_events(tmp_path):
         "metadata_extraction",
         "extraction",
     ]
-    assert operations == expected_ops
+    distinct_ops = list(dict.fromkeys(operations))
+    assert distinct_ops == expected_ops
+
+    # Verify phased telemetry: each canonical substage emits started then completed (at most once)
+    for op in expected_ops:
+        op_events = [e for e in status_events if e.get("operation") == op]
+        assert len(op_events) == 2, f"Substage '{op}' must emit exactly started and completed phases"
+        assert op_events[0]["phase"] == "started"
+        assert op_events[1]["phase"] == "completed"
+
     assert operations.index("parsing") < operations.index("chunking")
 
     # Verify that all events have run_id stamped
     for ev in ingestion_events:
         assert ev.get("run_id") == run_id
 
-    # Verify real counts and descriptions
-    reader_ev = next(e for e in status_events if e.get("operation") == "reader_selection")
+    # Verify real counts and descriptions on completed events
+    reader_ev = next(e for e in status_events if e.get("operation") == "reader_selection" and e.get("phase") == "completed")
     assert "reader" in reader_ev
     assert reader_ev["reader"] == "ChatInputReader"
 
-    reading_ev = next(e for e in status_events if e.get("operation") == "reading")
+    reading_ev = next(e for e in status_events if e.get("operation") == "reading" and e.get("phase") == "completed")
     assert reading_ev["raw_length"] == len(valid_text)
 
-    chunking_ev = next(e for e in status_events if e.get("operation") == "chunking")
+    chunking_ev = next(e for e in status_events if e.get("operation") == "chunking" and e.get("phase") == "completed")
     assert chunking_ev["chunk_count"] >= 1
 
-    parsing_ev = next(e for e in status_events if e.get("operation") == "parsing")
+    parsing_ev = next(e for e in status_events if e.get("operation") == "parsing" and e.get("phase") == "completed")
     assert parsing_ev["note_type"] == "Observation"
 
-    extraction_ev = next(e for e in status_events if e.get("operation") == "extraction")
+    extraction_ev = next(e for e in status_events if e.get("operation") == "extraction" and e.get("phase") == "completed")
     assert extraction_ev["unit_count"] >= 1
     assert len(extraction_ev["unit_ids"]) >= 1
 
@@ -132,7 +141,7 @@ def test_multi_unit_input_preserves_independent_provenance(tmp_path):
     )
 
     events = launcher.events.since(0)
-    extraction_ev = next(e for e in events if e.get("operation") == "extraction")
+    extraction_ev = next(e for e in events if e.get("operation") == "extraction" and e.get("phase") == "completed")
     assert extraction_ev["unit_count"] == 2
     assert len(extraction_ev["unit_ids"]) == 2
     assert extraction_ev["unit_ids"][0] != extraction_ev["unit_ids"][1]

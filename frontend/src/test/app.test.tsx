@@ -1,17 +1,34 @@
-import { useState } from "react";
+import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, within } from "@testing-library/react";
 import {
   deriveWorkflow,
   isTerminalSuccess,
   deriveRetrievalSubstep,
+  deriveActiveRetrievalState,
   deriveActiveRetrievalSubstep,
   deriveRetrievalSubsteps,
+  deriveRetrievalUnitSubsteps,
+  deriveActiveSubstep,
+  deriveStageSubsteps,
   filterEventsByRun,
+  INPUT_SUBSTAGES,
+  INGESTION_SUBSTAGES,
+  RETRIEVAL_SUBSTAGES,
   RETRIEVAL_SUBSTEPS,
 } from "../components/workflowStages";
-import { StoreProvider, StoreContext, useStore } from "../state/store";
-import { Workflow } from "../components/Workflow";
+import {
+  MAX_DEDUP_RECORDS,
+  MAX_RUN_EVENTS,
+  StoreProvider,
+  StoreContext,
+  appendRunEventWithRetention,
+  canonicalizeEventPayload,
+  createBoundedEventDeduplicator,
+  runEventLogicalKeys,
+  useStore,
+} from "../state/store";
+import { CurrentAudit, Workflow } from "../components/Workflow";
 import { TranslateAction, Journals, ProcessingResult } from "../components/Panels";
 import { computeSha256 } from "../contracts/crypto";
 import type { RunEvent } from "../contracts/transport";
@@ -621,15 +638,16 @@ describe("backend stage fidelity (Invariant A)", () => {
 describe("retrieval substeps synchronization", () => {
   it("derives the latest retrieval substep from events", () => {
     const events: RunEvent[] = [
-      { kind: "stage_started", run_id: "r1", stage: "retrieval", message: "start", timestamp: "" },
-      { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", message: "prep", timestamp: "" },
-      { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", message: "cand", timestamp: "" },
+      { kind: "stage_started", run_id: "r1", stage: "retrieval", run_seq: 1, message: "start", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", run_seq: 2, message: "prep", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", run_seq: 3, message: "cand", timestamp: "" },
     ];
     expect(deriveRetrievalSubstep(events)).toBe("candidate_retrieval");
   });
 
-  it("has the 5 distinct capabilities in RETRIEVAL_SUBSTEPS", () => {
+  it("has the 6 distinct capabilities in RETRIEVAL_SUBSTEPS", () => {
     expect(RETRIEVAL_SUBSTEPS.map((s) => s.key)).toEqual([
+      "retrieval_method_validation",
       "query_preparation",
       "candidate_retrieval",
       "relevance_assessment",
@@ -641,17 +659,19 @@ describe("retrieval substeps synchronization", () => {
   it("derives step lifecycle states accurately for active retrieval", () => {
     const events: RunEvent[] = [
       { kind: "stage_started", run_id: "r1", stage: "retrieval", message: "start", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "method", timestamp: "" },
       { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "prep", timestamp: "" },
       { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", phase: "completed", message: "cand", timestamp: "" },
       { kind: "status", run_id: "r1", stage: "retrieval", operation: "relevance_assessment", phase: "started", message: "relevance", timestamp: "" },
     ];
     const substeps = deriveRetrievalSubsteps("current", events);
     expect(substeps.map((s) => ({ key: s.key, state: s.state }))).toEqual([
+      { key: "retrieval_method_validation", state: "completed" },
       { key: "query_preparation", state: "completed" },
       { key: "candidate_retrieval", state: "completed" },
       { key: "relevance_assessment", state: "current" },
-      { key: "candidate_identification", state: "pending" },
-      { key: "retrieval_evidence_recording", state: "pending" },
+      { key: "candidate_identification", state: "unknown" },
+      { key: "retrieval_evidence_recording", state: "unknown" },
     ]);
   });
 
@@ -663,6 +683,7 @@ describe("retrieval substeps synchronization", () => {
 
   it("marks retrieval substeps completed only when supported by explicit completion events", () => {
     const events: RunEvent[] = [
+      { kind: "status", run_id: "run-all", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "run-all", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "run-all", stage: "retrieval", operation: "candidate_retrieval", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "run-all", stage: "retrieval", operation: "relevance_assessment", phase: "completed", message: "", timestamp: "" },
@@ -673,9 +694,9 @@ describe("retrieval substeps synchronization", () => {
     expect(substeps.every((s) => s.state === "completed")).toBe(true);
   });
 
-  it("marks all retrieval substeps pending when stage is pending", () => {
+  it("marks all retrieval substeps unknown when unevidenced", () => {
     const substeps = deriveRetrievalSubsteps("pending", []);
-    expect(substeps.every((s) => s.state === "pending")).toBe(true);
+    expect(substeps.every((s) => s.state === "unknown" && s.status === "unknown" && s.evidence === "none")).toBe(true);
   });
 
   it("handles explicit started and completed phases with run_id scoping", () => {
@@ -683,32 +704,36 @@ describe("retrieval substeps synchronization", () => {
       // Prior run event that should be ignored when scoped
       { kind: "status", run_id: "other-run", stage: "retrieval", operation: "retrieval_evidence_recording", phase: "completed", message: "", timestamp: "" },
       // Current run events
+      { kind: "status", run_id: "run-target", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "run-target", stage: "retrieval", operation: "query_preparation", phase: "started", message: "", timestamp: "" },
       { kind: "status", run_id: "run-target", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "run-target", stage: "retrieval", operation: "candidate_retrieval", phase: "started", message: "", timestamp: "" },
     ];
     const substeps = deriveRetrievalSubsteps("current", events, "run-target");
     expect(substeps.map((s) => ({ key: s.key, state: s.state }))).toEqual([
+      { key: "retrieval_method_validation", state: "completed" },
       { key: "query_preparation", state: "completed" },
       { key: "candidate_retrieval", state: "current" },
-      { key: "relevance_assessment", state: "pending" },
-      { key: "candidate_identification", state: "pending" },
-      { key: "retrieval_evidence_recording", state: "pending" },
+      { key: "relevance_assessment", state: "unknown" },
+      { key: "candidate_identification", state: "unknown" },
+      { key: "retrieval_evidence_recording", state: "unknown" },
     ]);
   });
 
   it("accurately reflects stopped retrieval stage preserving completed substeps", () => {
     const events: RunEvent[] = [
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", phase: "started", message: "", timestamp: "" },
     ];
     const substeps = deriveRetrievalSubsteps("stopped", events, "r1");
     expect(substeps.map((s) => ({ key: s.key, state: s.state }))).toEqual([
+      { key: "retrieval_method_validation", state: "completed" },
       { key: "query_preparation", state: "completed" },
-      { key: "candidate_retrieval", state: "stopped" },
-      { key: "relevance_assessment", state: "pending" },
-      { key: "candidate_identification", state: "pending" },
-      { key: "retrieval_evidence_recording", state: "pending" },
+      { key: "candidate_retrieval", state: "unknown" },
+      { key: "relevance_assessment", state: "unknown" },
+      { key: "candidate_identification", state: "unknown" },
+      { key: "retrieval_evidence_recording", state: "unknown" },
     ]);
   });
 
@@ -726,6 +751,7 @@ describe("retrieval substeps synchronization", () => {
         { kind: "run_started", run_id: "run-test-1", stage: "input", message: "", timestamp: "" },
         { kind: "stage_completed", run_id: "run-test-1", stage: "ingestion", message: "", timestamp: "" },
         { kind: "stage_started", run_id: "run-test-1", stage: "retrieval", message: "", timestamp: "" },
+        { kind: "status", run_id: "run-test-1", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "run-test-1", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "run-test-1", stage: "retrieval", operation: "candidate_retrieval", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "run-test-1", stage: "retrieval", operation: "relevance_assessment", phase: "started", message: "", timestamp: "" },
@@ -743,17 +769,19 @@ describe("retrieval substeps synchronization", () => {
     const substepsList = within(retrievalLi).getByRole("list", { name: "Retrieval Substeps" });
     expect(substepsList).toBeInTheDocument();
     const pills = within(substepsList).getAllByRole("listitem");
-    expect(pills).toHaveLength(5);
-    expect(pills[0]).toHaveAttribute("data-substep", "query_preparation");
+    expect(pills).toHaveLength(6);
+    expect(pills[0]).toHaveAttribute("data-substep", "retrieval_method_validation");
     expect(pills[0]).toHaveAttribute("data-state", "completed");
-    expect(pills[1]).toHaveAttribute("data-substep", "candidate_retrieval");
+    expect(pills[1]).toHaveAttribute("data-substep", "query_preparation");
     expect(pills[1]).toHaveAttribute("data-state", "completed");
-    expect(pills[2]).toHaveAttribute("data-substep", "relevance_assessment");
-    expect(pills[2]).toHaveAttribute("data-state", "current");
-    expect(pills[3]).toHaveAttribute("data-substep", "candidate_identification");
-    expect(pills[3]).toHaveAttribute("data-state", "pending");
-    expect(pills[4]).toHaveAttribute("data-substep", "retrieval_evidence_recording");
-    expect(pills[4]).toHaveAttribute("data-state", "pending");
+    expect(pills[2]).toHaveAttribute("data-substep", "candidate_retrieval");
+    expect(pills[2]).toHaveAttribute("data-state", "completed");
+    expect(pills[3]).toHaveAttribute("data-substep", "relevance_assessment");
+    expect(pills[3]).toHaveAttribute("data-state", "current");
+    expect(pills[4]).toHaveAttribute("data-substep", "candidate_identification");
+    expect(pills[4]).toHaveAttribute("data-state", "unknown");
+    expect(pills[5]).toHaveAttribute("data-substep", "retrieval_evidence_recording");
+    expect(pills[5]).toHaveAttribute("data-state", "unknown");
   });
 
   it("does not infer first retrieval substep running merely because unrelated run events exist", () => {
@@ -763,13 +791,14 @@ describe("retrieval substeps synchronization", () => {
     ];
     // Stage is "current", but NO retrieval event has been emitted yet
     const substeps = deriveRetrievalSubsteps("current", events, "r1");
-    expect(substeps.every((s) => s.state === "pending")).toBe(true);
+    expect(substeps.every((s) => s.state === "unknown" && s.status === "unknown" && s.evidence === "none")).toBe(true);
   });
 
   it("handles failed, cancelled, and stopped phases transitioning substep out of running", () => {
     const failedEvents: RunEvent[] = [
-      { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
-      { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", phase: "failed", message: "index connection dropped", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", run_seq: 1, message: "", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "query_preparation", phase: "completed", run_seq: 2, message: "", timestamp: "" },
+      { kind: "status", run_id: "r1", stage: "retrieval", operation: "candidate_retrieval", phase: "failed", run_seq: 3, message: "index connection dropped", timestamp: "" },
     ];
     const active = deriveActiveRetrievalSubstep(failedEvents, "r1");
     expect(active?.phase).toBe("failed");
@@ -777,11 +806,12 @@ describe("retrieval substeps synchronization", () => {
 
     const substeps = deriveRetrievalSubsteps("current", failedEvents, "r1");
     expect(substeps.map((s) => ({ key: s.key, state: s.state }))).toEqual([
+      { key: "retrieval_method_validation", state: "completed" },
       { key: "query_preparation", state: "completed" },
       { key: "candidate_retrieval", state: "failed" },
-      { key: "relevance_assessment", state: "pending" },
-      { key: "candidate_identification", state: "pending" },
-      { key: "retrieval_evidence_recording", state: "pending" },
+      { key: "relevance_assessment", state: "unknown" },
+      { key: "candidate_identification", state: "unknown" },
+      { key: "retrieval_evidence_recording", state: "unknown" },
     ]);
   });
 });
@@ -1517,9 +1547,9 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
 
   it("strictly scopes retrieval events by runId and distinguishes running vs completed phases", () => {
     const events: RunEvent[] = [
-      { kind: "stage_started", run_id: "other-run", stage: "retrieval", operation: "query_preparation", message: "", timestamp: "" },
+      { kind: "stage_started", run_id: "other-run", stage: "retrieval", operation: "query_preparation", run_seq: 1, message: "", timestamp: "" },
       { kind: "status", run_id: "", stage: "retrieval", operation: "candidate_retrieval", message: "", timestamp: "" }, // untagged
-      { kind: "stage_started", run_id: "target-run", stage: "retrieval", operation: "candidate_retrieval", message: "", phase: "started", timestamp: "" },
+      { kind: "stage_started", run_id: "target-run", stage: "retrieval", operation: "candidate_retrieval", run_seq: 1, message: "", phase: "started", timestamp: "" },
     ];
 
     // 1. With active target-run: other-run and untagged are strictly excluded
@@ -1543,7 +1573,7 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
     // 4. When completed event arrives, isRunning becomes false
     const eventsWithCompletion: RunEvent[] = [
       ...events,
-      { kind: "stage_completed", run_id: "target-run", stage: "retrieval", operation: "candidate_retrieval", message: "", phase: "completed" as const, timestamp: "" },
+      { kind: "stage_completed", run_id: "target-run", stage: "retrieval", operation: "candidate_retrieval", run_seq: 2, message: "", phase: "completed" as const, timestamp: "" },
     ];
     const completedActive = deriveActiveRetrievalSubstep(eventsWithCompletion, "target-run");
     expect(completedActive).toBeDefined();
@@ -1615,14 +1645,14 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
     // Only real active work is shown as current
     expect(candSub?.state).toBe("current");
 
-    // In a stopped run: neither should be marked completed, and in-flight operations are stopped
+    // In a stopped run: parent cancellation must NOT manufacture failure or cancellation -> unknown
     const stoppedSubsteps = deriveRetrievalSubsteps("stopped", events, "run-seq");
     const queryStopped = stoppedSubsteps.find((s) => s.key === "query_preparation");
     const candStopped = stoppedSubsteps.find((s) => s.key === "candidate_retrieval");
     expect(queryStopped?.state).not.toBe("completed");
     expect(candStopped?.state).not.toBe("completed");
-    expect(queryStopped?.state).toBe("stopped");
-    expect(candStopped?.state).toBe("stopped");
+    expect(queryStopped?.state).toBe("unknown");
+    expect(candStopped?.state).toBe("unknown");
 
     // When query_preparation emits explicit completed, it is properly recognized
     const eventsWithExplicit: RunEvent[] = [
@@ -1643,7 +1673,7 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
     expect(substeps.find((s) => s.key === "query_preparation")?.state).toBe("completed");
     expect(substeps.find((s) => s.key === "candidate_retrieval")?.state).toBe("unknown");
     expect(substeps.find((s) => s.key === "relevance_assessment")?.state).toBe("current");
-    expect(substeps.find((s) => s.key === "candidate_identification")?.state).toBe("pending");
+    expect(substeps.find((s) => s.key === "candidate_identification")?.state).toBe("unknown");
   });
 
   it("handles contradictory event sequences conservatively as unknown", () => {
@@ -3801,8 +3831,9 @@ describe("Vault Selection Cancellation and UI State (§4)", () => {
 });
 
 describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persian Localization", () => {
-  it("renders all 5 retrieval substeps in English and Persian with correct labels and accessibility attributes", () => {
+  it("renders all 6 retrieval substeps in English and Persian with correct labels and accessibility attributes", () => {
     const events: RunEvent[] = [
+      { kind: "status", run_id: "r-sub", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r-sub", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r-sub", stage: "retrieval", operation: "candidate_retrieval", phase: "started", message: "", timestamp: "" },
     ];
@@ -3827,6 +3858,7 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
     );
 
     expect(screen.getByLabelText("Retrieval Substeps")).toBeInTheDocument();
+    expect(screen.getByText("Retrieval Method Validation")).toBeInTheDocument();
     expect(screen.getByText("Query Preparation")).toBeInTheDocument();
     expect(screen.getByText("Candidate Retrieval")).toBeInTheDocument();
     expect(screen.getByText("Relevance Assessment")).toBeInTheDocument();
@@ -3853,6 +3885,7 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
     );
 
     expect(screen.getByLabelText("زیرمراحل بازیابی")).toBeInTheDocument();
+    expect(screen.getByText("اعتبارسنجی روش بازیابی")).toBeInTheDocument();
     expect(screen.getByText("آماده‌سازی پرس‌وجو")).toBeInTheDocument();
     expect(screen.getByText("بازیابی کاندیداها")).toBeInTheDocument();
     expect(screen.getByText("ارزیابی ارتباط")).toBeInTheDocument();
@@ -3862,17 +3895,19 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
 
   it("handles interrupted retrieval: cancelled sub-stage halts without completing subsequent sub-stages", () => {
     const events: RunEvent[] = [
+      { kind: "status", run_id: "r-canc", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r-canc", stage: "retrieval", operation: "query_preparation", phase: "completed", message: "", timestamp: "" },
       { kind: "status", run_id: "r-canc", stage: "retrieval", operation: "candidate_retrieval", phase: "cancelled", message: "", timestamp: "" },
     ];
 
     const substeps = deriveRetrievalSubsteps("current", events, "r-canc");
     expect(substeps.map((s) => ({ key: s.key, state: s.state }))).toEqual([
+      { key: "retrieval_method_validation", state: "completed" },
       { key: "query_preparation", state: "completed" },
       { key: "candidate_retrieval", state: "cancelled" },
-      { key: "relevance_assessment", state: "pending" },
-      { key: "candidate_identification", state: "pending" },
-      { key: "retrieval_evidence_recording", state: "pending" },
+      { key: "relevance_assessment", state: "unknown" },
+      { key: "candidate_identification", state: "unknown" },
+      { key: "retrieval_evidence_recording", state: "unknown" },
     ]);
   });
 
@@ -4036,6 +4071,8 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
         kind: "status", stage: "retrieval", operation, phase, run_id: runId, message: "", timestamp: "",
       });
       const events: RunEvent[] = [
+        mk("retrieval_method_validation", "started"),
+        mk("retrieval_method_validation", "completed"),
         mk("query_preparation", "started"),
         mk("query_preparation", "completed"),
         mk("candidate_retrieval", "started"),
@@ -4049,7 +4086,7 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
       ];
 
       const substeps = deriveRetrievalSubsteps("completed", events, runId);
-      expect(substeps).toHaveLength(5);
+      expect(substeps).toHaveLength(6);
       expect(substeps.every((s) => s.state === "completed")).toBe(true);
     });
 
@@ -4059,6 +4096,8 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
         kind: "status", stage: "retrieval", operation, phase, run_id: runId, message: "", timestamp: "",
       });
       const events: RunEvent[] = [
+        mk("retrieval_method_validation", "started"),
+        mk("retrieval_method_validation", "completed"),
         mk("query_preparation", "started"),
         mk("query_preparation", "completed"),
         mk("candidate_retrieval", "started"),
@@ -4068,12 +4107,13 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
       ];
 
       const substeps = deriveRetrievalSubsteps("stopped", events, runId);
-      expect(substeps).toHaveLength(5);
+      expect(substeps).toHaveLength(6);
       expect(substeps[0].state).toBe("completed");
       expect(substeps[1].state).toBe("completed");
-      expect(substeps[2].state).toBe("cancelled");
-      expect(substeps[3].state).toBe("pending");
-      expect(substeps[4].state).toBe("pending");
+      expect(substeps[2].state).toBe("completed");
+      expect(substeps[3].state).toBe("cancelled");
+      expect(substeps[4].state).toBe("unknown");
+      expect(substeps[5].state).toBe("unknown");
     });
 
     it("renders TopNav download links and modal fallback in Persian without hardcoded English", () => {
@@ -4129,6 +4169,2542 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
       );
 
       expect(screen.getAllByText("پیکربندی‌نشده").length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("Phase 4 — Increment 2: Substep UI Transparency and Stage Disaggregation", () => {
+    it("defines the exact canonical substage taxonomies", () => {
+      expect(INPUT_SUBSTAGES.map((s) => s.key)).toEqual([
+        "source_selection",
+        "encoding_boundary",
+        "provenance_id",
+        "letter_count_check",
+        "noise_defense",
+      ]);
+      expect(INGESTION_SUBSTAGES.map((s) => s.key)).toEqual([
+        "reader_selection",
+        "reading",
+        "cleaning",
+        "normalization",
+        "parsing",
+        "chunking",
+        "metadata_extraction",
+        "extraction",
+      ]);
+      expect(RETRIEVAL_SUBSTAGES.map((s) => s.key)).toEqual([
+        "retrieval_method_validation",
+        "query_preparation",
+        "candidate_retrieval",
+        "relevance_assessment",
+        "candidate_identification",
+        "retrieval_evidence_recording",
+      ]);
+    });
+
+    it("derives all 5 Input substages correctly with phased events", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-in", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-in", stage: "input", operation: "encoding_boundary", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-in", stage: "input", operation: "provenance_id", phase: "started", message: "", timestamp: "" },
+      ];
+      const substeps = deriveStageSubsteps("input", events, "r-in");
+      expect(substeps).toHaveLength(5);
+      expect(substeps[0]).toMatchObject({ key: "source_selection", status: "completed", evidence: "direct_stream" });
+      expect(substeps[1]).toMatchObject({ key: "encoding_boundary", status: "completed", evidence: "direct_stream" });
+      expect(substeps[2]).toMatchObject({ key: "provenance_id", status: "running", evidence: "direct_stream" });
+      expect(substeps[3]).toMatchObject({ key: "letter_count_check", status: "unknown", evidence: "none" });
+      expect(substeps[4]).toMatchObject({ key: "noise_defense", status: "unknown", evidence: "none" });
+    });
+
+    it("derives all 8 Ingestion substages correctly with phased events", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "reader_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "reading", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "cleaning", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "normalization", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "parsing", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "chunking", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "metadata_extraction", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "extraction", phase: "completed", message: "", timestamp: "" },
+      ];
+      const substeps = deriveStageSubsteps("ingestion", events, "r-ing");
+      expect(substeps).toHaveLength(8);
+      expect(substeps.every((s) => s.status === "completed" && s.evidence === "direct_stream")).toBe(true);
+    });
+
+    it("classifies skipped intermediate substages as unknown with gap_unconfirmed without proving transport loss", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-gap", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        // encoding_boundary is skipped / unevidenced
+        { kind: "status", run_id: "r-gap", stage: "input", operation: "provenance_id", phase: "completed", message: "", timestamp: "" },
+      ];
+      const substeps = deriveStageSubsteps("input", events, "r-gap");
+      expect(substeps[0]).toMatchObject({ key: "source_selection", status: "completed", evidence: "direct_stream" });
+      expect(substeps[1]).toMatchObject({ key: "encoding_boundary", status: "unknown", evidence: "gap_unconfirmed" });
+      expect(substeps[2]).toMatchObject({ key: "provenance_id", status: "completed", evidence: "direct_stream" });
+    });
+
+    it("conservatively marks unreached substages unknown when predecessor fails without positive causal proof", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-fail", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-fail", stage: "input", operation: "encoding_boundary", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-fail", stage: "input", operation: "provenance_id", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-fail", stage: "input", operation: "letter_count_check", phase: "failed", message: "count < 50", timestamp: "" },
+      ];
+      const substeps = deriveStageSubsteps("input", events, "r-fail");
+      expect(substeps[3]).toMatchObject({ key: "letter_count_check", status: "failed", evidence: "direct_stream" });
+      expect(substeps[4]).toMatchObject({ key: "noise_defense", status: "unknown", evidence: "none", state: "unknown" });
+    });
+
+    it("does NOT falsely mark unstarted substage cancelled when run cancelled at boundary", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-stop", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "stopped", run_id: "r-stop", stage: "input", message: "run cancelled by user", timestamp: "" },
+      ];
+      const substeps = deriveStageSubsteps("input", events, "r-stop");
+      expect(substeps[0]).toMatchObject({ key: "source_selection", status: "completed" });
+      // encoding_boundary was never started: MUST NOT be cancelled
+      expect(substeps[1].status).not.toBe("cancelled");
+      expect(substeps[1].status).toBe("unknown");
+      expect(substeps[1].evidence).toBe("none");
+    });
+
+    it("supports multi-unit retrieval attribution filtering", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "query_preparation", query_unit_id: "unit-1", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "unit-1", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "query_preparation", query_unit_id: "unit-2", phase: "started", message: "", timestamp: "" },
+      ];
+      const unit1Substeps = deriveStageSubsteps("retrieval", events, "r-multi", "unit-1");
+      expect(unit1Substeps.find((s) => s.key === "query_preparation")?.status).toBe("completed");
+      expect(unit1Substeps.find((s) => s.key === "candidate_retrieval")?.status).toBe("completed");
+
+      const unit2Substeps = deriveStageSubsteps("retrieval", events, "r-multi", "unit-2");
+      expect(unit2Substeps.find((s) => s.key === "query_preparation")?.status).toBe("running");
+      expect(unit2Substeps.find((s) => s.key === "candidate_retrieval")?.status).toBe("unknown");
+    });
+
+    it("derives active substep across input, ingestion, and retrieval stages", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-act", stage: "input", operation: "encoding_boundary", phase: "started", message: "", timestamp: "" },
+      ];
+      const active = deriveActiveSubstep("input", events, "r-act");
+      expect(active).toEqual({
+        operation: "encoding_boundary",
+        phase: "started",
+        isRunning: true,
+      });
+    });
+
+    it("detects contradictory explicit terminal events and sets has_conflict with gap_unconfirmed", () => {
+      // Completed followed by Failed
+      const conflictEvents1: RunEvent[] = [
+        { kind: "status", run_id: "r-conf1", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-conf1", stage: "input", operation: "source_selection", phase: "failed", message: "disk error after complete", timestamp: "" },
+      ];
+      const res1 = deriveStageSubsteps("input", conflictEvents1, "r-conf1");
+      const src1 = res1.find((s) => s.key === "source_selection");
+      expect(src1?.has_conflict).toBe(true);
+      expect(src1?.status).toBe("unknown");
+      expect(src1?.evidence).toBe("gap_unconfirmed");
+      expect(src1?.state).toBe("unknown");
+
+      // Completed followed by Cancelled
+      const conflictEvents2: RunEvent[] = [
+        { kind: "status", run_id: "r-conf2", stage: "input", operation: "encoding_boundary", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-conf2", stage: "input", operation: "encoding_boundary", phase: "cancelled", message: "", timestamp: "" },
+      ];
+      const res2 = deriveStageSubsteps("input", conflictEvents2, "r-conf2");
+      const enc2 = res2.find((s) => s.key === "encoding_boundary");
+      expect(enc2?.has_conflict).toBe(true);
+      expect(enc2?.status).toBe("unknown");
+      expect(enc2?.evidence).toBe("gap_unconfirmed");
+
+      // Failed followed by Completed
+      const conflictEvents3: RunEvent[] = [
+        { kind: "status", run_id: "r-conf3", stage: "ingestion", operation: "reading", phase: "failed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-conf3", stage: "ingestion", operation: "reading", phase: "completed", message: "", timestamp: "" },
+      ];
+      const res3 = deriveStageSubsteps("ingestion", conflictEvents3, "r-conf3");
+      const read3 = res3.find((s) => s.key === "reading");
+      expect(read3?.has_conflict).toBe(true);
+      expect(read3?.status).toBe("unknown");
+      expect(read3?.evidence).toBe("gap_unconfirmed");
+    });
+
+    it("recognizes valid lifecycle progression and duplicate terminal events without false conflict", () => {
+      // Started -> Completed
+      const prog1: RunEvent[] = [
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+      ];
+      const res1 = deriveStageSubsteps("input", prog1, "r-prog");
+      const src1 = res1.find((s) => s.key === "source_selection");
+      expect(src1?.has_conflict).toBe(false);
+      expect(src1?.status).toBe("completed");
+      expect(src1?.state).toBe("completed");
+
+      // Duplicate Completed -> Completed
+      const dup: RunEvent[] = [
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+      ];
+      const resDup = deriveStageSubsteps("input", dup, "r-prog");
+      const srcDup = resDup.find((s) => s.key === "source_selection");
+      expect(srcDup?.has_conflict).toBe(false);
+      expect(srcDup?.status).toBe("completed");
+
+      // Started -> Cancelled
+      const canc: RunEvent[] = [
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "encoding_boundary", phase: "started", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-prog", stage: "input", operation: "encoding_boundary", phase: "cancelled", message: "", timestamp: "" },
+      ];
+      const resCanc = deriveStageSubsteps("input", canc, "r-prog");
+      const encCanc = resCanc.find((s) => s.key === "encoding_boundary");
+      expect(encCanc?.has_conflict).toBe(false);
+      expect(encCanc?.status).toBe("cancelled");
+      expect(encCanc?.state).toBe("cancelled");
+    });
+
+    it("strictly requires explicit substage cancellation event and never cancels from run cancellation", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-cancel-test", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-cancel-test", stage: "input", operation: "encoding_boundary", phase: "started", message: "", timestamp: "" },
+        // Run-level cancellation arrives
+        { kind: "stopped", run_id: "r-cancel-test", stage: "cancellation", message: "run cancelled by user", timestamp: "" },
+      ];
+
+      const res = deriveStageSubsteps("input", events, "r-cancel-test");
+      const src = res.find((s) => s.key === "source_selection");
+      const enc = res.find((s) => s.key === "encoding_boundary");
+      const prov = res.find((s) => s.key === "provenance_id");
+
+      expect(src?.status).toBe("completed");
+      // encoding_boundary was started when run stopped, but had NO explicit substage failure or cancellation event,
+      // and NO subsequent substage events exist:
+      // Parent run cancellation does not establish substage failure, cancellation, or gap -> unknown / none / unknown
+      expect(enc?.status).toBe("unknown");
+      expect(enc?.evidence).toBe("none");
+      expect(enc?.state).toBe("unknown");
+      expect(enc?.raw_events).toHaveLength(1);
+
+      // provenance_id was unstarted: must remain unknown / none, NOT cancelled!
+      expect(prov?.status).toBe("unknown");
+      expect(prov?.evidence).toBe("none");
+      expect(prov?.state).toBe("unknown");
+      expect(prov?.raw_events).toHaveLength(0);
+    });
+
+    it("conservatively treats unreached substages as unknown/none and flags sequence inconsistencies", () => {
+      // 1. Conservative unreached: predecessor fails and zero downstream events occur.
+      // Canonical adjacency does not prove causal blockage -> unknown / none
+      const cleanFailEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-fail-clean", stage: "input", operation: "source_selection", phase: "failed", message: "", timestamp: "" },
+      ];
+      const cleanRes = deriveStageSubsteps("input", cleanFailEvents, "r-fail-clean");
+      expect(cleanRes[0].status).toBe("failed");
+      for (let i = 1; i < cleanRes.length; i++) {
+        expect(cleanRes[i].status).toBe("unknown");
+        expect(cleanRes[i].evidence).toBe("none");
+        expect(cleanRes[i].state).toBe("unknown");
+      }
+
+      // 2. Sequence inconsistency: predecessor fails, BUT a downstream substage event is observed
+      const inconsistentEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-fail-inconsistent", stage: "input", operation: "source_selection", phase: "failed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-fail-inconsistent", stage: "input", operation: "provenance_id", phase: "completed", message: "", timestamp: "" },
+      ];
+      const inconstRes = deriveStageSubsteps("input", inconsistentEvents, "r-fail-inconsistent");
+      const encSub = inconstRes.find((s) => s.key === "encoding_boundary");
+      // encoding_boundary had 0 events between failure and downstream event: sequence inconsistency!
+      expect(encSub?.status).toBe("unknown");
+      expect(encSub?.evidence).toBe("gap_unconfirmed");
+      expect(encSub?.state).toBe("unknown");
+    });
+
+    it("consolidates deriveRetrievalSubsteps with deriveStageSubsteps ensuring identical semantics", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-cons", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-cons", stage: "retrieval", operation: "query_preparation", query_unit_id: "u-1", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-cons", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "u-1", phase: "started", message: "", timestamp: "" },
+      ];
+
+      const stageRes = deriveStageSubsteps("retrieval", events, "r-cons", "u-1");
+      const retSubsteps = deriveRetrievalSubsteps("current", events, "r-cons", "u-1");
+
+      expect(retSubsteps).toHaveLength(stageRes.length);
+      for (let i = 0; i < retSubsteps.length; i++) {
+        expect(retSubsteps[i].key).toBe(stageRes[i].key);
+        expect(retSubsteps[i].label).toBe(stageRes[i].label);
+        expect(retSubsteps[i].state).toBe(stageRes[i].state);
+        expect(retSubsteps[i].status).toBe(stageRes[i].status);
+        expect(retSubsteps[i].evidence).toBe(stageRes[i].evidence);
+        expect(retSubsteps[i].has_conflict).toBe(stageRes[i].has_conflict);
+        expect(retSubsteps[i].raw_events).toEqual(stageRes[i].raw_events);
+      }
+    });
+
+    it("preserves raw event evidence history on each substage result for auditability", () => {
+      const events: RunEvent[] = [
+        { kind: "status", run_id: "r-audit-raw", stage: "input", operation: "source_selection", phase: "started", message: "first event", timestamp: "t1" },
+        { kind: "status", run_id: "r-audit-raw", stage: "input", operation: "source_selection", phase: "completed", message: "second event", timestamp: "t2" },
+      ];
+      const res = deriveStageSubsteps("input", events, "r-audit-raw");
+      const src = res.find((s) => s.key === "source_selection");
+      expect(src?.raw_events).toHaveLength(2);
+      expect(src?.raw_events[0].message).toBe("first event");
+      expect(src?.raw_events[1].message).toBe("second event");
+    });
+
+    it("separates global retrieval validation from unit-specific operations without dropping unit evidence in global view", () => {
+      const events: RunEvent[] = [
+        // Global run-level method validation (no query_unit_id)
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "global ready", timestamp: "t0" },
+        // Unit 1 operations
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "query_preparation", query_unit_id: "u-1", phase: "completed", message: "", timestamp: "t1" },
+        // Unit 2 operations
+        { kind: "status", run_id: "r-multi", stage: "retrieval", operation: "query_preparation", query_unit_id: "u-2", phase: "started", message: "", timestamp: "t2" },
+      ];
+
+      // Global view (no queryUnitId): preserves global validation and reflects unit-scoped execution without cross-unit false conflict
+      const globalRes = deriveStageSubsteps("retrieval", events, "r-multi");
+      const globalVal = globalRes.find((s) => s.key === "retrieval_method_validation");
+      const globalPrep = globalRes.find((s) => s.key === "query_preparation");
+      expect(globalVal?.status).toBe("completed");
+      expect(globalVal?.evidence).toBe("direct_stream");
+      expect(globalPrep?.status).toBe("running"); // u-1 completed, u-2 running -> global running without false duplicate conflict
+      expect(globalPrep?.has_conflict).toBe(false);
+      expect(globalPrep?.evidence).toBe("direct_stream");
+
+      // Unit 1 view: does NOT include global validation as unit evidence; includes u-1 events
+      const u1Res = deriveStageSubsteps("retrieval", events, "r-multi", "u-1");
+      const u1Val = u1Res.find((s) => s.key === "retrieval_method_validation");
+      const u1Prep = u1Res.find((s) => s.key === "query_preparation");
+      const u1Cand = u1Res.find((s) => s.key === "candidate_retrieval");
+      expect(u1Val?.status).toBe("unknown"); // global event is not unit evidence
+      expect(u1Val?.evidence).toBe("gap_unconfirmed"); // downstream u-1 event observed
+      expect(u1Prep?.status).toBe("completed"); // u-1 event matched
+      expect(u1Prep?.evidence).toBe("direct_stream");
+      expect(u1Cand?.status).toBe("unknown"); // unevidenced with zero downstream events
+      expect(u1Cand?.evidence).toBe("none");
+
+      // Unit 2 view: u-1 events do NOT leak into u-2
+      const u2Res = deriveStageSubsteps("retrieval", events, "r-multi", "u-2");
+      const u2Prep = u2Res.find((s) => s.key === "query_preparation");
+      expect(u2Prep?.status).toBe("running"); // u-2 is started, not completed
+    });
+
+    it("enforces strict unit isolation when queryUnitId is provided and represents multiple active units independently", () => {
+      const events: RunEvent[] = [
+        // Global retrieval event without query_unit_id
+        { kind: "status", run_id: "r-act-ret", stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", run_seq: 1, message: "", timestamp: "t0" },
+        // Unit 1 retrieval events
+        { kind: "status", run_id: "r-act-ret", stage: "retrieval", operation: "query_preparation", query_unit_id: "u-1", phase: "completed", run_seq: 2, message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-act-ret", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "u-1", phase: "started", run_seq: 3, message: "", timestamp: "t2" },
+        // Unit 2 retrieval event
+        { kind: "status", run_id: "r-act-ret", stage: "retrieval", operation: "query_preparation", query_unit_id: "u-2", phase: "started", run_seq: 4, message: "", timestamp: "t3" },
+      ];
+
+      // Unit 1 view: accepts only u-1 events; rejects u-2 and rejects global retrieval_method_validation
+      const u1Active = deriveActiveSubstep("retrieval", events, "r-act-ret", false, "u-1");
+      expect(u1Active).toEqual({
+        operation: "candidate_retrieval",
+        phase: "started",
+        isRunning: true,
+        queryUnitId: "u-1",
+      });
+
+      // Unit 2 view: accepts only u-2 events; rejects u-1 and rejects global events
+      const u2Active = deriveActiveSubstep("retrieval", events, "r-act-ret", false, "u-2");
+      expect(u2Active).toEqual({
+        operation: "query_preparation",
+        phase: "started",
+        isRunning: true,
+        queryUnitId: "u-2",
+      });
+
+      // Global multi-unit state preserves both units independently without collapsing them into one scalar unit
+      const globalState = deriveActiveRetrievalState(events, "r-act-ret");
+      expect(globalState.units).toEqual([
+        { operation: "candidate_retrieval", phase: "started", isRunning: true, queryUnitId: "u-1" },
+        { operation: "query_preparation", phase: "started", isRunning: true, queryUnitId: "u-2" },
+      ]);
+      expect(globalState.orderingUnavailable).toBe(false);
+      expect(deriveActiveSubstep("retrieval", events, "r-act-ret")).toBeUndefined();
+    });
+
+    it("conservatively handles phase='stopped' preserving actual event provenance without manufacturing failed or cancelled", () => {
+      // 1. Directly observed stopped event:
+      // Operational status is unknown (never failed or cancelled); evidence preserves actual provenance: direct_stream
+      const directStopEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-stop-direct", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-stop-direct", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t2" },
+      ];
+      const directRes = deriveStageSubsteps("input", directStopEvents, "r-stop-direct");
+      const directSrc = directRes.find((s) => s.key === "source_selection");
+      expect(directSrc?.status).toBe("unknown");
+      expect(directSrc?.status).not.toBe("failed");
+      expect(directSrc?.status).not.toBe("cancelled");
+      expect(directSrc?.evidence).toBe("direct_stream");
+      expect(directSrc?.state).toBe("unknown");
+      expect(directSrc?.has_conflict).toBe(false);
+
+      // Genuinely unevidenced substage remains unknown / none:
+      const directNoise = directRes.find((s) => s.key === "noise_defense");
+      expect(directNoise?.status).toBe("unknown");
+      expect(directNoise?.evidence).toBe("none");
+      expect(directNoise?.state).toBe("unknown");
+
+      // 2. Replayed stopped event:
+      // Preserves replayed_stream provenance
+      const replayedStopEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-stop-replay", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-stop-replay", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t2", replayed: true } as any,
+      ];
+      const replayedRes = deriveStageSubsteps("input", replayedStopEvents, "r-stop-replay");
+      const replayedSrc = replayedRes.find((s) => s.key === "source_selection");
+      expect(replayedSrc?.status).toBe("unknown");
+      expect(replayedSrc?.evidence).toBe("replayed_stream");
+      expect(replayedSrc?.state).toBe("unknown");
+
+      // 3. Stopped event followed by positive downstream sequence inconsistency:
+      // Earlier substage stopped, but later substage completed -> gap_unconfirmed
+      const inconsistentStopEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-stop-inconsistent", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t1" },
+        { kind: "status", run_id: "r-stop-inconsistent", stage: "input", operation: "provenance_id", phase: "completed", message: "provenance ok", timestamp: "t2" },
+      ];
+      const inconsistentRes = deriveStageSubsteps("input", inconsistentStopEvents, "r-stop-inconsistent");
+      const incSrc = inconsistentRes.find((s) => s.key === "source_selection");
+      expect(incSrc?.status).toBe("unknown");
+      expect(incSrc?.evidence).toBe("gap_unconfirmed");
+      expect(incSrc?.state).toBe("unknown");
+
+      // 4. Contradiction: phase='stopped' combined with phase='completed':
+      // Must flag sequence conflict (terminalCount > 1) -> unknown / gap_unconfirmed with has_conflict: true
+      const conflictEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-stop-conf", stage: "input", operation: "encoding_boundary", phase: "completed", message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-stop-conf", stage: "input", operation: "encoding_boundary", phase: "stopped", message: "", timestamp: "t2" },
+      ];
+      const resConf = deriveStageSubsteps("input", conflictEvents, "r-stop-conf");
+      const encConf = resConf.find((s) => s.key === "encoding_boundary");
+      expect(encConf?.has_conflict).toBe(true);
+      expect(encConf?.status).toBe("unknown");
+      expect(encConf?.evidence).toBe("gap_unconfirmed");
+
+      // 5. deriveActiveSubstep handles phase='stopped': isRunning is false
+      const activeStop = deriveActiveSubstep("input", directStopEvents, "r-stop-direct");
+      expect(activeStop).toEqual({
+        operation: "source_selection",
+        phase: "stopped",
+        isRunning: false,
+      });
+    });
+
+    it("enforces Decisive-Evidence Provenance across all live, replayed, and mixed scenarios", () => {
+      // 1. All-live history: live started -> live completed
+      const allLiveEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-all-live", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-all-live", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "t2" },
+      ];
+      const allLiveRes = deriveStageSubsteps("input", allLiveEvents, "r-all-live");
+      const allLiveSub = allLiveRes.find((s) => s.key === "source_selection");
+      expect(allLiveSub?.status).toBe("completed");
+      expect(allLiveSub?.evidence).toBe("direct_stream");
+      expect(allLiveSub?.state).toBe("completed");
+
+      // 2. All-replayed history: replayed started -> replayed completed
+      const allReplayedEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-all-replay", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-all-replay", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "t2", replayed: true } as any,
+      ];
+      const allReplayedRes = deriveStageSubsteps("input", allReplayedEvents, "r-all-replay");
+      const allReplayedSub = allReplayedRes.find((s) => s.key === "source_selection");
+      expect(allReplayedSub?.status).toBe("completed");
+      expect(allReplayedSub?.evidence).toBe("replayed_stream");
+      expect(allReplayedSub?.state).toBe("completed");
+
+      // 3. Replayed started followed by live completed:
+      // Decisive event is live completed -> completed / direct_stream
+      const replayedStartedLiveCompleted: RunEvent[] = [
+        { kind: "status", run_id: "r-rep-start-live-comp", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-rep-start-live-comp", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "t2" },
+      ];
+      const res3 = deriveStageSubsteps("input", replayedStartedLiveCompleted, "r-rep-start-live-comp");
+      const sub3 = res3.find((s) => s.key === "source_selection");
+      expect(sub3?.status).toBe("completed");
+      expect(sub3?.evidence).toBe("direct_stream");
+      expect(sub3?.state).toBe("completed");
+
+      // 4. Live started followed by replayed completed:
+      // Decisive event is replayed completed -> completed / replayed_stream
+      const liveStartedReplayedCompleted: RunEvent[] = [
+        { kind: "status", run_id: "r-live-start-rep-comp", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-live-start-rep-comp", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "t2", replayed: true } as any,
+      ];
+      const res4 = deriveStageSubsteps("input", liveStartedReplayedCompleted, "r-live-start-rep-comp");
+      const sub4 = res4.find((s) => s.key === "source_selection");
+      expect(sub4?.status).toBe("completed");
+      expect(sub4?.evidence).toBe("replayed_stream");
+      expect(sub4?.state).toBe("completed");
+
+      // 5. Replayed started followed by live stopped:
+      // Decisive event is live stopped -> unknown / direct_stream (never mapped to failed or cancelled)
+      const replayedStartedLiveStopped: RunEvent[] = [
+        { kind: "status", run_id: "r-rep-start-live-stop", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-rep-start-live-stop", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t2" },
+      ];
+      const res5 = deriveStageSubsteps("input", replayedStartedLiveStopped, "r-rep-start-live-stop");
+      const sub5 = res5.find((s) => s.key === "source_selection");
+      expect(sub5?.status).toBe("unknown");
+      expect(sub5?.status).not.toBe("failed");
+      expect(sub5?.status).not.toBe("cancelled");
+      expect(sub5?.evidence).toBe("direct_stream");
+      expect(sub5?.state).toBe("unknown");
+      expect(sub5?.has_conflict).toBe(false);
+
+      // 6. Live started followed by replayed stopped:
+      // Decisive event is replayed stopped -> unknown / replayed_stream
+      const liveStartedReplayedStopped: RunEvent[] = [
+        { kind: "status", run_id: "r-live-start-rep-stop", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1" },
+        { kind: "status", run_id: "r-live-start-rep-stop", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t2", replayed: true } as any,
+      ];
+      const res6 = deriveStageSubsteps("input", liveStartedReplayedStopped, "r-live-start-rep-stop");
+      const sub6 = res6.find((s) => s.key === "source_selection");
+      expect(sub6?.status).toBe("unknown");
+      expect(sub6?.evidence).toBe("replayed_stream");
+      expect(sub6?.state).toBe("unknown");
+      expect(sub6?.has_conflict).toBe(false);
+
+      // 7. Mixed provenance with positive downstream sequence inconsistency:
+      // Replayed started + live stopped on source_selection, BUT downstream provenance_id completed -> gap_unconfirmed
+      const mixedDownstreamInconsistency: RunEvent[] = [
+        { kind: "status", run_id: "r-mix-inconsist", stage: "input", operation: "source_selection", phase: "started", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-mix-inconsist", stage: "input", operation: "source_selection", phase: "stopped", message: "halted", timestamp: "t2" },
+        { kind: "status", run_id: "r-mix-inconsist", stage: "input", operation: "provenance_id", phase: "completed", message: "", timestamp: "t3" },
+      ];
+      const res7 = deriveStageSubsteps("input", mixedDownstreamInconsistency, "r-mix-inconsist");
+      const sub7 = res7.find((s) => s.key === "source_selection");
+      expect(sub7?.status).toBe("unknown");
+      expect(sub7?.evidence).toBe("gap_unconfirmed");
+      expect(sub7?.state).toBe("unknown");
+
+      // 8. Contradictory terminal events across mixed provenance:
+      // Replayed completed followed by live failed -> gap_unconfirmed with has_conflict: true
+      const mixedContradictoryEvents: RunEvent[] = [
+        { kind: "status", run_id: "r-mix-conflict", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "t1", replayed: true } as any,
+        { kind: "status", run_id: "r-mix-conflict", stage: "input", operation: "source_selection", phase: "failed", message: "disk error", timestamp: "t2" },
+      ];
+      const res8 = deriveStageSubsteps("input", mixedContradictoryEvents, "r-mix-conflict");
+      const sub8 = res8.find((s) => s.key === "source_selection");
+      expect(sub8?.has_conflict).toBe(true);
+      expect(sub8?.status).toBe("unknown");
+      expect(sub8?.evidence).toBe("gap_unconfirmed");
+
+      // 9. Genuine absence of substage-specific evidence:
+      // Unreached downstream substage without events -> unknown / none
+      const res9 = deriveStageSubsteps("input", allLiveEvents, "r-all-live");
+      const unreachedSub = res9.find((s) => s.key === "noise_defense");
+      expect(unreachedSub?.status).toBe("unknown");
+      expect(unreachedSub?.evidence).toBe("none");
+      expect(unreachedSub?.state).toBe("unknown");
+
+      // 10. Preservation of raw_events and individual replay flags:
+      // Ensure raw_events retains every event with intact original properties
+      expect(sub3?.raw_events).toHaveLength(2);
+      expect((sub3?.raw_events?.[0] as any)?.replayed).toBe(true);
+      expect((sub3?.raw_events?.[1] as any)?.replayed).toBeUndefined();
+      expect(sub3?.raw_events?.[0].phase).toBe("started");
+      expect(sub3?.raw_events?.[1].phase).toBe("completed");
+    });
+
+    it("renders conflict badge in Workflow component when substep has_conflict is true", () => {
+      const testState: any = {
+        appLanguage: "en",
+        run: {
+          run_id: "r-ui-conflict",
+          current_stage: "input",
+          stopped: false,
+          status: "RUNNING",
+        },
+        runEvents: [
+          { kind: "status", run_id: "r-ui-conflict", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
+          { kind: "status", run_id: "r-ui-conflict", stage: "input", operation: "source_selection", phase: "failed", message: "", timestamp: "" },
+        ],
+      };
+
+      render(
+        <StoreContext.Provider value={{ state: testState } as any}>
+          <Workflow />
+        </StoreContext.Provider>
+      );
+
+      const pills = screen.getAllByRole("listitem").filter((el) => el.classList.contains("substep-pill"));
+      const srcPill = pills.find((el) => el.getAttribute("data-substep") === "source_selection");
+      expect(srcPill).toBeDefined();
+      expect(srcPill).toHaveAttribute("data-conflict", "true");
+      expect(srcPill).toHaveAttribute("data-status", "unknown");
+      expect(srcPill).toHaveAttribute("data-state", "unknown");
+
+      const conflictTag = srcPill?.querySelector(".substep-conflict-tag");
+      expect(conflictTag).toBeDefined();
+      expect(conflictTag?.textContent).toBe("Conflict");
+    });
+  });
+});
+
+describe("Phase 4 Blocker 1 & 2 Remediation: Live Retrieval UI, Eviction, and Replay Provenance", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+  });
+
+  it("renders all five unit-scoped operational Retrieval substeps in global Workflow and CurrentAudit using exact backend event shape", () => {
+    const runId = "run-live-shape-1";
+    const qid = "qu-live-001";
+    const liveBackendEvents: Array<RunEvent & Record<string, unknown>> = [
+      { seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-01-01T00:00:01Z" },
+      { seq: 2, run_seq: 2, kind: "stage_started", run_id: runId, stage: "retrieval", message: "starting retrieval", timestamp: "2026-01-01T00:00:02Z" },
+      { seq: 3, run_seq: 3, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", strategy: "lexical", message: "Validated retrieval method: lexical", timestamp: "2026-01-01T00:00:03Z" },
+      { seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: qid, phase: "started", message: `Preparing search query for unit '${qid}'`, timestamp: "2026-01-01T00:00:04Z" },
+      { seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: qid, phase: "completed", query_terms_count: 6, message: `Query prepared: 6 terms extracted from '${qid}'`, timestamp: "2026-01-01T00:00:05Z" },
+      { seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: qid, phase: "started", message: "Searching corpus of 12 items", timestamp: "2026-01-01T00:00:06Z" },
+      { seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: qid, phase: "completed", matched_count: 4, corpus_size: 12, message: "Candidate retrieval: 4 matching units found from 12 corpus items", timestamp: "2026-01-01T00:00:07Z" },
+      { seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "retrieval", operation: "relevance_assessment", query_unit_id: qid, phase: "started", message: "Evaluating relevance of 4 candidate units", timestamp: "2026-01-01T00:00:08Z" },
+      { seq: 9, run_seq: 9, kind: "status", run_id: runId, stage: "retrieval", operation: "relevance_assessment", query_unit_id: qid, phase: "completed", assessed_count: 4, message: "Relevance assessment: 4 candidates evaluated", timestamp: "2026-01-01T00:00:09Z" },
+      { seq: 10, run_seq: 10, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_identification", query_unit_id: qid, phase: "started", message: "Establishing stable candidate identities for 4 assessments", timestamp: "2026-01-01T00:00:10Z" },
+      { seq: 11, run_seq: 11, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_identification", query_unit_id: qid, phase: "completed", candidate_count: 3, message: "Candidate identification: 3 distinct, stable candidate identities established", timestamp: "2026-01-01T00:00:11Z" },
+      { seq: 12, run_seq: 12, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_evidence_recording", query_unit_id: qid, phase: "started", message: `Recording retrieval evidence for unit '${qid}'`, timestamp: "2026-01-01T00:00:12Z" },
+    ];
+
+    const state: any = {
+      appLanguage: "en",
+      retrievalType: "lexical",
+      run: {
+        run_id: runId,
+        current_stage: "retrieval",
+        stopped: false,
+        status: "recording evidence",
+        review_state: "awaiting_review",
+      },
+      runEvents: liveBackendEvents,
+    };
+
+    render(
+      <StoreContext.Provider value={{ state, liveCancel: vi.fn(), liveAvailable: true } as any}>
+        <CurrentAudit />
+        <Workflow />
+      </StoreContext.Provider>,
+    );
+
+    // CurrentAudit active substep badge must show live unit-scoped operational Retrieval substep
+    const auditSection = screen.getByLabelText("Current Audit");
+    const badge = auditSection.querySelector("[data-query-unit-id]");
+    expect(badge).not.toBeNull();
+    expect(badge).toHaveAttribute("data-query-unit-id", qid);
+    expect(badge).toHaveAttribute("data-phase", "started");
+    expect(badge?.textContent).toContain("Retrieval Evidence Recording");
+    expect(badge?.textContent).toContain(`Unit: ${qid}`);
+
+    // Global Workflow Retrieval list must show method validation + 4 completed + 1 current (NOT stuck at unknown!)
+    const retrievalLi = screen.getByRole("listitem", { name: /^RETRIEVAL:/i });
+    const globalList = within(retrievalLi).getByRole("list", { name: "Retrieval Substeps" });
+    const pills = within(globalList).getAllByRole("listitem");
+    expect(pills).toHaveLength(6);
+    expect(pills[0]).toHaveAttribute("data-substep", "retrieval_method_validation");
+    expect(pills[0]).toHaveAttribute("data-status", "completed");
+    expect(pills[1]).toHaveAttribute("data-substep", "query_preparation");
+    expect(pills[1]).toHaveAttribute("data-status", "completed");
+    expect(pills[2]).toHaveAttribute("data-substep", "candidate_retrieval");
+    expect(pills[2]).toHaveAttribute("data-status", "completed");
+    expect(pills[3]).toHaveAttribute("data-substep", "relevance_assessment");
+    expect(pills[3]).toHaveAttribute("data-status", "completed");
+    expect(pills[4]).toHaveAttribute("data-substep", "candidate_identification");
+    expect(pills[4]).toHaveAttribute("data-status", "completed");
+    expect(pills[5]).toHaveAttribute("data-substep", "retrieval_evidence_recording");
+    expect(pills[5]).toHaveAttribute("data-status", "running");
+  });
+
+  it("renders multi-unit global Retrieval substeps and isolated per-unit lists without cross-unit contamination", () => {
+    const runId = "run-multi-unit-ui";
+    const events: RunEvent[] = [
+      { seq: 1, run_seq: 1, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", strategy: "lexical", message: "ok", timestamp: "2026-01-01T00:00:01Z" },
+      // Unit A completed all 5 operational capabilities
+      { seq: 2, run_seq: 2, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-a", phase: "started", message: "", timestamp: "2026-01-01T00:00:02Z" },
+      { seq: 3, run_seq: 3, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-a", phase: "completed", message: "", timestamp: "2026-01-01T00:00:03Z" },
+      { seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-a", phase: "started", message: "", timestamp: "2026-01-01T00:00:04Z" },
+      { seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-a", phase: "completed", message: "", timestamp: "2026-01-01T00:00:05Z" },
+      { seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "retrieval", operation: "relevance_assessment", query_unit_id: "qu-a", phase: "started", message: "", timestamp: "2026-01-01T00:00:06Z" },
+      { seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "retrieval", operation: "relevance_assessment", query_unit_id: "qu-a", phase: "completed", message: "", timestamp: "2026-01-01T00:00:07Z" },
+      { seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_identification", query_unit_id: "qu-a", phase: "started", message: "", timestamp: "2026-01-01T00:00:08Z" },
+      { seq: 9, run_seq: 9, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_identification", query_unit_id: "qu-a", phase: "completed", message: "", timestamp: "2026-01-01T00:00:09Z" },
+      { seq: 10, run_seq: 10, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_evidence_recording", query_unit_id: "qu-a", phase: "started", message: "", timestamp: "2026-01-01T00:00:10Z" },
+      { seq: 11, run_seq: 11, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_evidence_recording", query_unit_id: "qu-a", phase: "completed", message: "", timestamp: "2026-01-01T00:00:11Z" },
+      // Unit B only completed query_preparation and is running candidate_retrieval
+      { seq: 12, run_seq: 12, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-b", phase: "started", message: "", timestamp: "2026-01-01T00:00:12Z" },
+      { seq: 13, run_seq: 13, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-b", phase: "completed", message: "", timestamp: "2026-01-01T00:00:13Z" },
+      { seq: 14, run_seq: 14, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-b", phase: "started", message: "", timestamp: "2026-01-01T00:00:14Z" },
+    ];
+
+    const unitViews = deriveRetrievalUnitSubsteps("current", events, runId);
+    expect(unitViews).toHaveLength(2);
+    expect(unitViews.map((u) => u.queryUnitId)).toEqual(["qu-a", "qu-b"]);
+    expect(unitViews[0].substeps).toHaveLength(5);
+    expect(unitViews[0].substeps.every((s) => s.status === "completed")).toBe(true);
+    expect(unitViews[1].substeps[0].status).toBe("completed");
+    expect(unitViews[1].substeps[1].status).toBe("running");
+    expect(unitViews[1].substeps[2].status).toBe("unknown");
+
+    const state: any = {
+      appLanguage: "en",
+      run: { run_id: runId, current_stage: "retrieval", stopped: false, status: "running", review_state: "awaiting_review" },
+      runEvents: events,
+    };
+
+    render(
+      <StoreContext.Provider value={{ state } as any}>
+        <Workflow />
+      </StoreContext.Provider>,
+    );
+
+    const retrievalLi = screen.getByRole("listitem", { name: /^RETRIEVAL:/i });
+    const globalList = within(retrievalLi).getByRole("list", { name: "Retrieval Substeps" });
+    const globalPills = within(globalList).getAllByRole("listitem");
+    expect(globalPills[0]).toHaveAttribute("data-status", "completed"); // global validation
+    expect(globalPills[1]).toHaveAttribute("data-status", "completed"); // query_preparation completed in BOTH units
+    expect(globalPills[1]).not.toHaveAttribute("data-conflict"); // NO false duplicate conflict across units
+    expect(globalPills[2]).toHaveAttribute("data-status", "running"); // candidate_retrieval running in qu-b
+
+    const unitContainer = screen.getByTestId("retrieval-unit-substeps");
+    const quAList = within(unitContainer).getByRole("list", { name: "Retrieval Substeps for Unit qu-a" });
+    const quBList = within(unitContainer).getByRole("list", { name: "Retrieval Substeps for Unit qu-b" });
+    expect(within(quAList).getAllByRole("listitem")[4]).toHaveAttribute("data-status", "completed");
+    expect(within(quBList).getAllByRole("listitem")[1]).toHaveAttribute("data-status", "running");
+    expect(within(quBList).getAllByRole("listitem")[4]).toHaveAttribute("data-status", "unknown");
+  });
+
+  it("propagates SSE transport_eviction and event: replay through StoreProvider into Workflow and CurrentAudit without fabricating failures", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "test-token",
+      instanceId: "inst-ui-sse",
+      version: "0.1.0",
+    };
+
+    const runId = "run-sse-e2e";
+    const encoder = new TextEncoder();
+    const frames = [
+      `id: 1\nevent: replay\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-01-01T00:00:01Z" })}\n\n`,
+      `id: 2\nevent: replay\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "prepared", timestamp: "2026-01-01T00:00:02Z" })}\n\n`,
+      `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "completed", message: "retrieved", timestamp: "2026-01-01T00:00:03Z" })}\n\n`,
+      `event: error\ndata: ${JSON.stringify({ error: "transport_eviction", cursor: 3, min_seq: 10, total_evicted: 7 })}\n\n`,
+    ].map((f) => encoder.encode(f));
+    let closed = false;
+    const sseBody = {
+      getReader: () => ({
+        read: async () => {
+          if (closed || frames.length === 0) {
+            return { done: true as const, value: undefined };
+          }
+          return { done: false as const, value: frames.shift()! };
+        },
+        cancel: async () => {
+          closed = true;
+        },
+      }),
+    } as unknown as ReadableStream<Uint8Array>;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return { ok: true, body: sseBody } as Response;
+        }
+        if (url === "/api/health") {
+          return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-ui-sse" }) } as Response;
+        }
+        if (url === "/api/state") {
+          return { ok: true, json: async () => ({ instance_id: "inst-ui-sse", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+        }
+        if (url === "/api/journals") {
+          return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+        }
+        return { ok: true, json: async () => ({}) } as Response;
+      }),
+    );
+
+    function StateProbe() {
+      const { state, liveError } = useStore();
+      return (
+        <div
+          data-testid="probe"
+          data-stopped={String(state.run.stopped)}
+          data-outcome={String(state.inputOutcome)}
+          data-live-error={String(liveError)}
+          data-event-count={String(state.runEvents.length)}
+        />
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <StateProbe />
+        <CurrentAudit />
+        <Workflow />
+      </StoreProvider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("transport-eviction-notice")).toBeInTheDocument();
+    });
+
+    // Transport eviction notice visible & timeline marks history incomplete
+    const evictionBanner = screen.getByTestId("transport-eviction-notice");
+    expect(evictionBanner).toHaveAttribute("data-transport-eviction", "true");
+    expect(evictionBanner.textContent).toContain("7");
+    expect(screen.getByTestId("current-audit-transport-eviction")).toBeInTheDocument();
+
+    const probe = screen.getByTestId("probe");
+    // Prior events preserved; run NOT marked stopped or failed; transport error NEVER entered runEvents
+    expect(probe).toHaveAttribute("data-stopped", "false");
+    expect(probe).toHaveAttribute("data-outcome", "null");
+    expect(probe).toHaveAttribute("data-live-error", "transport_eviction");
+    expect(probe).toHaveAttribute("data-event-count", "3");
+
+    const retrievalLi = screen.getByRole("listitem", { name: /^RETRIEVAL:/i });
+    const pills = within(within(retrievalLi).getByRole("list", { name: "Retrieval Substeps" })).getAllByRole("listitem");
+    // query_preparation came via event: replay -> replayed_stream
+    expect(pills[1]).toHaveAttribute("data-status", "completed");
+    expect(pills[1]).toHaveAttribute("data-evidence", "replayed_stream");
+    // candidate_retrieval came via event: message -> direct_stream
+    expect(pills[2]).toHaveAttribute("data-status", "completed");
+    expect(pills[2]).toHaveAttribute("data-evidence", "direct_stream");
+    // Check C did NOT fabricate structural_inference on eviction
+    const checkC = within(retrievalLi).queryByTestId("retrieval-check-c");
+    if (checkC) {
+      expect(checkC.innerHTML).not.toContain("structural_inference");
+    }
+    const timeline = retrievalLi.closest("ol.timeline");
+    expect(timeline).toHaveAttribute("data-history-complete", "false");
+  });
+});
+
+describe("Phase 4 Final Hardening: Frontend Event-History Truncation", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+  });
+
+  function makeSeqEvent(runId: string, n: number, overrides: Partial<RunEvent> = {}): RunEvent {
+    return {
+      seq: n,
+      run_seq: n,
+      kind: n === 1 ? "run_started" : "status",
+      run_id: runId,
+      stage: n === 1 ? "input" : "retrieval",
+      message: `ev-${n}`,
+      timestamp: `2026-01-01T00:00:${String(n % 60).padStart(2, "0")}Z`,
+      ...overrides,
+    };
+  }
+
+  it("retains full history below and exactly at MAX_RUN_EVENTS without false truncation notice", () => {
+    const dedupBelow = createBoundedEventDeduplicator();
+    let events: RunEvent[] = [];
+    let trunc: any = null;
+    for (let i = 1; i <= 5; i++) {
+      const r = appendRunEventWithRetention(events, makeSeqEvent("r-below", i), "r-below", trunc, dedupBelow);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    expect(events).toHaveLength(5);
+    expect(trunc).toBeNull();
+
+    const dedupExact = createBoundedEventDeduplicator();
+    let exactEvents: RunEvent[] = [];
+    let exactTrunc: any = null;
+    for (let i = 1; i <= MAX_RUN_EVENTS; i++) {
+      const r = appendRunEventWithRetention(exactEvents, makeSeqEvent("r-exact", i), "r-exact", exactTrunc, dedupExact);
+      exactEvents = r.events;
+      exactTrunc = r.localHistoryTruncation;
+    }
+    expect(exactEvents).toHaveLength(MAX_RUN_EVENTS);
+    expect(exactTrunc).toBeNull();
+  });
+
+  it("records explicit truncation metadata beyond MAX_RUN_EVENTS and deduplicates replayed copies without false loss", () => {
+    const dedup = createBoundedEventDeduplicator();
+    let events: RunEvent[] = [];
+    let trunc: any = null;
+    for (let i = 1; i <= MAX_RUN_EVENTS; i++) {
+      const r = appendRunEventWithRetention(events, makeSeqEvent("r-dup-test", i), "r-dup-test", trunc, dedup);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    expect(trunc).toBeNull();
+
+    // Redeliver 25 already-seen events marked replayed: true — must NOT trigger truncation or alter identities
+    for (let i = 1; i <= 25; i++) {
+      const replayDup = makeSeqEvent("r-dup-test", i, { replayed: true });
+      const r = appendRunEventWithRetention(events, replayDup, "r-dup-test", trunc, dedup);
+      expect(r.wasDuplicate).toBe(true);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    expect(events).toHaveLength(MAX_RUN_EVENTS);
+    expect(events[0].seq).toBe(1);
+    expect(trunc).toBeNull();
+
+    // Now exceed the limit with 5 genuinely new unique events (201..205)
+    for (let i = MAX_RUN_EVENTS + 1; i <= MAX_RUN_EVENTS + 5; i++) {
+      const r = appendRunEventWithRetention(events, makeSeqEvent("r-dup-test", i), "r-dup-test", trunc, dedup);
+      expect(r.wasDuplicate).toBe(false);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    expect(events).toHaveLength(MAX_RUN_EVENTS);
+    expect(events[0].seq).toBe(6);
+    expect(events[MAX_RUN_EVENTS - 1].seq).toBe(MAX_RUN_EVENTS + 5);
+    expect(trunc).toMatchObject({
+      runId: "r-dup-test",
+      retainedLimit: MAX_RUN_EVENTS,
+      droppedCount: 5,
+      sequenceDomain: "both",
+      seqRange: { minDropped: 1, maxDropped: 5, minRetained: 6 },
+      runSeqRange: { minDropped: 1, maxDropped: 5, minRetained: 6 },
+    });
+  });
+
+  it("exercises StoreProvider-to-Workflow path for local truncation, remount persistence, eviction distinction, and fresh-run reset", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "test-token",
+      instanceId: "inst-trunc",
+      version: "0.1.0",
+    };
+
+    let pushFrame: ((chunk: string) => void) | null = null;
+    const sseBody = {
+      getReader: () => ({
+        read: () =>
+          new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            const encoder = new TextEncoder();
+            pushFrame = (chunk: string) => resolve({ done: false, value: encoder.encode(chunk) });
+          }),
+        cancel: async () => undefined,
+      }),
+    } as unknown as ReadableStream<Uint8Array>;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return { ok: true, body: sseBody } as Response;
+        }
+        if (url === "/api/run") {
+          return { ok: true, json: async () => ({ run_id: "r-fresh-2", accepted: true, reason: "" }) } as Response;
+        }
+        if (url === "/api/health") {
+          return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-trunc" }) } as Response;
+        }
+        if (url === "/api/state") {
+          return { ok: true, json: async () => ({ instance_id: "inst-trunc", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+        }
+        return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function Harness() {
+      storeApi = useStore();
+      const [showWorkflow, setShowWorkflow] = useState(true);
+      return (
+        <div>
+          <button type="button" onClick={() => setShowWorkflow((v) => !v)}>toggle-wf</button>
+          <div
+            data-testid="hist-probe"
+            data-len={String(storeApi.state.runEvents.length)}
+            data-stopped={String(storeApi.state.run.stopped)}
+            data-outcome={String(storeApi.state.inputOutcome)}
+            data-oldest={String(storeApi.state.runEvents[0]?.seq ?? "")}
+            data-trunc={String(storeApi.state.localHistoryTruncation?.droppedCount ?? 0)}
+            data-evict={String(storeApi.state.transportEviction?.totalEvicted ?? 0)}
+          />
+          <CurrentAudit />
+          {showWorkflow && <Workflow />}
+        </div>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Harness />
+      </StoreProvider>,
+    );
+
+    const run1 = "r-trunc-live";
+    // Below / at limit: 200 unique events -> no truncation notice
+    act(() => {
+      for (let i = 1; i <= MAX_RUN_EVENTS; i++) {
+        storeApi.applyEvent(makeSeqEvent(run1, i));
+      }
+    });
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+    expect(document.querySelector("section.workflow-panel ol.timeline")).not.toHaveAttribute("data-history-complete", "false");
+
+    // Duplicate replay delivery at capacity -> still no false truncation
+    act(() => {
+      storeApi.applyEvent(makeSeqEvent(run1, 1, { replayed: true }));
+      storeApi.applyEvent(makeSeqEvent(run1, 50, { replayed: true }));
+    });
+    expect(screen.getByTestId("hist-probe")).toHaveAttribute("data-len", String(MAX_RUN_EVENTS));
+    expect(screen.getByTestId("hist-probe")).toHaveAttribute("data-oldest", "1");
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+
+    // Overflow with 3 more events + operational Retrieval substep that must remain healthy (not failed or gap_unconfirmed)
+    act(() => {
+      storeApi.applyEvent(
+        makeSeqEvent(run1, 201, { stage: "retrieval", operation: "retrieval_method_validation", phase: "completed" }),
+      );
+      storeApi.applyEvent(
+        makeSeqEvent(run1, 202, { stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed" }),
+      );
+      storeApi.applyEvent(
+        makeSeqEvent(run1, 203, { stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started" }),
+      );
+    });
+
+    const localBanner = screen.getByTestId("local-truncation-notice");
+    expect(localBanner).toHaveAttribute("data-local-truncation", "true");
+    expect(localBanner).toHaveAttribute("data-dropped-count", "3");
+    expect(localBanner.textContent).not.toContain("Transport buffer evicted");
+    expect(screen.getByTestId("current-audit-local-truncation")).toBeInTheDocument();
+    expect(screen.queryByTestId("transport-eviction-notice")).toBeNull();
+
+    const timeline = document.querySelector("ol.timeline");
+    expect(timeline).toHaveAttribute("data-history-complete", "false");
+
+    const probe = screen.getByTestId("hist-probe");
+    expect(probe).toHaveAttribute("data-len", String(MAX_RUN_EVENTS));
+    expect(probe).toHaveAttribute("data-oldest", "4");
+    expect(probe).toHaveAttribute("data-stopped", "false");
+    expect(probe).toHaveAttribute("data-outcome", "null");
+
+    // Remount Workflow for the same Run -> incomplete-history notice MUST persist
+    act(() => {
+      screen.getByText("toggle-wf").click();
+    });
+    act(() => {
+      screen.getByText("toggle-wf").click();
+    });
+    expect(screen.getByTestId("local-truncation-notice")).toBeInTheDocument();
+    expect(document.querySelector("ol.timeline")).toHaveAttribute("data-history-complete", "false");
+
+    // Also trigger backend transport_eviction concurrently -> BOTH distinct notices render cleanly
+    act(() => {
+      storeApi.reportTransportError({
+        error: "transport_eviction",
+        cursor: 203,
+        min_seq: 300,
+        total_evicted: 40,
+      });
+    });
+    expect(screen.getByTestId("local-truncation-notice")).toBeInTheDocument();
+    expect(screen.getByTestId("transport-eviction-notice")).toBeInTheDocument();
+    expect(screen.getByTestId("current-audit-local-truncation")).toBeInTheDocument();
+    expect(screen.getByTestId("current-audit-transport-eviction")).toBeInTheDocument();
+    expect(screen.getByTestId("hist-probe")).toHaveAttribute("data-stopped", "false");
+    expect(screen.getByTestId("hist-probe")).toHaveAttribute("data-outcome", "null");
+    expect(screen.getByTestId("hist-probe")).toHaveAttribute("data-len", String(MAX_RUN_EVENTS));
+
+    // Fresh Run resets local truncation & transport eviction state
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: fresh run input text containing more than fifty letters for validation.");
+    });
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+    expect(screen.queryByTestId("transport-eviction-notice")).toBeNull();
+    expect(document.querySelector("ol.timeline")).not.toHaveAttribute("data-history-complete", "false");
+    void pushFrame;
+  });
+});
+
+describe("Phase 4 Final Hardening: Active Retrieval Ordering Safety", () => {
+  it("selects canonical active substep deterministically under trustworthy run_seq or seq even when array is reordered", () => {
+    const runSeqReversed: RunEvent[] = [
+      { kind: "status", run_id: "r-rs", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", run_seq: 2, message: "", timestamp: "" },
+      { kind: "status", run_id: "r-rs", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started", run_seq: 3, message: "", timestamp: "" },
+      { kind: "status", run_id: "r-rs", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "started", run_seq: 1, message: "", timestamp: "" },
+    ];
+    expect(deriveActiveRetrievalSubstep([...runSeqReversed].reverse(), "r-rs")).toEqual({
+      operation: "candidate_retrieval",
+      phase: "started",
+      isRunning: true,
+      queryUnitId: "qu-1",
+    });
+    expect(deriveActiveRetrievalSubstep(runSeqReversed, "r-rs")).toEqual({
+      operation: "candidate_retrieval",
+      phase: "started",
+      isRunning: true,
+      queryUnitId: "qu-1",
+    });
+
+    const seqReversed: RunEvent[] = [
+      { seq: 30, kind: "status", run_id: "r-gs", stage: "retrieval", operation: "relevance_assessment", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+      { seq: 10, kind: "status", run_id: "r-gs", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+      { seq: 20, kind: "status", run_id: "r-gs", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+    ];
+    expect(deriveActiveRetrievalSubstep(seqReversed, "r-gs")).toEqual({
+      operation: "relevance_assessment",
+      phase: "completed",
+      isRunning: false,
+      queryUnitId: "qu-1",
+    });
+  });
+
+  it("never uses array order for missing, mixed, or duplicate/conflicting sequences across any permutation and shows neutral CurrentAudit indicator", () => {
+    const missingSeqs: RunEvent[] = [
+      { kind: "status", run_id: "r-noseq", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "a", timestamp: "" },
+      { kind: "status", run_id: "r-noseq", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started", message: "b", timestamp: "" },
+      { kind: "status", run_id: "r-noseq", stage: "retrieval", operation: "relevance_assessment", query_unit_id: "qu-1", phase: "started", message: "c", timestamp: "" },
+    ];
+
+    const permutations = [
+      [missingSeqs[0], missingSeqs[1], missingSeqs[2]],
+      [missingSeqs[2], missingSeqs[0], missingSeqs[1]],
+      [missingSeqs[1], missingSeqs[2], missingSeqs[0]],
+      [missingSeqs[2], missingSeqs[1], missingSeqs[0]],
+    ];
+    for (const perm of permutations) {
+      expect(deriveActiveRetrievalSubstep(perm, "r-noseq")).toBeUndefined();
+      const st = deriveActiveRetrievalState(perm, "r-noseq");
+      expect(st.orderingUnavailable).toBe(true);
+      expect(st.primary).toBeUndefined();
+      expect(st.units).toEqual([]);
+      expect(st.rawEvents).toHaveLength(3);
+    }
+
+    // Mixed run_seq + seq domains across events -> untrusted
+    const mixedDomains: RunEvent[] = [
+      { run_seq: 1, kind: "status", run_id: "r-mix", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+      { seq: 2, kind: "status", run_id: "r-mix", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started", message: "", timestamp: "" },
+    ];
+    expect(deriveActiveRetrievalSubstep(mixedDomains, "r-mix")).toBeUndefined();
+    expect(deriveActiveRetrievalState(mixedDomains, "r-mix").orderingUnavailable).toBe(true);
+
+    // Duplicate / conflicting sequence values -> untrusted even across single or multiple events
+    const dupSeqs: RunEvent[] = [
+      { seq: 5, run_seq: 1, kind: "status", run_id: "r-dups", stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+      { seq: 5, run_seq: 2, kind: "status", run_id: "r-dups", stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started", message: "", timestamp: "" },
+    ];
+    expect(deriveActiveRetrievalSubstep(dupSeqs, "r-dups")).toBeUndefined();
+    expect(deriveActiveRetrievalState(dupSeqs, "r-dups").orderingUnavailable).toBe(true);
+
+    // CurrentAudit renders neutral ordering-unavailable indicator and preserves raw log lines (no fabricated failure)
+    const state: any = {
+      appLanguage: "en",
+      run: { run_id: "r-noseq", current_stage: "retrieval", stopped: false, status: "running", review_state: "awaiting_review" },
+      runEvents: missingSeqs,
+    };
+    render(
+      <StoreContext.Provider value={{ state, liveCancel: vi.fn(), liveAvailable: false } as any}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const unavailBadge = screen.getByTestId("active-substep-ordering-unavailable");
+    expect(unavailBadge).toHaveAttribute("data-phase", "unknown");
+    expect(unavailBadge.textContent).toContain("ordering unavailable");
+    expect(screen.getByLabelText("Current Audit").querySelectorAll(".ev")).toHaveLength(3);
+  });
+
+  it("renders independent Query Unit active badges in CurrentAudit when multiple units are active without inventing cross-unit global order", () => {
+    const runId = "r-multi-act-ui";
+    const events: RunEvent[] = [
+      { seq: 1, run_seq: 1, kind: "status", run_id: runId, stage: "retrieval", operation: "retrieval_method_validation", phase: "completed", message: "", timestamp: "" },
+      { seq: 2, run_seq: 2, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-1", phase: "completed", message: "", timestamp: "" },
+      { seq: 3, run_seq: 3, kind: "status", run_id: runId, stage: "retrieval", operation: "candidate_retrieval", query_unit_id: "qu-1", phase: "started", message: "", timestamp: "" },
+      { seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "retrieval", operation: "query_preparation", query_unit_id: "qu-2", phase: "started", message: "", timestamp: "" },
+    ];
+
+    // Unit-scoped calls isolate cleanly
+    expect(deriveActiveRetrievalSubstep(events, runId, false, "qu-1")).toEqual({
+      operation: "candidate_retrieval",
+      phase: "started",
+      isRunning: true,
+      queryUnitId: "qu-1",
+    });
+    expect(deriveActiveRetrievalSubstep(events, runId, false, "qu-2")).toEqual({
+      operation: "query_preparation",
+      phase: "started",
+      isRunning: true,
+      queryUnitId: "qu-2",
+    });
+
+    const state: any = {
+      appLanguage: "en",
+      run: { run_id: runId, current_stage: "retrieval", stopped: false, status: "running", review_state: "awaiting_review" },
+      runEvents: events,
+    };
+    render(
+      <StoreContext.Provider value={{ state, liveCancel: vi.fn(), liveAvailable: false } as any}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const audit = screen.getByLabelText("Current Audit");
+    const badges = Array.from(audit.querySelectorAll("[data-query-unit-id]"));
+    expect(badges).toHaveLength(2);
+    expect(badges[0]).toHaveAttribute("data-query-unit-id", "qu-1");
+    expect(badges[0].textContent).toContain("Candidate Retrieval");
+    expect(badges[1]).toHaveAttribute("data-query-unit-id", "qu-2");
+    expect(badges[1].textContent).toContain("Query Preparation");
+  });
+});
+
+describe("Phase 4 Hardening — Deduplication Memory", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+  });
+
+  function evAt(runId: string, n: number, extra: Record<string, unknown> = {}): RunEvent & Record<string, unknown> {
+    return {
+      seq: n,
+      run_seq: n,
+      kind: n === 1 ? "run_started" : "status",
+      run_id: runId,
+      stage: n === 1 ? "input" : "retrieval",
+      operation: n === 1 ? undefined : "query_preparation",
+      phase: n === 1 ? undefined : "completed",
+      message: `msg-${n}`,
+      timestamp: `2026-01-01T00:00:${String(n % 60).padStart(2, "0")}Z`,
+      ...extra,
+    };
+  }
+
+  it("bounds deduplication records and index keys strictly at MAX_DEDUP_RECORDS across long Runs", () => {
+    expect(MAX_DEDUP_RECORDS).toBe(MAX_RUN_EVENTS * 2);
+    const dedup = createBoundedEventDeduplicator();
+    let events: RunEvent[] = [];
+    let trunc: any = null;
+
+    for (let i = 1; i <= 1000; i++) {
+      const r = appendRunEventWithRetention(events, evAt("r-long", i), "r-long", trunc, dedup);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+      expect(dedup.size).toBeLessThanOrEqual(MAX_DEDUP_RECORDS);
+      expect(dedup.seqIndexSize).toBeLessThanOrEqual(MAX_DEDUP_RECORDS);
+      expect(dedup.runSeqIndexSize).toBeLessThanOrEqual(MAX_DEDUP_RECORDS);
+      expect(dedup.indexSize).toBe(dedup.seqIndexSize + dedup.runSeqIndexSize);
+      expect(dedup.indexSize).toBeLessThanOrEqual(MAX_DEDUP_RECORDS * 2);
+    }
+
+    expect(events).toHaveLength(MAX_RUN_EVENTS);
+    expect(dedup.size).toBe(MAX_DEDUP_RECORDS);
+    expect(dedup.seqIndexSize).toBe(MAX_DEDUP_RECORDS);
+    expect(dedup.runSeqIndexSize).toBe(MAX_DEDUP_RECORDS);
+    expect(dedup.indexSize).toBe(MAX_DEDUP_RECORDS * 2);
+    expect(dedup.expiredCount).toBe(1000 - MAX_DEDUP_RECORDS);
+    expect(trunc?.droppedCount).toBe(1000 - MAX_RUN_EVENTS);
+    expect(trunc?.dedupIdentityExpired).toBe(true);
+    expect(trunc?.expiredDedupRecords).toBe(1000 - MAX_DEDUP_RECORDS);
+  });
+
+  it("accurately reports combined dual-domain indexSize, removes evicted entries from both Maps, and enforces record cap", () => {
+    // 1. Single-domain vs dual-domain contribution
+    const dSingle = createBoundedEventDeduplicator(10);
+    dSingle.evaluateAndRecord(
+      { seq: 1, kind: "status", run_id: "r-idx", stage: "input", message: "seq-only", timestamp: "t1" },
+      "r-idx",
+    );
+    expect(dSingle.size).toBe(1);
+    expect(dSingle.seqIndexSize).toBe(1);
+    expect(dSingle.runSeqIndexSize).toBe(0);
+    expect(dSingle.indexSize).toBe(1);
+
+    dSingle.evaluateAndRecord(
+      { run_seq: 1, kind: "status", run_id: "r-idx", stage: "input", message: "runseq-only", timestamp: "t2" },
+      "r-idx",
+    );
+    expect(dSingle.size).toBe(2);
+    expect(dSingle.seqIndexSize).toBe(1);
+    expect(dSingle.runSeqIndexSize).toBe(1);
+    expect(dSingle.indexSize).toBe(2);
+
+    // Event indexed in both domains contributes 1 record and 2 index entries (one in each Map)
+    dSingle.evaluateAndRecord(evAt("r-idx", 2), "r-idx");
+    expect(dSingle.size).toBe(3);
+    expect(dSingle.seqIndexSize).toBe(2);
+    expect(dSingle.runSeqIndexSize).toBe(2);
+    expect(dSingle.indexSize).toBe(4);
+
+    // 2. Eviction removes corresponding entries from BOTH index Maps
+    const dEvict = createBoundedEventDeduplicator(2);
+    dEvict.evaluateAndRecord(evAt("r-ev", 1), "r-ev");
+    dEvict.evaluateAndRecord(evAt("r-ev", 2), "r-ev");
+    expect(dEvict.size).toBe(2);
+    expect(dEvict.seqIndexSize).toBe(2);
+    expect(dEvict.runSeqIndexSize).toBe(2);
+    expect(dEvict.indexSize).toBe(4);
+
+    // Evicts dual-domain rec #1 -> replaces with seq-only rec #3: seqIndex=2, runSeqIndex=1, total=3
+    dEvict.evaluateAndRecord(
+      { seq: 3, kind: "status", run_id: "r-ev", stage: "retrieval", message: "only-seq-3", timestamp: "t3" },
+      "r-ev",
+    );
+    expect(dEvict.size).toBe(2);
+    expect(dEvict.seqIndexSize).toBe(2);
+    expect(dEvict.runSeqIndexSize).toBe(1);
+    expect(dEvict.indexSize).toBe(3);
+    // Retained dual-domain rec #2 is still recognized in both Maps
+    expect(dEvict.evaluateAndRecord(evAt("r-ev", 2, { replayed: true }), "r-ev").status).toBe("duplicate");
+
+    // Evicts dual-domain rec #2 -> replaces with seq-only rec #4: runSeqIndex drops to 0!
+    dEvict.evaluateAndRecord(
+      { seq: 4, kind: "status", run_id: "r-ev", stage: "retrieval", message: "only-seq-4", timestamp: "t4" },
+      "r-ev",
+    );
+    expect(dEvict.size).toBe(2);
+    expect(dEvict.seqIndexSize).toBe(2);
+    expect(dEvict.runSeqIndexSize).toBe(0);
+    expect(dEvict.indexSize).toBe(2);
+    // Evicted dual-domain rec #1 is no longer matched in either index Map
+    expect(dEvict.evaluateAndRecord(evAt("r-ev", 1, { replayed: true }), "r-ev")).toMatchObject({
+      status: "unclassified_after_expiry",
+      uncertaintyReason: "expired_sequence_range",
+    });
+
+    // Conflicting payloads sharing one `seq` key: key stays live until all bucket payloads are evicted
+    const dConflict = createBoundedEventDeduplicator(2);
+    dConflict.evaluateAndRecord(
+      { seq: 9, kind: "status", run_id: "r-c", stage: "retrieval", message: "alpha", timestamp: "t1" },
+      "r-c",
+    );
+    dConflict.evaluateAndRecord(
+      { seq: 9, kind: "status", run_id: "r-c", stage: "retrieval", message: "beta", timestamp: "t1" },
+      "r-c",
+    );
+    expect(dConflict.size).toBe(2);
+    expect(dConflict.seqIndexSize).toBe(1);
+    expect(dConflict.indexSize).toBe(1);
+    // Evict alpha (beta still shares key seq:9) -> seq:9 key remains present (count=2 keys total)
+    dConflict.evaluateAndRecord(
+      { seq: 10, kind: "status", run_id: "r-c", stage: "retrieval", message: "gamma", timestamp: "t2" },
+      "r-c",
+    );
+    expect(dConflict.seqIndexSize).toBe(2);
+    // Evict beta -> seq:9 key is now completely deleted from Map (only seq:10 and seq:11 remain)
+    dConflict.evaluateAndRecord(
+      { seq: 11, kind: "status", run_id: "r-c", stage: "retrieval", message: "delta", timestamp: "t3" },
+      "r-c",
+    );
+    expect(dConflict.size).toBe(2);
+    expect(dConflict.seqIndexSize).toBe(2);
+    expect(dConflict.runSeqIndexSize).toBe(0);
+    expect(dConflict.indexSize).toBe(2);
+
+    dConflict.reset();
+    expect(dConflict.size).toBe(0);
+    expect(dConflict.seqIndexSize).toBe(0);
+    expect(dConflict.runSeqIndexSize).toBe(0);
+    expect(dConflict.indexSize).toBe(0);
+  });
+
+  it("deduplicates live and replayed events within window, preserves distinct payloads at same seq, and flags expired replay without discarding", () => {
+    const dedup = createBoundedEventDeduplicator();
+    let events: RunEvent[] = [];
+    let trunc: any = null;
+
+    // 1..500 pushes seq 1..100 out of MAX_DEDUP_RECORDS (=400) while 101..500 remain tracked
+    for (let i = 1; i <= 500; i++) {
+      const r = appendRunEventWithRetention(events, evAt("r-window", i), "r-window", trunc, dedup);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+
+    // Duplicate & replayed delivery WITHIN retained/tracked window (seq 450) -> deduplicated
+    const dupRes = appendRunEventWithRetention(events, evAt("r-window", 450), "r-window", trunc, dedup);
+    expect(dupRes.wasDuplicate).toBe(true);
+    events = dupRes.events;
+    trunc = dupRes.localHistoryTruncation;
+
+    const replayRes = appendRunEventWithRetention(
+      events,
+      evAt("r-window", 450, { replayed: true }),
+      "r-window",
+      trunc,
+      dedup,
+    );
+    expect(replayRes.wasDuplicate).toBe(true);
+    events = replayRes.events;
+    trunc = replayRes.localHistoryTruncation;
+
+    // Distinct payload differing ONLY in previously omitted `strategy` sharing seq 450 -> preserved!
+    const distinctOmittedRes = appendRunEventWithRetention(
+      events,
+      evAt("r-window", 450, { strategy: "semantic" }),
+      "r-window",
+      trunc,
+      dedup,
+    );
+    expect(distinctOmittedRes.wasDuplicate).toBe(false);
+    events = distinctOmittedRes.events;
+    trunc = distinctOmittedRes.localHistoryTruncation;
+    expect(events.filter((e) => e.seq === 450)).toHaveLength(2);
+
+    // Replay of EXPIRED record (seq 10 <= maxExpiredSeq) -> NOT classified as ordinary duplicate, preserved + flagged
+    const expiredReplay = evAt("r-window", 10, { replayed: true });
+    const expiredCheck = dedup.evaluateAndRecord(expiredReplay, "r-window");
+    expect(expiredCheck.status).toBe("unclassified_after_expiry");
+    const afterExpiry = appendRunEventWithRetention(events, expiredReplay, "r-window", trunc, undefined, MAX_RUN_EVENTS, expiredCheck);
+    expect(afterExpiry.wasDuplicate).toBe(false);
+    expect(afterExpiry.events.some((e) => e.seq === 10)).toBe(true);
+    expect(afterExpiry.localHistoryTruncation?.dedupIdentityExpired).toBe(true);
+    expect(afterExpiry.localHistoryTruncation?.unclassifiedAfterDedupExpiry).toBe(1);
+
+    // Reset clears dedup tracker for a fresh Run
+    dedup.reset();
+    expect(dedup.size).toBe(0);
+    expect(dedup.expiredCount).toBe(0);
+  });
+
+  it("preserves exact unique events and bounded state under React StrictMode and resets only on new Run", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "strict-token",
+      instanceId: "inst-strict",
+      version: "0.1.0",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          const encoder = new TextEncoder();
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+              _enc: encoder,
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          return { ok: true, json: async () => ({ run_id: "r-strict-2", accepted: true, reason: "" }) } as Response;
+        }
+        if (url === "/api/health") {
+          return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-strict" }) } as Response;
+        }
+        if (url === "/api/state") {
+          return { ok: true, json: async () => ({ instance_id: "inst-strict", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+        }
+        return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function StrictHarness() {
+      storeApi = useStore();
+      const [showWf, setShowWf] = useState(true);
+      return (
+        <div>
+          <button type="button" onClick={() => setShowWf((v) => !v)}>remount-wf</button>
+          <div
+            data-testid="strict-probe"
+            data-len={String(storeApi.state.runEvents.length)}
+            data-dropped={String(storeApi.state.localHistoryTruncation?.droppedCount ?? 0)}
+          />
+          {showWf && <Workflow />}
+        </div>
+      );
+    }
+
+    render(
+      <StrictMode>
+        <StoreProvider>
+          <StrictHarness />
+        </StoreProvider>
+      </StrictMode>,
+    );
+
+    // Feed 205 events + 10 replayed duplicates in StrictMode -> double-invoked updaters must not double-drop or skip
+    act(() => {
+      for (let i = 1; i <= 205; i++) {
+        storeApi.applyEvent(evAt("r-strict-1", i));
+      }
+      for (let i = 190; i <= 199; i++) {
+        storeApi.applyEvent(evAt("r-strict-1", i, { replayed: true }));
+      }
+    });
+
+    expect(screen.getByTestId("strict-probe")).toHaveAttribute("data-len", String(MAX_RUN_EVENTS));
+    expect(screen.getByTestId("strict-probe")).toHaveAttribute("data-dropped", "5");
+
+    // Remount Workflow during same Run -> state remains truncated & incomplete
+    act(() => { screen.getByText("remount-wf").click(); });
+    act(() => { screen.getByText("remount-wf").click(); });
+    expect(screen.getByTestId("local-truncation-notice")).toBeInTheDocument();
+    expect(document.querySelector("ol.timeline")).toHaveAttribute("data-history-complete", "false");
+
+    // Start new Run -> resets history & dedup state cleanly
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: verifying StrictMode fresh run reset with enough characters.");
+    });
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+  });
+
+  it("isolates run_seq expiration watermarks per run_id across real StoreProvider lifecycle, stale late events, and current-run replays", async () => {
+    // 1. Direct per-run watermark isolation in deduplicator (without resetting between Runs)
+    const isolatedDedup = createBoundedEventDeduplicator(3);
+    for (let rs = 1; rs <= 6; rs++) {
+      const res = isolatedDedup.evaluateAndRecord(
+        {
+          run_seq: rs,
+          kind: rs === 1 ? "run_started" : "status",
+          run_id: "r-old",
+          stage: "retrieval",
+          message: `old-${rs}`,
+          timestamp: `2026-01-01T00:00:0${rs}Z`,
+        },
+        "r-old",
+      );
+      expect(res.status).toBe("unique");
+    }
+    // Expired run_seq 1..3 in r-old -> same-run replay IS flagged unclassified_after_expiry
+    expect(
+      isolatedDedup.evaluateAndRecord(
+        {
+          run_seq: 1,
+          kind: "run_started",
+          run_id: "r-old",
+          stage: "retrieval",
+          message: "old-1",
+          timestamp: "2026-01-01T00:00:01Z",
+          replayed: true,
+        },
+        "r-old",
+      ).status,
+    ).toBe("unclassified_after_expiry");
+
+    // Fresh r-new events at overlapping run_seq=1,2 MUST NOT be contaminated by r-old's watermark
+    expect(
+      isolatedDedup.evaluateAndRecord(
+        {
+          run_seq: 1,
+          kind: "run_started",
+          run_id: "r-new",
+          stage: "input",
+          message: "new-1",
+          timestamp: "2026-01-01T00:01:01Z",
+        },
+        "r-new",
+      ).status,
+    ).toBe("unique");
+    expect(
+      isolatedDedup.evaluateAndRecord(
+        {
+          run_seq: 2,
+          kind: "status",
+          run_id: "r-new",
+          stage: "retrieval",
+          message: "new-2",
+          timestamp: "2026-01-01T00:01:02Z",
+        },
+        "r-new",
+      ).status,
+    ).toBe("unique");
+    // Valid replay for r-new run_seq=1 IS recognized cleanly as duplicate
+    expect(
+      isolatedDedup.evaluateAndRecord(
+        {
+          run_seq: 1,
+          kind: "run_started",
+          run_id: "r-new",
+          stage: "input",
+          message: "new-1",
+          timestamp: "2026-01-01T00:01:01Z",
+          replayed: true,
+        },
+        "r-new",
+      ).status,
+    ).toBe("duplicate");
+    isolatedDedup.reset();
+    expect(isolatedDedup.expiredCount).toBe(0);
+
+    // 2. Real StoreProvider -> applyEvent -> deduplicatorRef lifecycle test
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "wm-token",
+      instanceId: "inst-wm",
+      version: "0.1.0",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          return { ok: true, json: async () => ({ run_id: "r-wm-2", accepted: true, reason: "" }) } as Response;
+        }
+        return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function WatermarkProbe() {
+      storeApi = useStore();
+      return <Workflow />;
+    }
+
+    render(
+      <StoreProvider>
+        <WatermarkProbe />
+      </StoreProvider>,
+    );
+
+    // Run 1 reaches and exceeds deduplication capacity (410 events -> 10 expired dedup records, maxExpiredRunSeq=10)
+    act(() => {
+      for (let i = 1; i <= MAX_DEDUP_RECORDS + 10; i++) {
+        storeApi.applyEvent({
+          seq: i,
+          run_seq: i,
+          kind: i === 1 ? "run_started" : "status",
+          run_id: "r-wm-1",
+          stage: i === 1 ? "input" : "retrieval",
+          operation: i === 1 ? undefined : "query_preparation",
+          phase: i === 1 ? undefined : "completed",
+          message: `wm1-${i}`,
+          timestamp: "2026-01-01T00:00:01Z",
+        });
+      }
+    });
+    expect(storeApi.state.localHistoryTruncation?.expiredDedupRecords).toBe(10);
+
+    // Start Run 2 -> resets dedup state and retires r-wm-1
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: testing run-scoped run_seq watermark isolation across runs.");
+    });
+
+    const r2Start: RunEvent = {
+      seq: 411,
+      run_seq: 1,
+      kind: "run_started",
+      run_id: "r-wm-2",
+      stage: "input",
+      message: "wm2-start",
+      timestamp: "2026-01-01T00:05:01Z",
+    };
+    const r2Step2: RunEvent = {
+      seq: 412,
+      run_seq: 2,
+      kind: "status",
+      run_id: "r-wm-2",
+      stage: "retrieval",
+      operation: "query_preparation",
+      phase: "started",
+      message: "wm2-step2",
+      timestamp: "2026-01-01T00:05:02Z",
+    };
+
+    act(() => {
+      storeApi.applyEvent(r2Start);
+      storeApi.applyEvent(r2Step2);
+    });
+    expect(storeApi.state.run.run_id).toBe("r-wm-2");
+    expect(storeApi.state.runEvents).toHaveLength(2);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+
+    // Late event from previous Run (r-wm-1) arrives after Run 2 became active (overlapping expired run_seq=3)
+    act(() => {
+      storeApi.applyEvent({
+        seq: 3,
+        run_seq: 3,
+        kind: "status",
+        run_id: "r-wm-1",
+        stage: "retrieval",
+        operation: "query_preparation",
+        phase: "completed",
+        message: "wm1-late-stale",
+        timestamp: "2026-01-01T00:00:03Z",
+      });
+    });
+    // Rejected strictly before dedup/state mutation: no Run 1 event enters runEvents, no expiry notice
+    expect(storeApi.state.runEvents).toHaveLength(2);
+    expect(storeApi.state.runEvents.every((e) => e.run_id === "r-wm-2")).toBe(true);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+
+    // Valid replay from current Run (r-wm-2) -> recognized cleanly as duplicate (NOT unclassified_after_expiry)
+    act(() => {
+      storeApi.applyEvent({ ...r2Step2, replayed: true });
+    });
+    expect(storeApi.state.runEvents).toHaveLength(2);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+
+    // Fresh current-Run events at low run_seq (3..5, overlapping r-wm-1's expired 1..10) -> accepted as unique
+    act(() => {
+      for (const rs of [3, 4, 5]) {
+        storeApi.applyEvent({
+          seq: 410 + rs,
+          run_seq: rs,
+          kind: "status",
+          run_id: "r-wm-2",
+          stage: "retrieval",
+          operation: "candidate_retrieval",
+          phase: rs === 3 ? "started" : "completed",
+          message: `wm2-rs-${rs}`,
+          timestamp: `2026-01-01T00:05:0${rs}Z`,
+        });
+      }
+    });
+    expect(storeApi.state.runEvents).toHaveLength(5);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+  });
+});
+
+describe("Phase 4 Hardening — Watermark Eviction Safety", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+  });
+
+  function mkRunSeqEv(runId: string, runSeq: number, extra: Record<string, unknown> = {}): RunEvent & Record<string, unknown> {
+    return {
+      run_seq: runSeq,
+      kind: runSeq === 1 ? "run_started" : "status",
+      run_id: runId,
+      stage: runSeq === 1 ? "input" : "retrieval",
+      operation: runSeq === 1 ? undefined : "query_preparation",
+      phase: runSeq === 1 ? undefined : "completed",
+      message: `${runId}-rs-${runSeq}`,
+      timestamp: `2026-01-01T00:00:${String(runSeq % 60).padStart(2, "0")}Z`,
+      ...extra,
+    };
+  }
+
+  it("A. evicts oldest per-Run watermark at small watermark capacity and records history loss", () => {
+    const dedup = createBoundedEventDeduplicator(2, 2);
+    expect(dedup.maxRecords).toBe(2);
+    expect(dedup.maxRunWatermarks).toBe(2);
+    expect(dedup.watermarkHistoryLost).toBe(false);
+    expect(dedup.evictedRunWatermarkCount).toBe(0);
+
+    // Expire Run A (r-ev-a) and Run B (r-ev-b): Map holds 2 complete watermarks, no eviction yet
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-a", 1), "r-ev-a").status).toBe("unique");
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-a", 2), "r-ev-a").status).toBe("unique");
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-b", 1), "r-ev-b").status).toBe("unique"); // evicts r-ev-a:1 -> watermark(r-ev-a)=1
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-b", 2), "r-ev-b").status).toBe("unique"); // evicts r-ev-a:2 -> watermark(r-ev-a)=2
+    expect(dedup.runWatermarkCount).toBe(1);
+    expect(dedup.watermarkHistoryLost).toBe(false);
+
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-c", 1), "r-ev-c").status).toBe("unique"); // evicts r-ev-b:1 -> watermark(r-ev-b)=1
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-c", 2), "r-ev-c").status).toBe("unique"); // evicts r-ev-b:2 -> watermark(r-ev-b)=2
+    expect(dedup.runWatermarkCount).toBe(2);
+    expect(dedup.watermarkHistoryLost).toBe(false);
+    expect(dedup.evictedRunWatermarkCount).toBe(0);
+
+    // Introducing Run D (r-ev-d) evicts r-ev-c into the watermark Map -> exceeds cap(2), evicting oldest Run A!
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-d", 1), "r-ev-d").status).toBe("unique");
+    expect(dedup.runWatermarkCount).toBe(2);
+    expect(dedup.watermarkHistoryLost).toBe(true);
+    expect(dedup.evictedRunWatermarkCount).toBe(1);
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-a", 1), "r-ev-a")).toMatchObject({
+      status: "unclassified_after_expiry",
+      watermarkHistoryLost: true,
+      uncertaintyReason: "watermark_history_lost",
+    });
+
+    // Expired watermark remains count-bounded at maxRunWatermarks across arbitrarily many Runs
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-e", 1), "r-ev-e").watermarkHistoryLost).toBe(true);
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-ev-f", 1), "r-ev-f").watermarkHistoryLost).toBe(true);
+    expect(dedup.runWatermarkCount).toBe(2);
+    expect(dedup.evictedRunWatermarkCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it("B. fails closed on late events after Run watermark eviction instead of falsely returning unique", () => {
+    const dedup = createBoundedEventDeduplicator(2, 2);
+    let events: RunEvent[] = [];
+    let trunc: any = null;
+
+    // Expire Run A (run_seq 1..4 with dedup cap=2 so run_seq 1..2 expire into Run A's watermark),
+    // verify Run A's watermark exists, then insert Runs B, C, D to evict Run A's watermark.
+    for (let rs = 1; rs <= 4; rs++) {
+      const r = appendRunEventWithRetention(events, mkRunSeqEv("r-late-a", rs), "r-late-a", trunc, dedup, 50);
+      events = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    expect(dedup.runWatermarkCount).toBe(1);
+    expect(dedup.watermarkHistoryLost).toBe(false);
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-late-a", 1), "r-late-a")).toMatchObject({
+      status: "unclassified_after_expiry",
+      watermarkHistoryLost: false,
+      uncertaintyReason: "expired_sequence_range",
+    });
+
+    for (const rid of ["r-late-b", "r-late-c", "r-late-d"]) {
+      for (const rs of [1, 2]) {
+        const r = appendRunEventWithRetention(events, mkRunSeqEv(rid, rs), rid, trunc, dedup, 50);
+        events = r.events;
+        trunc = r.localHistoryTruncation;
+      }
+    }
+    expect(dedup.runWatermarkCount).toBe(2);
+    expect(dedup.watermarkHistoryLost).toBe(true);
+    expect(dedup.evictedRunWatermarkCount).toBeGreaterThanOrEqual(1);
+
+    // 1. Late event from Run A inside its evicted watermark range (run_seq=2) -> MUST NOT be unique!
+    const lateLow = dedup.evaluateAndRecord(mkRunSeqEv("r-late-a", 2), "r-late-a");
+    expect(lateLow.status).toBe("unclassified_after_expiry");
+    expect(lateLow.status).not.toBe("unique");
+    expect(lateLow.dedupWindowExpired).toBe(true);
+    expect(lateLow.watermarkHistoryLost).toBe(true);
+    expect(lateLow.uncertaintyReason).toBe("watermark_history_lost");
+
+    // 2. Late event from Run A at a higher run_seq (run_seq=12) when Run A's watermark is absent -> MUST NOT be unique!
+    const lateHigh = dedup.evaluateAndRecord(mkRunSeqEv("r-late-a", 12), "r-late-a");
+    expect(lateHigh.status).toBe("unclassified_after_expiry");
+    expect(lateHigh.watermarkHistoryLost).toBe(true);
+    expect(lateHigh.uncertaintyReason).toBe("watermark_history_lost");
+
+    // 3. Preserved raw evidence & truncation flags when flowing through appendRunEventWithRetention
+    const lateFollowup = mkRunSeqEv("r-late-a", 15);
+    const appendRes = appendRunEventWithRetention(events, lateFollowup, "r-late-a", trunc, dedup, 50);
+    expect(appendRes.wasDuplicate).toBe(false);
+    expect(appendRes.events.some((e) => e.run_id === "r-late-a" && e.run_seq === 15)).toBe(true);
+    expect(appendRes.localHistoryTruncation?.dedupIdentityExpired).toBe(true);
+    expect(appendRes.localHistoryTruncation?.unclassifiedAfterDedupExpiry).toBeGreaterThanOrEqual(1);
+
+    // 4. Subsequent re-eviction/re-insertion of Run A keeps complete=false so Run A still cannot falsely pass
+    const rOther = dedup.evaluateAndRecord(mkRunSeqEv("r-late-e", 1), "r-late-e");
+    expect(rOther.status).toBe("unclassified_after_expiry");
+    const lateAfterReinsert = dedup.evaluateAndRecord(mkRunSeqEv("r-late-a", 25), "r-late-a");
+    expect(lateAfterReinsert.status).toBe("unclassified_after_expiry");
+    expect(lateAfterReinsert.uncertaintyReason).toBe("watermark_history_lost");
+
+    // 5. Global `seq`-only event stays strictly independent from `run_seq` watermark loss
+    const globalOnly = dedup.evaluateAndRecord(
+      { seq: 999, kind: "status", run_id: "r-late-a", stage: "retrieval", message: "global-only", timestamp: "t999" },
+      "r-late-a",
+    );
+    expect(globalOnly.status).toBe("unique");
+  });
+
+  it("C. maintains per-Run isolation both before and after another Run's watermark is evicted", () => {
+    const dedup = createBoundedEventDeduplicator(2, 3);
+
+    // Run A expires at high run_seq=10; Run B expires at low run_seq=3 (both complete, fitting in watermarkCap=3)
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-a", 10), "r-iso-a");
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-b", 3), "r-iso-b");
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-c", 1), "r-iso-c"); // evicts r-iso-a:10 -> watermark(r-iso-a)=10
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-c", 2), "r-iso-c"); // evicts r-iso-b:3  -> watermark(r-iso-b)=3
+    expect(dedup.watermarkHistoryLost).toBe(false);
+    expect(dedup.runWatermarkCount).toBe(2);
+
+    // Before eviction: Run B's low watermark (3) does NOT affect Run A (8 <= 10 expired, 15 > 10 unique)
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-a", 8), "r-iso-a")).toMatchObject({
+      status: "unclassified_after_expiry",
+      uncertaintyReason: "expired_sequence_range",
+    });
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-a", 15), "r-iso-a").status).toBe("unique");
+
+    // Run A's higher watermark (10/15) does NOT contaminate Run B (5 > 3 unique, 2 <= 3 expired)
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-b", 5), "r-iso-b").status).toBe("unique");
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-b", 2), "r-iso-b")).toMatchObject({
+      status: "unclassified_after_expiry",
+      uncertaintyReason: "expired_sequence_range",
+    });
+    expect(dedup.watermarkHistoryLost).toBe(false);
+
+    // Trigger eviction of oldest watermark (r-iso-a) while r-iso-b (watermark=5, complete=true) remains retained
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-d", 1), "r-iso-d");
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-d", 2), "r-iso-d");
+    dedup.evaluateAndRecord(mkRunSeqEv("r-iso-d", 3), "r-iso-d"); // evicts r-iso-d:1 -> overflows cap(3) -> evicts r-iso-a!
+    expect(dedup.watermarkHistoryLost).toBe(true);
+    expect(dedup.runWatermarkCount).toBe(3);
+
+    // After eviction of Run A:
+    // 1. Late event from evicted Run A fails closed (never unique)
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-a", 25), "r-iso-a")).toMatchObject({
+      status: "unclassified_after_expiry",
+      watermarkHistoryLost: true,
+      uncertaintyReason: "watermark_history_lost",
+    });
+    // 2. Continuously retained Run B (complete watermark=5) preserves isolated bounds: run_seq=2 fails as expired_sequence_range, run_seq=50 stays unique
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-b", 2), "r-iso-b")).toMatchObject({
+      status: "unclassified_after_expiry",
+      uncertaintyReason: "expired_sequence_range",
+    });
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-b", 50), "r-iso-b").status).toBe("unique");
+    // 3. New Run F on this un-reset reusable instance also fails closed rather than treating absent watermark as proof of uniqueness
+    expect(dedup.evaluateAndRecord(mkRunSeqEv("r-iso-f", 1), "r-iso-f")).toMatchObject({
+      status: "unclassified_after_expiry",
+      watermarkHistoryLost: true,
+      uncertaintyReason: "watermark_history_lost",
+    });
+  });
+
+  it("D. explicit reset() clears all records, indexes, watermarks, and lifecycle history-loss uncertainty", () => {
+    const dedup = createBoundedEventDeduplicator(2, 2);
+    for (const rid of ["r-rst-1", "r-rst-2", "r-rst-3", "r-rst-4"]) {
+      dedup.evaluateAndRecord(mkRunSeqEv(rid, 1, { seq: rid.charCodeAt(rid.length - 1) * 10 + 1 }), rid);
+      dedup.evaluateAndRecord(mkRunSeqEv(rid, 2, { seq: rid.charCodeAt(rid.length - 1) * 10 + 2 }), rid);
+    }
+    expect(dedup.watermarkHistoryLost).toBe(true);
+    expect(dedup.evictedRunWatermarkCount).toBeGreaterThanOrEqual(1);
+    expect(dedup.runWatermarkCount).toBe(2);
+    expect(dedup.size).toBe(2);
+    expect(dedup.indexSize).toBe(4);
+
+    dedup.reset();
+    expect(dedup.size).toBe(0);
+    expect(dedup.seqIndexSize).toBe(0);
+    expect(dedup.runSeqIndexSize).toBe(0);
+    expect(dedup.indexSize).toBe(0);
+    expect(dedup.expiredCount).toBe(0);
+    expect(dedup.runWatermarkCount).toBe(0);
+    expect(dedup.watermarkHistoryLost).toBe(false);
+    expect(dedup.evictedRunWatermarkCount).toBe(0);
+
+    // Fresh lifecycle begins cleanly as unique and deduplicates normal replays
+    const fresh1 = dedup.evaluateAndRecord(mkRunSeqEv("r-fresh", 1), "r-fresh");
+    expect(fresh1).toEqual({
+      status: "unique",
+      expiredCount: 0,
+      dedupWindowExpired: false,
+      watermarkHistoryLost: false,
+    });
+    const replay1 = dedup.evaluateAndRecord(mkRunSeqEv("r-fresh", 1, { replayed: true }), "r-fresh");
+    expect(replay1.status).toBe("duplicate");
+  });
+
+  it("E. exercises real StoreProvider lifecycle: Run 1 reaches capacity, Run 2 resets cleanly, late Run 1 event is rejected, and Run 2 proceeds uncontaminated", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "wm-evict-token",
+      instanceId: "inst-wm-evict",
+      version: "0.1.0",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          return { ok: true, json: async () => ({ run_id: "r-sp-wm-2", accepted: true, reason: "" }) } as Response;
+        }
+        return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function StoreProbe() {
+      storeApi = useStore();
+      return <Workflow />;
+    }
+
+    render(
+      <StoreProvider>
+        <StoreProbe />
+      </StoreProvider>,
+    );
+
+    // Run 1 becomes active and exceeds MAX_DEDUP_RECORDS (415 events -> expired records)
+    act(() => {
+      for (let i = 1; i <= MAX_DEDUP_RECORDS + 15; i++) {
+        storeApi.applyEvent({
+          seq: i,
+          run_seq: i,
+          kind: i === 1 ? "run_started" : "status",
+          run_id: "r-sp-wm-1",
+          stage: i === 1 ? "input" : "retrieval",
+          operation: i === 1 ? undefined : "candidate_retrieval",
+          phase: i === 1 ? undefined : "completed",
+          message: `sp1-${i}`,
+          timestamp: "2026-01-01T00:00:01Z",
+        });
+      }
+    });
+    expect(storeApi.state.run.run_id).toBe("r-sp-wm-1");
+    expect(storeApi.state.localHistoryTruncation?.expiredDedupRecords).toBe(15);
+
+    // Run 2 starts and applies explicit StoreProvider reset behavior
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: verifying StoreProvider Run 2 reset and watermark safety.");
+    });
+
+    const r2Start: RunEvent = {
+      seq: 500,
+      run_seq: 1,
+      kind: "run_started",
+      run_id: "r-sp-wm-2",
+      stage: "input",
+      message: "sp2-start",
+      timestamp: "2026-01-01T00:10:01Z",
+    };
+    const r2Op: RunEvent = {
+      seq: 501,
+      run_seq: 2,
+      kind: "status",
+      run_id: "r-sp-wm-2",
+      stage: "retrieval",
+      operation: "query_preparation",
+      phase: "completed",
+      message: "sp2-op",
+      timestamp: "2026-01-01T00:10:02Z",
+    };
+
+    act(() => {
+      storeApi.applyEvent(r2Start);
+      storeApi.applyEvent(r2Op);
+    });
+    expect(storeApi.state.run.run_id).toBe("r-sp-wm-2");
+    expect(storeApi.state.runEvents).toHaveLength(2);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+
+    // Late event from Run 1 arrives -> rejected by active/retired-run guards before dedup/state mutation
+    act(() => {
+      storeApi.applyEvent({
+        seq: 2,
+        run_seq: 2,
+        kind: "status",
+        run_id: "r-sp-wm-1",
+        stage: "retrieval",
+        operation: "candidate_retrieval",
+        phase: "completed",
+        message: "sp1-late",
+        timestamp: "2026-01-01T00:00:02Z",
+      });
+    });
+    expect(storeApi.state.runEvents).toHaveLength(2);
+    expect(storeApi.state.runEvents.every((e) => e.run_id === "r-sp-wm-2")).toBe(true);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+
+    // Valid Run 2 events at low run_seq (overlapping Run 1's expired 1..15) + replay process cleanly
+    act(() => {
+      storeApi.applyEvent({ ...r2Op, replayed: true });
+      storeApi.applyEvent({
+        seq: 502,
+        run_seq: 3,
+        kind: "status",
+        run_id: "r-sp-wm-2",
+        stage: "retrieval",
+        operation: "candidate_retrieval",
+        phase: "started",
+        message: "sp2-cand",
+        timestamp: "2026-01-01T00:10:03Z",
+      });
+    });
+    expect(storeApi.state.runEvents).toHaveLength(3);
+    expect(storeApi.state.localHistoryTruncation).toBeNull();
+    expect(screen.queryByTestId("local-truncation-notice")).toBeNull();
+  });
+});
+
+describe("Phase 4 Hardening — Canonical Payload Identity", () => {
+  it("normalizes object key order and excludes replayed metadata while distinguishing all meaningful, nested, array-order, null/undefined/missing, and unknown fields", () => {
+    const base: RunEvent & Record<string, unknown> = {
+      seq: 10,
+      run_seq: 4,
+      kind: "status",
+      run_id: "r-canon",
+      stage: "retrieval",
+      operation: "retrieval_method_validation",
+      phase: "completed",
+      message: "done",
+      timestamp: "2026-01-01T00:00:10Z",
+      strategy: "lexical",
+      unit_count: 2,
+      unit_ids: ["qu-1", "qu-2"],
+      error_code: null as unknown as string,
+      nested: { b: 2, a: { y: true, x: "v" } },
+      future_custom_field: "alpha",
+    };
+
+    // 1. Different object-key order (including nested keys) + replayed transport metadata -> IDENTICAL
+    const reorderedWithReplay: RunEvent & Record<string, unknown> = {
+      replayed: true,
+      future_custom_field: "alpha",
+      nested: { a: { x: "v", y: true }, b: 2 },
+      error_code: null as unknown as string,
+      unit_ids: ["qu-1", "qu-2"],
+      unit_count: 2,
+      strategy: "lexical",
+      timestamp: "2026-01-01T00:00:10Z",
+      message: "done",
+      phase: "completed",
+      operation: "retrieval_method_validation",
+      stage: "retrieval",
+      run_id: "r-canon",
+      kind: "status",
+      run_seq: 4,
+      seq: 10,
+    };
+    expect(canonicalizeEventPayload(base)).toBe(canonicalizeEventPayload(reorderedWithReplay));
+    expect(runEventLogicalKeys(base, "r-canon")).toEqual(runEventLogicalKeys(reorderedWithReplay, "r-canon"));
+
+    const variant = (extra: Record<string, unknown>): RunEvent & Record<string, unknown> => ({
+      ...base,
+      ...extra,
+    });
+    // 2. Different `strategy` -> distinct
+    expect(canonicalizeEventPayload(variant({ strategy: "semantic" }))).not.toBe(canonicalizeEventPayload(base));
+    // 3. Different `unit_count` -> distinct
+    expect(canonicalizeEventPayload(variant({ unit_count: 3 }))).not.toBe(canonicalizeEventPayload(base));
+    // 4. Different `unit_ids` -> distinct
+    expect(canonicalizeEventPayload(variant({ unit_ids: ["qu-1", "qu-3"] }))).not.toBe(canonicalizeEventPayload(base));
+    // 5. Different `error_code` -> distinct
+    expect(canonicalizeEventPayload(variant({ error_code: "TIMEOUT" }))).not.toBe(canonicalizeEventPayload(base));
+    // 6. Different unknown future field -> distinct
+    expect(canonicalizeEventPayload(variant({ future_custom_field: "beta" }))).not.toBe(canonicalizeEventPayload(base));
+    // 7. Different nested object value -> distinct
+    expect(canonicalizeEventPayload(variant({ nested: { a: { x: "changed", y: true }, b: 2 } }))).not.toBe(canonicalizeEventPayload(base));
+    // 8. Different array order -> distinct
+    expect(canonicalizeEventPayload(variant({ unit_ids: ["qu-2", "qu-1"] }))).not.toBe(canonicalizeEventPayload(base));
+
+    // 9. Missing field vs explicit null vs explicit undefined -> all 3 distinct!
+    const withNull = { kind: "status", stage: "input", message: "m", timestamp: "t", error_code: null } as unknown as RunEvent;
+    const withUndef = { kind: "status", stage: "input", message: "m", timestamp: "t", error_code: undefined } as unknown as RunEvent;
+    const withMissing = { kind: "status", stage: "input", message: "m", timestamp: "t" } as unknown as RunEvent;
+    const cNull = canonicalizeEventPayload(withNull);
+    const cUndef = canonicalizeEventPayload(withUndef);
+    const cMissing = canonicalizeEventPayload(withMissing);
+    expect(cNull).not.toBe(cUndef);
+    expect(cNull).not.toBe(cMissing);
+    expect(cUndef).not.toBe(cMissing);
+  });
+
+  it("preserves conflicting events sharing a sequence value so sequence-anomaly and conflict detection observe them", () => {
+    const dedup = createBoundedEventDeduplicator();
+    const evCompleted: RunEvent & Record<string, unknown> = {
+      seq: 7,
+      run_seq: 3,
+      kind: "status",
+      run_id: "r-conflict-seq",
+      stage: "retrieval",
+      operation: "candidate_retrieval",
+      query_unit_id: "qu-1",
+      phase: "completed",
+      matched_count: 5,
+      message: "done",
+      timestamp: "2026-01-01T00:00:07Z",
+    };
+    const evContradictoryErrorCode: RunEvent & Record<string, unknown> = {
+      seq: 7,
+      run_seq: 3,
+      kind: "status",
+      run_id: "r-conflict-seq",
+      stage: "retrieval",
+      operation: "candidate_retrieval",
+      query_unit_id: "qu-1",
+      phase: "completed",
+      matched_count: 0,
+      error_code: "INDEX_EMPTY",
+      message: "done",
+      timestamp: "2026-01-01T00:00:07Z",
+    };
+
+    const r1 = appendRunEventWithRetention([], evCompleted, "r-conflict-seq", null, dedup);
+    const r2 = appendRunEventWithRetention(r1.events, evContradictoryErrorCode, "r-conflict-seq", r1.localHistoryTruncation, dedup);
+    expect(r2.wasDuplicate).toBe(false);
+    expect(r2.events).toHaveLength(2);
+
+    // Existing Check C / substep anomaly detection sees the duplicate sequence collision without fabricating a substage failure
+    const substeps = deriveStageSubsteps("retrieval", r2.events, "r-conflict-seq", "qu-1");
+    const cand = substeps.find((s) => s.key === "candidate_retrieval");
+    expect(cand?.has_conflict).toBe(true);
+    expect(cand?.evidence).toBe("gap_unconfirmed");
+    expect(cand?.status).toBe("unknown"); // never fabricated as "failed"
+    expect(cand?.raw_events).toHaveLength(2);
+  });
+});
+
+describe("Phase 4 Hardening — Sequence-Domain Metadata", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+  });
+
+  function runTruncation(events: RunEvent[], runId: string, limit = 3) {
+    const dedup = createBoundedEventDeduplicator(50);
+    let buf: RunEvent[] = [];
+    let trunc: any = null;
+    for (const ev of events) {
+      const r = appendRunEventWithRetention(buf, ev, runId, trunc, dedup, limit);
+      buf = r.events;
+      trunc = r.localHistoryTruncation;
+    }
+    return { buf, trunc };
+  }
+
+  it("reports isolated global seq, per-Run run_seq, both-domain non-overlapping ranges, and numeric min/max invariance", () => {
+    // 1. Only global `seq`
+    const onlyGlobal = [101, 102, 103, 104, 105].map((s) => ({
+      seq: s, kind: "status" as const, run_id: "r-seq", stage: "retrieval", message: `s-${s}`, timestamp: `t${s}`,
+    }));
+    const resSeq = runTruncation(onlyGlobal, "r-seq", 3);
+    expect(resSeq.trunc).toMatchObject({
+      droppedCount: 2,
+      sequenceDomain: "seq",
+      seqRange: { minDropped: 101, maxDropped: 102, minRetained: 103 },
+    });
+    expect(resSeq.trunc?.runSeqRange).toBeUndefined();
+
+    // 2. Only per-Run `run_seq` (single unit)
+    const onlyRunSeq = [1, 2, 3, 4, 5].map((rs) => ({
+      run_seq: rs, kind: "status" as const, run_id: "r-runseq", stage: "retrieval", query_unit_id: "qu-1", message: `rs-${rs}`, timestamp: `t${rs}`,
+    }));
+    const resRunSeq = runTruncation(onlyRunSeq, "r-runseq", 3);
+    expect(resRunSeq.trunc).toMatchObject({
+      droppedCount: 2,
+      sequenceDomain: "run_seq",
+      runSeqRange: { minDropped: 1, maxDropped: 2, minRetained: 3 },
+      runSeqUnitId: "qu-1",
+    });
+    expect(resRunSeq.trunc?.seqRange).toBeUndefined();
+
+    // 3. Consistent BOTH domains with distinct numeric offsets -> never mixed!
+    const bothDomains = [1, 2, 3, 4, 5].map((i) => ({
+      seq: 1000 + i,
+      run_seq: i,
+      kind: "status" as const,
+      run_id: "r-both",
+      stage: "retrieval",
+      query_unit_id: "qu-only",
+      message: `b-${i}`,
+      timestamp: `t${i}`,
+    }));
+    const resBoth = runTruncation(bothDomains, "r-both", 3);
+    expect(resBoth.trunc).toMatchObject({
+      droppedCount: 2,
+      sequenceDomain: "both",
+      seqRange: { minDropped: 1001, maxDropped: 1002, minRetained: 1003 },
+      runSeqRange: { minDropped: 1, maxDropped: 2, minRetained: 3 },
+    });
+
+    // 4. Out-of-order dropped/retained arrival -> min/max computed numerically, never by array index!
+    const nonMonotonic = [50, 20, 40, 15].map((s) => ({
+      seq: s, kind: "status" as const, run_id: "r-order", stage: "retrieval", message: `o-${s}`, timestamp: `t${s}`,
+    }));
+    const resOrder = runTruncation(nonMonotonic, "r-order", 2);
+    expect(resOrder.trunc).toMatchObject({
+      droppedCount: 2,
+      sequenceDomain: "seq",
+      seqRange: { minDropped: 20, maxDropped: 50, minRetained: 15 },
+    });
+  });
+
+  it("suppresses ambiguous ranges for mixed domains, missing sequences, and multi-unit run_seq while preserving exact droppedCount", () => {
+    // 1. Mixed `seq`-only and `run_seq`-only events
+    const mixed: RunEvent[] = [
+      { seq: 10, kind: "status", run_id: "r-mix", stage: "input", message: "m1", timestamp: "t1" },
+      { run_seq: 2, kind: "status", run_id: "r-mix", stage: "input", message: "m2", timestamp: "t2" },
+      { seq: 11, kind: "status", run_id: "r-mix", stage: "retrieval", message: "m3", timestamp: "t3" },
+      { run_seq: 4, kind: "status", run_id: "r-mix", stage: "retrieval", message: "m4", timestamp: "t4" },
+    ];
+    const resMixed = runTruncation(mixed, "r-mix", 2);
+    expect(resMixed.trunc?.droppedCount).toBe(2);
+    expect(resMixed.trunc?.sequenceDomain).toBe("mixed");
+    expect(resMixed.trunc?.seqRange).toBeUndefined();
+    expect(resMixed.trunc?.runSeqRange).toBeUndefined();
+
+    // 2. Partial missing sequences (some events have `seq`, others have none) -> mixed & suppressed
+    const partial: RunEvent[] = [
+      { seq: 1, kind: "status", run_id: "r-part", stage: "input", message: "p1", timestamp: "t1" },
+      { seq: 2, kind: "status", run_id: "r-part", stage: "input", message: "p2", timestamp: "t2" },
+      { kind: "status", run_id: "r-part", stage: "retrieval", message: "p3-unseq", timestamp: "t3" },
+      { seq: 4, kind: "status", run_id: "r-part", stage: "retrieval", message: "p4", timestamp: "t4" },
+    ];
+    const resPartial = runTruncation(partial, "r-part", 2);
+    expect(resPartial.trunc?.droppedCount).toBe(2);
+    expect(resPartial.trunc?.sequenceDomain).toBe("mixed");
+    expect(resPartial.trunc?.seqRange).toBeUndefined();
+
+    // 3. Completely missing sequence values -> unavailable, exact droppedCount
+    const missing = [1, 2, 3, 4].map((i) => ({
+      kind: "status" as const, run_id: "r-unseq", stage: "retrieval", message: `u-${i}`, timestamp: `t${i}`,
+    }));
+    const resMissing = runTruncation(missing, "r-unseq", 2);
+    expect(resMissing.trunc?.droppedCount).toBe(2);
+    expect(resMissing.trunc?.sequenceDomain).toBe("unavailable");
+    expect(resMissing.trunc?.seqRange).toBeUndefined();
+    expect(resMissing.trunc?.runSeqRange).toBeUndefined();
+
+    // 4. Multiple Query Units sharing `run_seq` (with global `seq` present) -> `seqRange` kept, `runSeqRange` suppressed!
+    const multiWithSeq: RunEvent[] = [
+      { seq: 101, run_seq: 1, kind: "status", run_id: "r-mu-seq", stage: "retrieval", query_unit_id: "qu-1", message: "a", timestamp: "t1" },
+      { seq: 102, run_seq: 2, kind: "status", run_id: "r-mu-seq", stage: "retrieval", query_unit_id: "qu-1", message: "b", timestamp: "t2" },
+      { seq: 103, run_seq: 3, kind: "status", run_id: "r-mu-seq", stage: "retrieval", query_unit_id: "qu-2", message: "c", timestamp: "t3" },
+      { seq: 104, run_seq: 4, kind: "status", run_id: "r-mu-seq", stage: "retrieval", query_unit_id: "qu-2", message: "d", timestamp: "t4" },
+    ];
+    const resMuSeq = runTruncation(multiWithSeq, "r-mu-seq", 2);
+    expect(resMuSeq.trunc?.droppedCount).toBe(2);
+    expect(resMuSeq.trunc?.sequenceDomain).toBe("seq");
+    expect(resMuSeq.trunc?.seqRange).toEqual({ minDropped: 101, maxDropped: 102, minRetained: 103 });
+    expect(resMuSeq.trunc?.runSeqRange).toBeUndefined();
+    expect(resMuSeq.trunc?.runSeqSuppressedForMultiUnit).toBe(true);
+
+    // 5. Multiple Query Units with ONLY `run_seq` -> no `run_seq` range invented across units!
+    const multiRunSeqOnly: RunEvent[] = [
+      { run_seq: 1, kind: "status", run_id: "r-mu-only", stage: "retrieval", query_unit_id: "qu-1", message: "a", timestamp: "t1" },
+      { run_seq: 2, kind: "status", run_id: "r-mu-only", stage: "retrieval", query_unit_id: "qu-1", message: "b", timestamp: "t2" },
+      { run_seq: 3, kind: "status", run_id: "r-mu-only", stage: "retrieval", query_unit_id: "qu-2", message: "c", timestamp: "t3" },
+      { run_seq: 4, kind: "status", run_id: "r-mu-only", stage: "retrieval", query_unit_id: "qu-2", message: "d", timestamp: "t4" },
+    ];
+    const resMuOnly = runTruncation(multiRunSeqOnly, "r-mu-only", 2);
+    expect(resMuOnly.trunc?.droppedCount).toBe(2);
+    expect(resMuOnly.trunc?.sequenceDomain).toBe("unavailable");
+    expect(resMuOnly.trunc?.runSeqRange).toBeUndefined();
+    expect(resMuOnly.trunc?.runSeqSuppressedForMultiUnit).toBe(true);
+  });
+
+  it("suppresses runSeqRange when known Query Unit attribution mixes with missing or empty query_unit_id while preserving all-unattributed and independent seqRange", () => {
+    // 1. One Query Unit ID across all relevant events -> runSeqRange emitted cleanly
+    const consistentUnit: RunEvent[] = [1, 2, 3, 4].map((rs) => ({
+      run_seq: rs,
+      kind: "status" as const,
+      run_id: "r-qu-one",
+      stage: "retrieval",
+      query_unit_id: "qu-alpha",
+      message: `u-${rs}`,
+      timestamp: `t${rs}`,
+    }));
+    const resOne = runTruncation(consistentUnit, "r-qu-one", 2);
+    expect(resOne.trunc).toMatchObject({
+      droppedCount: 2,
+      sequenceDomain: "run_seq",
+      runSeqRange: { minDropped: 1, maxDropped: 2, minRetained: 3 },
+      runSeqUnitId: "qu-alpha",
+    });
+    expect(resOne.trunc?.runSeqSuppressedForMultiUnit).toBeUndefined();
+    expect(resOne.trunc?.runSeqSuppressedForAmbiguousUnit).toBeUndefined();
+
+    // 2. Multiple distinct Query Unit IDs -> runSeqRange suppressed (multi-unit)
+    const multiUnits: RunEvent[] = [
+      { run_seq: 1, kind: "status", run_id: "r-qu-multi", stage: "retrieval", query_unit_id: "qu-a", message: "1", timestamp: "t1" },
+      { run_seq: 2, kind: "status", run_id: "r-qu-multi", stage: "retrieval", query_unit_id: "qu-b", message: "2", timestamp: "t2" },
+      { run_seq: 3, kind: "status", run_id: "r-qu-multi", stage: "retrieval", query_unit_id: "qu-a", message: "3", timestamp: "t3" },
+    ];
+    const resMulti = runTruncation(multiUnits, "r-qu-multi", 2);
+    expect(resMulti.trunc?.runSeqRange).toBeUndefined();
+    expect(resMulti.trunc?.runSeqSuppressedForMultiUnit).toBe(true);
+
+    // 3a. One known Query Unit ID mixed with missing query_unit_id (`run_seq`-only) -> MUST suppress runSeqRange
+    const mixedMissingRunSeqOnly: RunEvent[] = [
+      { run_seq: 1, kind: "status", run_id: "r-qu-miss-only", stage: "retrieval", query_unit_id: "qu-1", message: "1", timestamp: "t1" },
+      { run_seq: 2, kind: "status", run_id: "r-qu-miss-only", stage: "retrieval", message: "2-missing", timestamp: "t2" },
+      { run_seq: 3, kind: "status", run_id: "r-qu-miss-only", stage: "retrieval", query_unit_id: "qu-1", message: "3", timestamp: "t3" },
+      { run_seq: 4, kind: "status", run_id: "r-qu-miss-only", stage: "retrieval", query_unit_id: "qu-1", message: "4", timestamp: "t4" },
+    ];
+    const resMissOnly = runTruncation(mixedMissingRunSeqOnly, "r-qu-miss-only", 2);
+    expect(resMissOnly.trunc?.droppedCount).toBe(2);
+    expect(resMissOnly.trunc?.sequenceDomain).toBe("unavailable");
+    expect(resMissOnly.trunc?.runSeqRange).toBeUndefined();
+    expect(resMissOnly.trunc?.runSeqUnitId).toBeUndefined();
+    expect(resMissOnly.trunc?.runSeqSuppressedForAmbiguousUnit).toBe(true);
+
+    // 3b. Incremental boundary: earlier unattributed run_seq dropped before attributed event arrives -> MUST suppress!
+    const unattrFirstThenUnit: RunEvent[] = [
+      { run_seq: 1, kind: "status", run_id: "r-qu-inc", stage: "retrieval", message: "unattr-1", timestamp: "t1" },
+      { run_seq: 2, kind: "status", run_id: "r-qu-inc", stage: "retrieval", message: "unattr-2", timestamp: "t2" },
+      { run_seq: 3, kind: "status", run_id: "r-qu-inc", stage: "retrieval", message: "unattr-3", timestamp: "t3" },
+      { run_seq: 4, kind: "status", run_id: "r-qu-inc", stage: "retrieval", query_unit_id: "qu-late", message: "attr-4", timestamp: "t4" },
+    ];
+    const resInc = runTruncation(unattrFirstThenUnit, "r-qu-inc", 2);
+    expect(resInc.trunc?.runSeqRange).toBeUndefined();
+    expect(resInc.trunc?.runSeqSuppressedForAmbiguousUnit).toBe(true);
+
+    // 4. One known Query Unit ID mixed with empty-string / whitespace query_unit_id + global seq ->
+    //    `runSeqRange` MUST be suppressed while independent `seqRange` remains valid!
+    const mixedEmptyWithSeq: RunEvent[] = [
+      { seq: 201, run_seq: 1, kind: "status", run_id: "r-qu-empty-seq", stage: "retrieval", query_unit_id: "qu-1", message: "1", timestamp: "t1" },
+      { seq: 202, run_seq: 2, kind: "status", run_id: "r-qu-empty-seq", stage: "retrieval", query_unit_id: "", message: "2-empty", timestamp: "t2" },
+      { seq: 203, run_seq: 3, kind: "status", run_id: "r-qu-empty-seq", stage: "retrieval", query_unit_id: "   ", message: "3-ws", timestamp: "t3" },
+      { seq: 204, run_seq: 4, kind: "status", run_id: "r-qu-empty-seq", stage: "retrieval", query_unit_id: "qu-1", message: "4", timestamp: "t4" },
+    ];
+    const resEmptySeq = runTruncation(mixedEmptyWithSeq, "r-qu-empty-seq", 2);
+    expect(resEmptySeq.trunc?.droppedCount).toBe(2);
+    expect(resEmptySeq.trunc?.sequenceDomain).toBe("seq");
+    expect(resEmptySeq.trunc?.seqRange).toEqual({ minDropped: 201, maxDropped: 202, minRetained: 203 });
+    expect(resEmptySeq.trunc?.runSeqRange).toBeUndefined();
+    expect(resEmptySeq.trunc?.runSeqUnitId).toBeUndefined();
+    expect(resEmptySeq.trunc?.runSeqSuppressedForAmbiguousUnit).toBe(true);
+
+    // 5. All relevant `run_seq` events genuinely lacking query_unit_id (pure run-scoped events) -> preserved!
+    const allUnattributedRunSeq: RunEvent[] = [1, 2, 3, 4].map((rs) => ({
+      run_seq: rs,
+      kind: rs === 1 ? ("run_started" as const) : ("status" as const),
+      run_id: "r-qu-runscoped",
+      stage: "input",
+      message: `scoped-${rs}`,
+      timestamp: `t${rs}`,
+    }));
+    const resRunScoped = runTruncation(allUnattributedRunSeq, "r-qu-runscoped", 2);
+    expect(resRunScoped.trunc?.droppedCount).toBe(2);
+    expect(resRunScoped.trunc?.sequenceDomain).toBe("run_seq");
+    expect(resRunScoped.trunc?.runSeqRange).toEqual({ minDropped: 1, maxDropped: 2, minRetained: 3 });
+    expect(resRunScoped.trunc?.runSeqUnitId).toBeUndefined();
+    expect(resRunScoped.trunc?.runSeqSuppressedForMultiUnit).toBeUndefined();
+    expect(resRunScoped.trunc?.runSeqSuppressedForAmbiguousUnit).toBeUndefined();
+
+    // 6. Both-domain pure run-scoped events lacking query_unit_id -> both ranges preserved!
+    const allUnattributedBoth: RunEvent[] = [1, 2, 3, 4].map((i) => ({
+      seq: 300 + i,
+      run_seq: i,
+      kind: "status" as const,
+      run_id: "r-qu-both-unattr",
+      stage: "input",
+      message: `both-${i}`,
+      timestamp: `t${i}`,
+    }));
+    const resBothUnattr = runTruncation(allUnattributedBoth, "r-qu-both-unattr", 2);
+    expect(resBothUnattr.trunc?.sequenceDomain).toBe("both");
+    expect(resBothUnattr.trunc?.seqRange).toEqual({ minDropped: 301, maxDropped: 302, minRetained: 303 });
+    expect(resBothUnattr.trunc?.runSeqRange).toEqual({ minDropped: 1, maxDropped: 2, minRetained: 3 });
+  });
+
+  it("renders StoreProvider-to-Workflow domain, multi-unit suppression, and dedup-expiry metadata cleanly", () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "domain-token",
+      instanceId: "inst-dom",
+      version: "0.1.0",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        return { ok: true, json: async () => ({}) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return <Workflow />;
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    // Exceed both MAX_RUN_EVENTS (200) and MAX_DEDUP_RECORDS (400) across multiple Query Units with global `seq`
+    act(() => {
+      for (let i = 1; i <= MAX_DEDUP_RECORDS + 5; i++) {
+        storeApi.applyEvent({
+          seq: 5000 + i,
+          run_seq: i,
+          kind: i === 1 ? "run_started" : "status",
+          run_id: "r-ui-domain",
+          stage: i === 1 ? "input" : "retrieval",
+          operation: i === 1 ? undefined : "query_preparation",
+          query_unit_id: i <= 200 ? "qu-1" : "qu-2",
+          phase: i === 1 ? undefined : "completed",
+          message: `e-${i}`,
+          timestamp: "2026-01-01T00:00:01Z",
+        });
+      }
+    });
+
+    const notice = screen.getByTestId("local-truncation-notice");
+    expect(notice).toHaveAttribute("data-sequence-domain", "seq");
+    expect(notice).toHaveAttribute("data-run-seq-multi-unit-suppressed", "true");
+    expect(notice).toHaveAttribute("data-dedup-expired", "true");
+    expect(notice).toHaveAttribute("data-dropped-count", String(MAX_DEDUP_RECORDS + 5 - MAX_RUN_EVENTS));
+    expect(document.querySelector("ol.timeline")).toHaveAttribute("data-history-complete", "false");
+    expect(storeApi.state.localHistoryTruncation?.runSeqRange).toBeUndefined();
+    expect(storeApi.state.localHistoryTruncation?.seqRange).toEqual({
+      minDropped: 5001,
+      maxDropped: 5000 + MAX_DEDUP_RECORDS + 5 - MAX_RUN_EVENTS,
+      minRetained: 5000 + MAX_DEDUP_RECORDS + 5 - MAX_RUN_EVENTS + 1,
+    });
+  });
+
+  it("renders Workflow ambiguous-unit suppression while keeping global seqRange when known and unattributed run_seq events mix", () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "ambig-token",
+      instanceId: "inst-ambig",
+      version: "0.1.0",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        return { ok: true, json: async () => ({}) } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return <Workflow />;
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    // Mix unattributed run_seq events with single-unit run_seq events while keeping global seq consistent
+    act(() => {
+      for (let i = 1; i <= MAX_RUN_EVENTS + 5; i++) {
+        storeApi.applyEvent({
+          seq: 7000 + i,
+          run_seq: i,
+          kind: i === 1 ? "run_started" : "status",
+          run_id: "r-ui-ambig",
+          stage: i <= 5 ? "input" : "retrieval",
+          operation: i <= 5 ? undefined : "query_preparation",
+          query_unit_id: i <= 5 ? undefined : "qu-only-known",
+          phase: i === 1 ? undefined : "completed",
+          message: `amb-${i}`,
+          timestamp: "2026-01-01T00:00:01Z",
+        });
+      }
+    });
+
+    const ambNotice = screen.getByTestId("local-truncation-notice");
+    expect(ambNotice).toHaveAttribute("data-sequence-domain", "seq");
+    expect(ambNotice).toHaveAttribute("data-run-seq-ambiguous-unit-suppressed", "true");
+    expect(ambNotice).not.toHaveAttribute("data-run-seq-multi-unit-suppressed");
+    expect(storeApi.state.localHistoryTruncation?.runSeqRange).toBeUndefined();
+    expect(storeApi.state.localHistoryTruncation?.seqRange).toEqual({
+      minDropped: 7001,
+      maxDropped: 7005,
+      minRetained: 7006,
     });
   });
 });

@@ -27,6 +27,7 @@ import type {
   StateResponse,
   TranslateRequest,
   TranslateResponse,
+  TransportErrorEvent,
   VaultIndexResponse,
   VaultSyncDecideRequest,
   VaultSyncDecideResponse,
@@ -50,6 +51,194 @@ function bootstrap(): Bootstrap | null {
     /* ignore */
   }
   return null;
+}
+
+export type ParsedSseFrame =
+  | { type: "ignore" }
+  | { type: "event"; event: RunEvent; replayed: boolean }
+  | { type: "transport_error"; error: TransportErrorEvent };
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+export interface SseFrameSplitter {
+  push(chunk: string): string[];
+  hasPendingData(): boolean;
+}
+
+/**
+ * Stateful WHATWG-compliant SSE frame splitter supporting LF, CR, and CRLF line
+ * endings across arbitrary network chunk boundaries without dispatching incomplete
+ * trailing frames at EOF.
+ */
+export function createSseFrameSplitter(): SseFrameSplitter {
+  let pendingCr = false;
+  let currentLine = "";
+  let frameLines: string[] = [];
+
+  const flushLine = (frames: string[]) => {
+    if (currentLine.length === 0) {
+      if (frameLines.length > 0) {
+        frames.push(frameLines.join("\n"));
+        frameLines = [];
+      }
+    } else {
+      frameLines.push(currentLine);
+      currentLine = "";
+    }
+  };
+
+  return {
+    push(chunk: string): string[] {
+      const frames: string[] = [];
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (pendingCr) {
+          pendingCr = false;
+          if (ch === "\n") {
+            continue;
+          }
+        }
+        if (ch === "\r") {
+          flushLine(frames);
+          pendingCr = true;
+        } else if (ch === "\n") {
+          flushLine(frames);
+        } else {
+          currentLine += ch;
+        }
+      }
+      return frames;
+    },
+    hasPendingData(): boolean {
+      return currentLine.length > 0 || frameLines.length > 0;
+    },
+  };
+}
+
+/**
+ * Parse a single SSE frame cleanly, separating `event: error` transport errors
+ * and `event: replay` frames from live `event: message` frames.
+ * Strips any payload-supplied `replayed` field on live frames so live events can
+ * never be falsely promoted to `replayed_stream`.
+ */
+export function parseSseFrame(rawFrame: string): ParsedSseFrame {
+  const normalized = rawFrame.replace(/\r\n|\r/g, "\n");
+  const lines = normalized.split("\n");
+  let eventName = "message";
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (!line || line.startsWith(":")) continue;
+    const colonIdx = line.indexOf(":");
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "event") {
+      eventName = value.trim() || "message";
+    } else if (field === "data") {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return { type: "ignore" };
+  }
+  const dataStr = dataLines.join("\n").trim();
+  if (!dataStr) {
+    if (eventName === "error") {
+      return {
+        type: "transport_error",
+        error: { error: "transport_error", detail: "malformed_error_payload" },
+      };
+    }
+    return { type: "ignore" };
+  }
+
+  if (eventName === "error") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataStr);
+    } catch {
+      return {
+        type: "transport_error",
+        error: { error: "transport_error", detail: "malformed_error_payload" },
+      };
+    }
+    if (!isPlainRecord(parsed)) {
+      return {
+        type: "transport_error",
+        error: { error: "transport_error", detail: "malformed_error_payload" },
+      };
+    }
+    if (parsed.error === "transport_eviction") {
+      if (
+        typeof parsed.cursor === "number" &&
+        Number.isFinite(parsed.cursor) &&
+        typeof parsed.min_seq === "number" &&
+        Number.isFinite(parsed.min_seq) &&
+        typeof parsed.total_evicted === "number" &&
+        Number.isFinite(parsed.total_evicted)
+      ) {
+        return {
+          type: "transport_error",
+          error: {
+            error: "transport_eviction",
+            cursor: parsed.cursor,
+            min_seq: parsed.min_seq,
+            total_evicted: parsed.total_evicted,
+          },
+        };
+      }
+      return {
+        type: "transport_error",
+        error: {
+          error: "transport_error",
+          detail: "malformed_transport_eviction_payload",
+        },
+      };
+    }
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return {
+        type: "transport_error",
+        error: { error: "transport_error", detail: parsed.error.trim() },
+      };
+    }
+    return {
+      type: "transport_error",
+      error: { error: "transport_error", detail: "malformed_error_payload" },
+    };
+  }
+
+  if (eventName !== "message" && eventName !== "replay") {
+    return { type: "ignore" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dataStr);
+  } catch {
+    return { type: "ignore" };
+  }
+  if (!isPlainRecord(parsed) || typeof parsed.kind !== "string" || !parsed.kind.trim()) {
+    return { type: "ignore" };
+  }
+
+  const sanitized: Record<string, unknown> = { ...parsed };
+  delete sanitized.replayed;
+  const isReplayed = eventName === "replay";
+  if (isReplayed) {
+    sanitized.replayed = true;
+  }
+
+  return {
+    type: "event",
+    event: sanitized as unknown as RunEvent,
+    replayed: isReplayed,
+  };
 }
 
 export interface LiveClient {
@@ -81,6 +270,7 @@ export interface LiveClient {
   streamEvents(
     onEvent: (event: RunEvent) => void,
     onError: (message: string) => void,
+    onTransportError?: (error: TransportErrorEvent) => void,
   ): () => void;
 }
 
@@ -272,6 +462,7 @@ class FetchLiveClient implements LiveClient {
   streamEvents(
     onEvent: (event: RunEvent) => void,
     onError: (message: string) => void,
+    onTransportError?: (error: TransportErrorEvent) => void,
   ): () => void {
     const ctrl = new AbortController();
     let stopped = false;
@@ -291,27 +482,38 @@ class FetchLiveClient implements LiveClient {
         }
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        const splitter = createSseFrameSplitter();
+        const processFrame = (frame: string): boolean => {
+          const parsed = parseSseFrame(frame);
+          if (parsed.type === "ignore") return false;
+          if (parsed.type === "transport_error") {
+            onTransportError?.(parsed.error);
+            onError(parsed.error.error);
+            if (parsed.error.error === "transport_eviction") {
+              stopped = true;
+              ctrl.abort();
+              void reader.cancel().catch(() => undefined);
+              return true;
+            }
+            return false;
+          }
+          if (typeof parsed.event.seq === "number" && Number.isFinite(parsed.event.seq)) {
+            client.streamSeq = Math.max(client.streamSeq, parsed.event.seq);
+          }
+          onEvent(parsed.event);
+          return false;
+        };
         for (;;) {
           const { done, value } = await reader.read();
-          if (done || stopped) break;
-          buffer += decoder.decode(value, { stream: true });
-          let idx: number;
-          while ((idx = buffer.indexOf("\n\n")) >= 0) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            const line = frame.split("\n").find((l) => l.startsWith("data:"));
-            if (!line) continue;
-            try {
-              const event = JSON.parse(line.slice(5).trim()) as RunEvent & {
-                seq?: number;
-              };
-              if (typeof event.seq === "number") client.streamSeq = event.seq;
-              onEvent(event);
-            } catch {
-              /* ignore malformed frame */
-            }
+          if (stopped) break;
+          const text = done
+            ? decoder.decode()
+            : decoder.decode(value, { stream: true });
+          const frames = splitter.push(text);
+          for (const frame of frames) {
+            if (processFrame(frame) || stopped) return;
           }
+          if (done) break;
         }
       } catch (e) {
         if (!stopped && (e as Error)?.name !== "AbortError") {
@@ -352,7 +554,7 @@ const unavailable: LiveClient = {
   stopPausedRun: () => Promise.reject(new Error("connection_unavailable")),
   translate: () => Promise.reject(new Error("connection_unavailable")),
   journals: () => Promise.reject(new Error("connection_unavailable")),
-  streamEvents: (_onEvent, onError) => {
+  streamEvents: (_onEvent, onError, _onTransportError) => {
     queueMicrotask(() => onError("connection_unavailable"));
     return () => undefined;
   },

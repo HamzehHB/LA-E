@@ -918,13 +918,15 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
         except Exception:
             pass
 
-    _emit("stage_started", "llm_synthesis", str(getattr(query, "id", "")))
+    _synth_uid = str(getattr(query, "id", "") or "").strip()
+    _synth_kwargs = {"query_unit_id": _synth_uid} if _synth_uid else {}
+    _emit("stage_started", "llm_synthesis", _synth_uid, **_synth_kwargs)
     try:
         llm_result, _prompt, _digest = _synthesize_candidates(
             synthesis, unit_result, vault_context=vault_context)
     except Exception as exc:
         reason = _llm_safe_reason(exc)
-        _emit("stopped", "llm_synthesis", reason)
+        _emit("stopped", "llm_synthesis", reason, **_synth_kwargs)
         entries.append(_safe_stop_entry(
             child, query, proposal, reason, unit_result=unit_result,
             resumed_from_run_id=resumed_from_run_id,
@@ -968,7 +970,7 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
             _emit("warning", "audit_persistence",
                   f"failed to construct safe-stop audit record: {exc}")
         return
-    _emit("stage_completed", "llm_synthesis", str(getattr(query, "id", "")))
+    _emit("stage_completed", "llm_synthesis", _synth_uid, **_synth_kwargs)
     for candidate_index, candidate in enumerate(llm_result.candidates):
         if proposal.action != "CREATE":
             note = _rendered_note_for_candidate(

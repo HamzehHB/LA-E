@@ -11,6 +11,7 @@ It enforces:
 7. Safety checks: verifies operating mode and path boundaries without reading arbitrary files or bypassing guards.
 8. Audit privacy: never persists raw private input text into the audit log.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -171,14 +172,73 @@ def process_input(
     max_bytes: int = MAX_TEXT_BYTES,
     min_letters: int = DEFAULT_MIN_LETTERS,
     min_words: int | None = None,
+    observer: Callable[[dict], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> InputEvaluationResult:
     """Authoritatively evaluate and validate submitted input, enforcing safety boundaries.
 
-    Returns an InputEvaluationResult with explicit outcome (ACCEPTED, REJECTED, NEEDS_CLARIFICATION).
+    Returns an InputEvaluationResult with explicit outcome (ACCEPTED, REJECTED, NEEDS_CLARIFICATION, STOPPED).
     Only ACCEPTED allows downstream processing (can_proceed=True).
     """
-    # 1. Source selection
+    from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
+    def _emit(operation: str, phase: str, message: str, extra: dict | None = None) -> None:
+        if observer is None or not callable(observer):
+            return
+        payload = {
+            "kind": "status",
+            "stage": "input",
+            "operation": operation,
+            "phase": phase,
+            "message": sanitize_diagnostic_text(message),
+        }
+        if run_id:
+            payload["run_id"] = run_id
+        if extra:
+            for k, v in extra.items():
+                if k not in payload:
+                    payload[k] = sanitize_diagnostic_text(v) if isinstance(v, str) else v
+        try:
+            observer(payload)
+        except Exception:
+            # Observer isolation: do not let observer exceptions break input validation
+            pass
+
+    def _is_canc() -> bool:
+        if should_cancel is None:
+            return False
+        try:
+            return bool(should_cancel()) if callable(should_cancel) else bool(should_cancel)
+        except Exception:
+            return False
+
+    # 1. Substage 1: source_selection
+    if _is_canc():
+        return InputEvaluationResult(
+            outcome=InputOutcome.STOPPED,
+            valid=False,
+            can_proceed=False,
+            input_id=input_id or "inp-cancelled",
+            run_id=run_id,
+            source_type=str(source_type),
+            operating_mode=str(source_mode),
+            validation_status="stopped",
+            classification_category="cancellation",
+            reason="run cancelled by user request",
+            error_code="stopped_by_user",
+            message_key="ui.recovery.stoppedTitle",
+            recovery_options=("fix_input", "stop"),
+        )
+
+    _emit("source_selection", "started", "selecting input source and validating operating mode")
+
     if not isinstance(source_type, str) or source_type not in ACCEPTED_SOURCE_TYPES:
+        _emit(
+            "source_selection",
+            "failed",
+            f"unsupported source_type '{source_type}': only 'chat_input' is currently accepted",
+            extra={"error_code": "unsupported_source_type"},
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -196,8 +256,13 @@ def process_input(
             suggested_action="",
         )
 
-    # 2. Operating mode check
     if not isinstance(source_mode, str) or source_mode not in OPERATING_MODES:
+        _emit(
+            "source_selection",
+            "failed",
+            f"invalid source_mode '{source_mode}': must be one of {', '.join(sorted(OPERATING_MODES))}",
+            extra={"error_code": "invalid_source_mode"},
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -215,8 +280,30 @@ def process_input(
             suggested_action="",
         )
 
-    # 3. Type and structural validation
+    _emit("source_selection", "completed", f"source selected: {source_type} (mode: {source_mode})")
+
+    # 2. Substage 2: encoding_boundary
+    if _is_canc():
+        return InputEvaluationResult(
+            outcome=InputOutcome.STOPPED,
+            valid=False,
+            can_proceed=False,
+            input_id=input_id or "inp-cancelled",
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            validation_status="stopped",
+            classification_category="cancellation",
+            reason="run cancelled by user request",
+            error_code="stopped_by_user",
+            message_key="ui.recovery.stoppedTitle",
+            recovery_options=("fix_input", "stop"),
+        )
+
+    _emit("encoding_boundary", "started", "verifying encoding boundaries, character structure, and size limits")
+
     if not isinstance(input_text, str):
+        _emit("encoding_boundary", "failed", f"input must be a text string, got {type(input_text).__name__}", extra={"error_code": "invalid_input_type"})
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -235,6 +322,7 @@ def process_input(
         )
 
     if not input_text.strip():
+        _emit("encoding_boundary", "failed", "input text is required and cannot be empty or whitespace-only", extra={"error_code": "empty_input"})
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -252,10 +340,10 @@ def process_input(
             suggested_action="",
         )
 
-    # 4. Encoding, control characters, and size validation
     try:
         encoded_bytes = input_text.encode("utf-8")
     except UnicodeEncodeError as exc:
+        _emit("encoding_boundary", "failed", f"input contains invalid character encoding: {exc}", extra={"error_code": "encoding_error"})
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -274,6 +362,7 @@ def process_input(
         )
 
     if _contains_disallowed_control_chars(input_text):
+        _emit("encoding_boundary", "failed", "input contains unsupported control characters or null bytes", extra={"error_code": "unsupported_control_chars"})
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -292,6 +381,7 @@ def process_input(
         )
 
     if len(encoded_bytes) > max_bytes:
+        _emit("encoding_boundary", "failed", f"input text size ({len(encoded_bytes)} bytes) exceeds maximum limit ({max_bytes} bytes)", extra={"error_code": "size_limit_exceeded"})
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -309,20 +399,72 @@ def process_input(
             suggested_action="",
         )
 
-    # Compute content hash
+    _emit("encoding_boundary", "completed", f"encoding verified: valid UTF-8, {len(encoded_bytes)} bytes")
+
+    # 3. Substage 3: provenance_id
+    if _is_canc():
+        return InputEvaluationResult(
+            outcome=InputOutcome.STOPPED,
+            valid=False,
+            can_proceed=False,
+            input_id=input_id or "inp-cancelled",
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            validation_status="stopped",
+            classification_category="cancellation",
+            reason="run cancelled by user request",
+            error_code="stopped_by_user",
+            message_key="ui.recovery.stoppedTitle",
+            recovery_options=("fix_input", "stop"),
+        )
+
+    _emit("provenance_id", "started", "establishing content hash and stable provenance identifier")
     content_hash = hashlib.sha256(encoded_bytes).hexdigest()
     if isinstance(input_id, str) and input_id.strip().startswith("inp-"):
         resolved_input_id = input_id.strip()
     else:
         resolved_input_id = f"inp-{content_hash[:12]}"
 
-    # 5. Meaningful research content / Minimum letter count boundary
-    # Require sufficient textual substance (minimum 50 letters) for authentic knowledge evaluation
+    _emit(
+        "provenance_id",
+        "completed",
+        f"provenance established: {resolved_input_id}",
+        extra={"input_id": resolved_input_id, "content_hash": content_hash},
+    )
+
+    # 4. Substage 4: letter_count_check
+    if _is_canc():
+        return InputEvaluationResult(
+            outcome=InputOutcome.STOPPED,
+            valid=False,
+            can_proceed=False,
+            input_id=resolved_input_id,
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            content_hash=content_hash,
+            validation_status="stopped",
+            classification_category="cancellation",
+            reason="run cancelled by user request",
+            error_code="stopped_by_user",
+            message_key="ui.recovery.stoppedTitle",
+            recovery_options=("fix_input", "stop"),
+        )
+
+    effective_min_letters = min_letters
+    _emit("letter_count_check", "started", f"evaluating authentic letter count (threshold: {effective_min_letters} letters)")
+
     letter_count = count_letters(input_text)
     token_count = count_tokens(input_text)
-    effective_min_letters = min_letters
 
     if letter_count < effective_min_letters:
+        _emit(
+            "letter_count_check",
+            "failed",
+            f"insufficient letter count: {letter_count} < {effective_min_letters}",
+            extra={"error_code": "insufficient_letter_count", "letter_count": letter_count},
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.NEEDS_CLARIFICATION,
             valid=False,
@@ -343,8 +485,41 @@ def process_input(
             suggested_action="",
         )
 
-    # 6. Secondary defense: catch repetitive character spam
+    _emit(
+        "letter_count_check",
+        "completed",
+        f"letter count verified: {letter_count} authentic letters (threshold: {effective_min_letters})",
+        extra={"letter_count": letter_count},
+    )
+
+    # 5. Substage 5: noise_defense
+    if _is_canc():
+        return InputEvaluationResult(
+            outcome=InputOutcome.STOPPED,
+            valid=False,
+            can_proceed=False,
+            input_id=resolved_input_id,
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            content_hash=content_hash,
+            validation_status="stopped",
+            classification_category="cancellation",
+            reason="run cancelled by user request",
+            error_code="stopped_by_user",
+            message_key="ui.recovery.stoppedTitle",
+            recovery_options=("fix_input", "stop"),
+        )
+
+    _emit("noise_defense", "started", "analyzing text for repetitive spam and non-research noise patterns")
+
     if _is_repeated_char_spam(input_text):
+        _emit(
+            "noise_defense",
+            "failed",
+            "repetitive character noise detected",
+            extra={"error_code": "repeated_char_noise"},
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -363,7 +538,9 @@ def process_input(
             suggested_action="",
         )
 
-    # 7. Valid research content: establish provenance and authorize entry
+    _emit("noise_defense", "completed", "noise defense passed: authentic research text structure confirmed")
+
+    # Valid research content: establish provenance and authorize entry
     provenance = InputProvenance(
         input_id=resolved_input_id,
         input_hash=content_hash,

@@ -274,7 +274,7 @@ def _make_handler(launcher: Launcher):
 
                 for event in snapshot.events:
                     self.wfile.write((
-                        "id: %d\nevent: message\ndata: %s\n\n"
+                        "id: %d\nevent: replay\ndata: %s\n\n"
                         % (event["seq"],
                            json.dumps(event, ensure_ascii=False))
                     ).encode("utf-8"))

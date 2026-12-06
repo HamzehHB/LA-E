@@ -155,6 +155,57 @@ export interface JournalRow {
   emergency?: boolean;
 }
 
+/** @category ui-model — explicit transport-level evidence loss (never a fabricated run or substage failure) */
+export interface TransportEvictionNotice {
+  cursor: number;
+  minSeq: number;
+  totalEvicted: number;
+  detectedAt: string;
+}
+
+/** @category ui-model — explicit sequence-domain classification for local history truncation */
+export type TruncationSequenceDomain =
+  | "seq"
+  | "run_seq"
+  | "both"
+  | "mixed"
+  | "unavailable";
+
+/** @category ui-model — single-domain numeric truncation bounds (never mixes seq and run_seq) */
+export interface DomainTruncationRange {
+  minDropped: number;
+  maxDropped: number;
+  minRetained?: number;
+}
+
+/** @category ui-model — explicit frontend-local event retention truncation (distinct from backend transport_eviction) */
+export interface LocalHistoryTruncationNotice {
+  runId: string;
+  retainedLimit: number;
+  droppedCount: number;
+  /** Explicit sequence domain classification across dropped/retained events. */
+  sequenceDomain: TruncationSequenceDomain;
+  /** Global `seq` domain bounds — present ONLY when `seq` is consistent (non-mixed). */
+  seqRange?: DomainTruncationRange;
+  /** Per-Run `run_seq` domain bounds — present ONLY when `run_seq` is consistent AND does not span multiple distinct Query Units or mix known Query Unit attribution with missing/empty `query_unit_id`. */
+  runSeqRange?: DomainTruncationRange;
+  /** Single Query Unit ID observed on `run_seq` events (O(1) tracker to detect multi-unit or ambiguous attribution without unbounded storage). */
+  runSeqUnitId?: string;
+  /** O(1) sticky flag: true when any dropped or retained `run_seq` event lacked a non-empty `query_unit_id`. */
+  runSeqSawUnattributed?: boolean;
+  /** True when `run_seq` range was suppressed because events spanned multiple distinct Query Units. */
+  runSeqSuppressedForMultiUnit?: boolean;
+  /** True when `run_seq` range was suppressed because known Query Unit attribution was mixed with missing or empty `query_unit_id` values. */
+  runSeqSuppressedForAmbiguousUnit?: boolean;
+  /** True when bounded deduplication identity records have expired for this Run. */
+  dedupIdentityExpired?: boolean;
+  /** Cumulative count of expired deduplication identity records. */
+  expiredDedupRecords?: number;
+  /** Count of events whose sequence fell within the expired deduplication range and could not be safely classified as duplicates. */
+  unclassifiedAfterDedupExpiry?: number;
+  detectedAt: string;
+}
+
 /** @category ui-model */
 export interface AppState {
   theme: Theme;
@@ -169,6 +220,10 @@ export interface AppState {
   run: CurrentRunView;
   /** @category ui-model — live run-scoped SSE events for the active run (bounded). */
   runEvents: RunEvent[];
+  /** @category ui-model — explicit SSE transport eviction notice when retained replay bounds are exceeded. */
+  transportEviction?: TransportEvictionNotice | null;
+  /** @category ui-model — explicit frontend-local retention truncation notice when MAX_RUN_EVENTS is exceeded. */
+  localHistoryTruncation?: LocalHistoryTruncationNotice | null;
   recentAudits: JournalRow[];
   recentStaging: JournalRow[];
   composerOpen: boolean;

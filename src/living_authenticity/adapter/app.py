@@ -432,6 +432,7 @@ class Launcher:
             event["run_id"] = self._active_run_id.strip()
         if not event.get("timestamp"):
             event["timestamp"] = _utcnow()
+
         self.events.append(event)
 
     # ---- approval seam -------------------------------------------------
@@ -897,22 +898,29 @@ class Launcher:
                     source_mode=mode_value,
                     input_id=input_id,
                     run_id=run_id,
+                    observer=self._sink,
+                    should_cancel=lambda: self._cancelled(run_id),
                 )
 
                 prov = input_result.provenance
                 if not input_result.valid or prov is None:
                     reason = input_result.reason or "input validation failed"
                     outcome_str = input_result.outcome.value
-                    terminal_outcome = (
-                        "input_clarification_required"
-                        if input_result.outcome == InputOutcome.NEEDS_CLARIFICATION
-                        else "input_validation_failed"
-                    )
+                    if input_result.outcome == InputOutcome.STOPPED:
+                        terminal_outcome = "stopped_by_user"
+                    elif input_result.outcome == InputOutcome.NEEDS_CLARIFICATION:
+                        terminal_outcome = "input_clarification_required"
+                    else:
+                        terminal_outcome = "input_validation_failed"
 
                     self._sink({
                         "kind": "stopped",
                         "stage": "input",
-                        "message": f"input validation failed: {reason}",
+                        "message": (
+                            "run cancelled by user"
+                            if input_result.outcome == InputOutcome.STOPPED
+                            else f"input validation failed: {reason}"
+                        ),
                         "run_id": run_id,
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
@@ -920,11 +928,15 @@ class Launcher:
                     self._sink({
                         "kind": "run_rejected",
                         "stage": "input",
-                        "message": f"input rejected: {reason}",
+                        "message": (
+                            "run stopped by user"
+                            if input_result.outcome == InputOutcome.STOPPED
+                            else f"input rejected: {reason}"
+                        ),
                         "run_id": run_id,
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
-                        "recovery_options": list(input_result.recovery_options),
+                        "recovery_options": list(input_result.recovery_options) or ["fix_input", "stop"],
                     })
 
                     session_audit = self._session_destinations.get("audit", "")
@@ -1658,11 +1670,50 @@ class Launcher:
             UnsupportedStrategyError,
         )
 
+        self._sink({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "retrieval_method_validation",
+            "phase": "started",
+            "run_id": run_id,
+            "message": f"validating retrieval method '{retrieval_mode}' readiness",
+        })
         try:
             strategy_defn = RetrievalStrategyRegistry().validate(retrieval_mode)
             effective_retrieval = strategy_defn.name
-        except UnsupportedStrategyError as exc:
-            raise AdapterError("validation_error", str(exc))
+            if effective_retrieval == "semantic":
+                vector_db = (
+                    self.session_destination("vector_db")
+                    or paths.get("vector_db", {}).get("lancedb", "")
+                    or paths.get("vector_db", {}).get("root", "")
+                )
+                if not vector_db:
+                    raise AdapterError(
+                        "validation_error",
+                        "semantic retrieval requested but no vector database selected",
+                    )
+        except Exception as exc:
+            self._sink({
+                "kind": "status",
+                "stage": "retrieval",
+                "operation": "retrieval_method_validation",
+                "phase": "failed",
+                "run_id": run_id,
+                "error_code": "retrieval_readiness_failed",
+                "message": f"retrieval method validation failed: {exc}",
+            })
+            if isinstance(exc, UnsupportedStrategyError):
+                raise AdapterError("validation_error", str(exc))
+            raise
+        self._sink({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "retrieval_method_validation",
+            "phase": "completed",
+            "run_id": run_id,
+            "strategy": effective_retrieval,
+            "message": f"retrieval method '{effective_retrieval}' validated and ready",
+        })
 
         # Step 0: Authoritative Pre-Flight Core Validation
         from src.living_authenticity.knowledge.vault.core_validator import (
@@ -2103,6 +2154,28 @@ class Launcher:
         if validated_core is not None and hasattr(pipe, "set_validated_core"):
             pipe.set_validated_core(validated_core)
 
+        if hasattr(pipe, "retriever") and hasattr(pipe.retriever, "retrieve"):
+            _orig_retrieve = pipe.retriever.retrieve
+
+            def _attributed_retrieve(query, corpus, **kwargs):
+                qid = getattr(query, "id", "")
+                sink_obs = kwargs.get("observer") or getattr(pipe.retriever, "_observer", None) or self._sink
+
+                def _unit_obs(payload):
+                    if isinstance(payload, dict):
+                        ev = dict(payload)
+                        if qid and not ev.get("query_unit_id"):
+                            ev["query_unit_id"] = qid
+                        if sink_obs:
+                            sink_obs(ev)
+                    elif sink_obs:
+                        sink_obs(payload)
+
+                kwargs["observer"] = _unit_obs
+                return _orig_retrieve(query, corpus, **kwargs)
+
+            pipe.retriever.retrieve = _attributed_retrieve
+
         if effective_retrieval == "semantic":
             self._sink(
                 {
@@ -2168,12 +2241,15 @@ class Launcher:
         kind = (
             source_type if source_type in ("chat_input", "text") else "chat_input"
         )
+        if hasattr(pipe, "ingestion"):
+            pipe.ingestion.phased = True
         ingestion = pipe.ingestion.ingest_text(
             input_text,
             source=source_label,
             kind=kind,
             observer=self._sink,
             input_provenance=input_provenance,
+            phased=True,
         )
         self._sink(
             {

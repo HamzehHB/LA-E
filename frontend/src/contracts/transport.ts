@@ -349,6 +349,25 @@ export type RunEventKind =
   | "audit_failed";
 
 /** @category transport */
+export type SubstageOperationalStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "not_reached"
+  | "unknown";
+
+/** @category transport */
+export type SubstageEvidenceCategory =
+  | "direct_stream"
+  | "replayed_stream"
+  | "backend_report"
+  | "structural_inference"
+  | "gap_unconfirmed"
+  | "none";
+
+/** @category transport */
 export interface RunEvent {
   seq?: number;
   run_seq?: number | null;
@@ -358,6 +377,9 @@ export interface RunEvent {
   operation?: string;
   message: string;
   timestamp: string;
+  strategy?: string;
+  /** Client-attached transport delivery provenance, set ONLY when received via SSE `event: replay` framing. Never a backend lifecycle payload field. */
+  replayed?: boolean;
   proposal_hash?: string;
   query_unit_id?: string;
   proposal_action?: ProposalAction;
@@ -404,10 +426,21 @@ export interface RunEvent {
   persisted?: boolean;
 }
 
-/** @category transport */
-export interface TransportErrorEvent {
+/** @category transport — GET /api/events SSE `event: error` transport eviction payload */
+export interface TransportEvictionEvent {
   error: "transport_eviction";
   cursor: number;
   min_seq: number;
   total_evicted: number;
 }
+
+/** @category transport — GET /api/events SSE `event: error` malformed or generic transport error */
+export interface TransportStreamErrorEvent {
+  error: "transport_error";
+  detail: string;
+}
+
+/** @category transport — SSE transport-level error notifications (never RunEvents) */
+export type TransportErrorEvent =
+  | TransportEvictionEvent
+  | TransportStreamErrorEvent;
