@@ -25,14 +25,21 @@ from src.living_authenticity.knowledge.modes import OPERATING_MODES
 ACCEPTED_SOURCE_TYPES = frozenset({"chat_input"})
 MAX_TEXT_BYTES = 1_000_000
 DEFAULT_MIN_LETTERS = 50
-DEFAULT_MIN_WORDS = 30
+# U+0640 ARABIC TATWEEL is a visual elongation glyph, not an authentic letter.
+# Other Unicode Lm modifier letters (across Latin, CJK, phonetic scripts, etc.) remain counted.
+EXCLUDED_LETTER_CODEPOINTS = frozenset({"\u0640"})
 
 
 def count_letters(text: str) -> int:
-    """Count authentic letters (Unicode category L) in text, supporting Persian, English, and multilingual scripts."""
+    """Count authentic Unicode letters (NFC-normalized category L, excluding U+0640 Tatweel)."""
     if not isinstance(text, str):
         return 0
-    return sum(1 for ch in text if unicodedata.category(ch).startswith("L"))
+    normalized = unicodedata.normalize("NFC", text)
+    return sum(
+        1
+        for ch in normalized
+        if unicodedata.category(ch).startswith("L") and ch not in EXCLUDED_LETTER_CODEPOINTS
+    )
 
 
 def count_tokens(text: str) -> int:
@@ -40,11 +47,6 @@ def count_tokens(text: str) -> int:
     if not isinstance(text, str):
         return 0
     return len(re.findall(r"[\w\u200c]+", text, flags=re.UNICODE))
-
-
-def count_words(text: str) -> int:
-    """Count words containing letters or numbers, handling Persian and English."""
-    return count_tokens(text)
 
 
 class InputOutcome(str, Enum):
@@ -98,13 +100,13 @@ InputValidationResult = InputEvaluationResult
 
 
 def _is_punctuation_or_symbol_only(text: str) -> bool:
-    """Return True if text contains only punctuation, symbols, or whitespace (no letters or digits)."""
+    """Return True if text contains only punctuation, symbols, Tatweel, or whitespace (no letters or digits)."""
     stripped = text.strip()
     if not stripped:
         return False
     for ch in stripped:
         cat = unicodedata.category(ch)
-        if cat[0] in ("L", "N"):
+        if cat[0] in ("L", "N") and ch not in EXCLUDED_LETTER_CODEPOINTS:
             return False
     return True
 
@@ -171,7 +173,6 @@ def process_input(
     run_id: str = "",
     max_bytes: int = MAX_TEXT_BYTES,
     min_letters: int = DEFAULT_MIN_LETTERS,
-    min_words: int | None = None,
     observer: Callable[[dict], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> InputEvaluationResult:
@@ -455,8 +456,58 @@ def process_input(
     effective_min_letters = min_letters
     _emit("letter_count_check", "started", f"evaluating authentic letter count (threshold: {effective_min_letters} letters)")
 
+    if _is_punctuation_or_symbol_only(input_text):
+        _emit(
+            "letter_count_check",
+            "failed",
+            "input contains only punctuation or symbols without authentic letters",
+            extra={"error_code": "punctuation_only", "letter_count": 0},
+        )
+        return InputEvaluationResult(
+            outcome=InputOutcome.REJECTED,
+            valid=False,
+            can_proceed=False,
+            input_id=resolved_input_id,
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            content_hash=content_hash,
+            validation_status="invalid",
+            classification_category="punctuation_only_noise",
+            reason="input contains only punctuation or symbols without textual research content",
+            error_code="punctuation_only",
+            message_key="input.error.punctuation_only",
+            recovery_options=(),
+            suggested_action="",
+        )
+
     letter_count = count_letters(input_text)
     token_count = count_tokens(input_text)
+
+    if _is_ambiguous_single_token(input_text):
+        _emit(
+            "letter_count_check",
+            "failed",
+            f"ambiguous single token requires clarification (letters: {letter_count})",
+            extra={"error_code": "clarification_needed", "letter_count": letter_count},
+        )
+        return InputEvaluationResult(
+            outcome=InputOutcome.NEEDS_CLARIFICATION,
+            valid=False,
+            can_proceed=False,
+            input_id=resolved_input_id,
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            content_hash=content_hash,
+            validation_status="clarification_required",
+            classification_category="ambiguous_input",
+            reason="input is ambiguous or too brief; please provide additional context",
+            error_code="clarification_needed",
+            message_key="input.error.clarification_needed",
+            recovery_options=(),
+            suggested_action="",
+        )
 
     if letter_count < effective_min_letters:
         _emit(
@@ -477,7 +528,8 @@ def process_input(
             validation_status="clarification_required",
             classification_category="insufficient_content",
             reason=(
-                f"نیاز به داده بیشتر برای سنجش است (حداقل {effective_min_letters} حرف برای پردازش لازم است؛ متن فعلی شامل {letter_count} حرف و {token_count} توکن است)"
+                f"more data is needed for evaluation: minimum {effective_min_letters} authentic letters required "
+                f"(found {letter_count} letters, {token_count} tokens)"
             ),
             error_code="insufficient_letter_count",
             message_key="input.error.insufficient_letters",
@@ -534,6 +586,31 @@ def process_input(
             reason="input contains repetitive character sequences without meaningful textual content",
             error_code="repeated_char_noise",
             message_key="input.error.repeated_chars",
+            recovery_options=(),
+            suggested_action="",
+        )
+
+    if _is_repeated_fragment_noise(input_text):
+        _emit(
+            "noise_defense",
+            "failed",
+            "repetitive fragment noise detected",
+            extra={"error_code": "repeated_fragment_noise"},
+        )
+        return InputEvaluationResult(
+            outcome=InputOutcome.REJECTED,
+            valid=False,
+            can_proceed=False,
+            input_id=resolved_input_id,
+            run_id=run_id,
+            source_type=source_type,
+            operating_mode=source_mode,
+            content_hash=content_hash,
+            validation_status="invalid",
+            classification_category="fragment_noise",
+            reason="input contains repetitive fragment noise without meaningful textual content",
+            error_code="repeated_fragment_noise",
+            message_key="input.error.repeated_fragment",
             recovery_options=(),
             suggested_action="",
         )

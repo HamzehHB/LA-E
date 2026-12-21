@@ -1,7 +1,7 @@
 """Integrated evidence-first analytical pipeline (composition layer)."""
 import inspect
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 from src.living_authenticity.knowledge.analysis.classification.result import ClassificationResult
 from src.living_authenticity.knowledge.analysis.comparison.outcome import ComparisonResult
 from src.living_authenticity.knowledge.decision.confidence.outcome import ConfidenceAssessment
@@ -289,8 +289,28 @@ class EvidenceFirstPipeline:
         if not isinstance(filter_outcome, FilterOutcome):
             raise TypeError("knowledge filter must return a FilterOutcome")
         self._observe("stage_started", "representation", uid, run_id=run_id, query_unit_id=uid)
-        generated = self.output_generator.generate(query, proposal=proposal,
-            classification=classification, confidence=confidence)
+        import inspect as _inspect
+
+        gen_kwargs: dict[str, Any] = {
+            "proposal": proposal,
+            "classification": classification,
+            "confidence": confidence,
+        }
+        try:
+            gen_sig = _inspect.signature(self.output_generator.generate)
+            has_var = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values())
+            for k, v in (
+                ("retrieval", retrieval),
+                ("comparisons", comparisons),
+                ("relation", relation),
+                ("core", core),
+                ("filter_outcome", filter_outcome),
+            ):
+                if k in gen_sig.parameters or has_var:
+                    gen_kwargs[k] = v
+        except Exception:
+            pass
+        generated = cast(Any, self.output_generator).generate(query, **gen_kwargs)
         self._observe("stage_completed", "representation", uid, run_id=run_id, query_unit_id=uid)
         if not isinstance(generated, GeneratedNote):
             raise TypeError("output generator must return a GeneratedNote")

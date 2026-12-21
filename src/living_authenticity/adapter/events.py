@@ -20,6 +20,7 @@ RUN_SCOPED_EVENT_KINDS = frozenset({
     "run_rejected",
     "stage_started",
     "stage_completed",
+    "stage_failed",
     "status",
     "warning",
     "error",

@@ -274,6 +274,20 @@ export interface LiveClient {
   ): () => void;
 }
 
+export class LiveApiError extends Error {
+  readonly kind: string;
+  readonly detail: string;
+  readonly errorCode?: string;
+
+  constructor(kind: string, detail?: string, errorCode?: string) {
+    super(kind);
+    this.name = "LiveApiError";
+    this.kind = kind;
+    this.detail = detail || kind;
+    this.errorCode = errorCode;
+  }
+}
+
 class FetchLiveClient implements LiveClient {
   readonly available = true;
   readonly instanceId: string;
@@ -316,7 +330,7 @@ class FetchLiveClient implements LiveClient {
     } catch {
       throw new Error("connection_unavailable");
     }
-    if (!resp.ok) throw new Error(await this.errorKind(resp));
+    if (!resp.ok) throw await this.apiError(resp);
     return (await resp.json()) as T;
   }
 
@@ -329,25 +343,29 @@ class FetchLiveClient implements LiveClient {
     } catch {
       throw new Error("connection_unavailable");
     }
-    if (!resp.ok) throw new Error(await this.errorKind(resp));
+    if (!resp.ok) throw await this.apiError(resp);
     return (await resp.json()) as T;
   }
 
-  private async errorKind(resp: Response): Promise<string> {
+  private async apiError(resp: Response): Promise<LiveApiError> {
     try {
       const payload = (await resp.json()) as {
-        error?: { kind?: string; message?: string };
+        error?: { kind?: string; message?: string; error_code?: string };
       };
       const kind = payload?.error?.kind;
-      if (typeof kind === "string" && kind.length > 0) return kind;
+      const msg = payload?.error?.message;
+      const code = payload?.error?.error_code;
+      if (typeof kind === "string" && kind.length > 0) {
+        return new LiveApiError(kind, typeof msg === "string" ? msg : kind, typeof code === "string" ? code : undefined);
+      }
     } catch {
       /* fall through */
     }
     if (resp.status === 401 || resp.status === 403) {
-      return "authentication_error";
+      return new LiveApiError("authentication_error");
     }
-    if (resp.status === 413) return "validation_error";
-    return "backend_error";
+    if (resp.status === 413) return new LiveApiError("validation_error");
+    return new LiveApiError("backend_error");
   }
 
   async health(): Promise<HealthResponse> {
@@ -365,7 +383,7 @@ class FetchLiveClient implements LiveClient {
     } catch {
       throw new Error("connection_unavailable");
     }
-    if (!resp.ok) throw new Error(await this.errorKind(resp));
+    if (!resp.ok) throw await this.apiError(resp);
     return (await resp.json()) as StateResponse;
   }
 
@@ -455,7 +473,7 @@ class FetchLiveClient implements LiveClient {
     } catch {
       throw new Error("connection_unavailable");
     }
-    if (!resp.ok) throw new Error(await this.errorKind(resp));
+    if (!resp.ok) throw await this.apiError(resp);
     return (await resp.json()) as JournalsResponse;
   }
 

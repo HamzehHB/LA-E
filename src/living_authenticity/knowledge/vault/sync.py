@@ -41,7 +41,14 @@ from src.living_authenticity.knowledge.vault.identity import (
     compute_vault_id,
     resolve_vault_index_dir,
 )
-from src.living_authenticity.security.path_boundary import PathBoundary
+from src.living_authenticity.security.path_boundary import (
+    PathBoundary,
+    PathOutsideBoundaryError,
+    PathSymlinkError,
+    find_symlink_component,
+    is_symlink_or_junction,
+    validate_no_symlink_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +70,18 @@ SYNC_STATE_REVOKED = "revoked"
 
 class VaultSyncError(Exception):
     """Raised when vault synchronization encounters a critical error."""
+
+
+def _raise_if_snapshot_truncated(snapshot: dict | None, *, context: str) -> None:
+    """Fail closed with ``snapshot_integrity_failure`` when a Vault scan overflowed."""
+    if isinstance(snapshot, dict) and bool(snapshot.get("scan_truncated", False)):
+        unprocessed = int(snapshot.get("unprocessed_entries", 0) or 0)
+        err = VaultSyncError(
+            f"Vault scan truncated during {context}: traversal entry budget exceeded "
+            f"({unprocessed} unprocessed entry/entries); incomplete Vault cannot be treated as complete."
+        )
+        setattr(err, "error_code", "snapshot_integrity_failure")
+        raise err
 
 
 class VaultSyncSchemaResolutionError(VaultSyncError):
@@ -514,16 +533,36 @@ class VaultSyncSession:
     ) -> dict:
         """Explicitly authorize synchronization for one Vault."""
         with self._lock:
-            # 1. Path and boundary checks
+            # 1. Path and boundary checks (pre-resolve symlink/junction enforcement)
             if not isinstance(vault_root, str) or not vault_root.strip():
                 raise VaultSyncError("vault_root must be a non-empty string")
-            v_path = Path(vault_root).resolve()
-            if not v_path.is_dir() or v_path.is_symlink():
-                raise VaultSyncError("vault_root must be an existing non-symlink directory")
+            try:
+                v_path = validate_no_symlink_path(
+                    vault_root,
+                    must_exist=True,
+                    must_be_dir=True,
+                )
+            except PathSymlinkError as exc:
+                raise VaultSyncError(
+                    f"vault_root must be an existing non-symlink directory: {exc}"
+                ) from exc
+            except PathOutsideBoundaryError as exc:
+                raise VaultSyncError(
+                    f"vault_root must be an existing non-symlink directory: {exc}"
+                ) from exc
 
             if not isinstance(vector_db_root, str) or not vector_db_root.strip():
                 raise VaultSyncError("vector_db_root must be a non-empty string")
-            vdb_path = Path(vector_db_root).resolve()
+            try:
+                vdb_path = validate_no_symlink_path(
+                    vector_db_root,
+                    must_exist=False,
+                    must_be_dir=True,
+                )
+            except (PathSymlinkError, PathOutsideBoundaryError) as exc:
+                raise VaultSyncError(
+                    f"vector_db_root failed path security validation: {exc}"
+                ) from exc
 
             # Ensure Vault and Vector DB are disjoint
             if PathBoundary(str(v_path)).is_allowed(str(vdb_path)) or PathBoundary(str(vdb_path)).is_allowed(str(v_path)):
@@ -535,12 +574,28 @@ class VaultSyncSession:
                 self._monitor = None
 
             # 3. Compute distinct Vault identity and isolated persistent directory
-            self._vault_root = str(v_path)
-            self._vector_db_root = str(vdb_path)
+            v_root_str = str(v_path)
+            vdb_root_str = str(vdb_path)
+            vault_id = compute_vault_id(v_root_str)
+            try:
+                index_dir = resolve_vault_index_dir(vdb_root_str, v_root_str)
+                PathBoundary(vdb_root_str).validate_no_symlink(
+                    index_dir,
+                    must_exist=False,
+                    must_be_dir=True,
+                    check_children=True,
+                )
+            except (PathSymlinkError, PathOutsideBoundaryError, ValueError) as exc:
+                raise VaultSyncError(
+                    f"Persistent index directory failed path security validation: {exc}"
+                ) from exc
+
+            self._vault_root = v_root_str
+            self._vector_db_root = vdb_root_str
             self._staging_root = staging_root
             self._audit_root = audit_root
-            self._vault_id = compute_vault_id(self._vault_root)
-            self._index_dir = resolve_vault_index_dir(self._vector_db_root, self._vault_root)
+            self._vault_id = vault_id
+            self._index_dir = index_dir
 
             try:
                 # 4. Initialize dedicated persistent store
@@ -737,6 +792,8 @@ class VaultSyncSession:
     def _is_file_eligible(self, file_path: Path) -> bool:
         """Verify strict source eligibility: must be authentic note in authorized Vault."""
         try:
+            if find_symlink_component(file_path) is not None or is_symlink_or_junction(file_path):
+                return False
             if not file_path.is_file() or file_path.is_symlink():
                 return False
             if file_path.suffix.lower() != ".md":
@@ -770,6 +827,8 @@ class VaultSyncSession:
         manifest = meta.get("manifest")
         if not isinstance(manifest, dict) or "entries" not in manifest or not isinstance(manifest.get("entries"), dict):
             return False, "manifest is missing or malformed in synchronization metadata"
+        if bool(manifest.get("scan_truncated", False)):
+            return False, "persisted snapshot manifest is marked scan_truncated=True and cannot be certified complete"
 
         if self._store is None:
             return False, "store not initialized"
@@ -859,8 +918,21 @@ class VaultSyncSession:
 
         import hashlib
 
+        raw_v_root = Path(self._vault_root) if self._vault_root else None
         for rel_p in non_core_entries:
-            note_p = (v_root / rel_p).resolve()
+            if raw_v_root is None:
+                return False, "vault_root is invalid or not a directory"
+            raw_note_p = raw_v_root / rel_p
+            if (
+                find_symlink_component(raw_note_p) is not None
+                or is_symlink_or_junction(raw_note_p)
+                or not PathBoundary(str(v_root)).is_allowed(str(raw_note_p))
+            ):
+                return (
+                    False,
+                    f"ordinary note '{rel_p}' in manifest traverses a symlink, junction, or escapes Vault boundary",
+                )
+            note_p = raw_note_p.resolve()
             if not note_p.is_file():
                 return False, f"ordinary note '{rel_p}' in manifest does not exist on disk"
 
@@ -957,6 +1029,13 @@ class VaultSyncSession:
         if not candidate_meta or not isinstance(candidate_meta, dict):
             return False, "Candidate metadata is missing or invalid"
 
+        if isinstance(commit_snapshot, dict) and bool(commit_snapshot.get("scan_truncated", False)):
+            return False, "Commit snapshot is marked scan_truncated=True; refusing to certify store as Fresh"
+
+        cand_manifest = candidate_meta.get("manifest")
+        if isinstance(cand_manifest, dict) and bool(cand_manifest.get("scan_truncated", False)):
+            return False, "Candidate manifest is marked scan_truncated=True; refusing to certify store as Fresh"
+
         status = str(candidate_meta.get("status", ""))
         if status != SYNC_STATE_FRESH:
             return False, f"Candidate status is '{status}', expected '{SYNC_STATE_FRESH}'"
@@ -1023,6 +1102,29 @@ class VaultSyncSession:
 
         return True, ""
 
+    def _fail_on_truncated_snapshot(self, snapshot: dict | None, *, context: str) -> None:
+        """Transition session to failed state, emit telemetry, and raise on scan truncation."""
+        if isinstance(snapshot, dict) and bool(snapshot.get("scan_truncated", False)):
+            unprocessed = int(snapshot.get("unprocessed_entries", 0) or 0)
+            err_msg = (
+                f"Vault scan truncated during {context}: traversal entry budget exceeded "
+                f"({unprocessed} unprocessed entry/entries); incomplete Vault cannot be treated as complete."
+            )
+            self._status = SYNC_STATE_FAILED
+            self._error_message = err_msg
+            self._emit(
+                kind="warning",
+                stage="synchronization",
+                message=err_msg,
+                metadata={
+                    "vault_id": self._vault_id,
+                    "error_code": "snapshot_integrity_failure",
+                    "scan_truncated": True,
+                    "unprocessed_entries": unprocessed,
+                },
+            )
+            _raise_if_snapshot_truncated(snapshot, context=context)
+
     def check_changes(self, snapshot: dict | None = None) -> dict:
         """Inspect current Vault files against recorded manifest without modifying the index."""
         with self._lock:
@@ -1037,6 +1139,7 @@ class VaultSyncSession:
                     "unchanged": [],
                 }
             current_snapshot = snapshot if snapshot is not None else snapshot_vault(self._vault_root)
+            self._fail_on_truncated_snapshot(current_snapshot, context="change detection")
             prev_meta = self._store.get_metadata()
             prev_manifest = prev_meta.get("manifest", self._manifest or {})
             diff = diff_manifests(prev_manifest, current_snapshot)
@@ -1214,6 +1317,7 @@ class VaultSyncSession:
                 raise VaultSyncError("Synchronization not authorized")
 
             current_snapshot = snapshot_vault(self._vault_root)
+            self._fail_on_truncated_snapshot(current_snapshot, context="approval request")
             changes = self.check_changes(snapshot=current_snapshot)
             snap_fp = compute_snapshot_fingerprint(current_snapshot)
             diff_fp = compute_diff_fingerprint(changes)
@@ -1319,6 +1423,7 @@ class VaultSyncSession:
                     raise VaultSyncUnauthorizedError(
                         "Cannot approve vault sync: session is not authorized or vector store is uninitialized"
                     )
+                _raise_if_snapshot_truncated(pending.manifest, context="approval resolution")
                 table_version = ""
                 try:
                     tables = self._store._table_names()
@@ -1661,6 +1766,66 @@ class VaultSyncSession:
         self._active_ticket = None
         return (validated_ticket, None)
 
+    def _validate_raw_reconcile_path(self, v_root_path: Path, rel_path: str) -> Path:
+        """Validate a Vault-relative path before canonicalizing during reconciliation."""
+        raw_path = v_root_path / rel_path
+        sym_part = find_symlink_component(raw_path)
+        if sym_part is not None or is_symlink_or_junction(raw_path):
+            err = VaultSyncError(
+                f"Refusing to reconcile symlink or junction path '{rel_path}' ({sym_part or raw_path})"
+            )
+            setattr(err, "error_code", "snapshot_integrity_failure")
+            raise err
+        if not PathBoundary(str(v_root_path)).is_allowed(str(raw_path)):
+            err = VaultSyncError(
+                f"Refusing to reconcile path outside Vault boundary '{rel_path}'"
+            )
+            setattr(err, "error_code", "snapshot_integrity_failure")
+            raise err
+        return raw_path
+
+    def _reconcile_note_entry(
+        self,
+        v_root_path: Path,
+        rel_path: str,
+        entry_meta: dict,
+        processed_hashes: dict[str, str],
+        validated_core: Any,
+        *,
+        delete_prior: bool,
+    ) -> None:
+        """Validate raw note path before resolution, check SHA-256 TOCTOU, and index."""
+        raw_path = self._validate_raw_reconcile_path(v_root_path, rel_path)
+        if not self._is_file_eligible(raw_path):
+            return
+        full_path = raw_path.resolve()
+        expected_file_sha = entry_meta.get("sha256")
+        file_bytes = full_path.read_bytes()
+        actual_sha = hashlib.sha256(file_bytes).hexdigest()
+        if expected_file_sha and actual_sha != expected_file_sha:
+            raise VaultSyncSnapshotDriftError(
+                f"File '{rel_path}' changed on disk during reconciliation (TOCTOU violation)"
+            )
+        processed_hashes[rel_path] = actual_sha
+        if delete_prior and self._store is not None:
+            self._store.delete_source(str(full_path))
+        self._index_single_file(full_path, validated_core=validated_core)
+
+    def _is_validated_core_path_eligible(self, validated_core: Any) -> bool:
+        """Verify validated Core path preserves raw symlink/junction safety before recovery."""
+        if validated_core is None:
+            return False
+        core_path = getattr(validated_core, "path", None)
+        if core_path is None:
+            return False
+        if find_symlink_component(core_path) is not None or is_symlink_or_junction(core_path):
+            err = VaultSyncError(
+                f"Refusing Core recovery on symlink or junction Core path '{core_path}'"
+            )
+            setattr(err, "error_code", "snapshot_integrity_failure")
+            raise err
+        return self._is_file_eligible(core_path)
+
     def _execute_reconcile_mutations(
         self,
         ticket: VaultSyncApprovalTicket | None,
@@ -1677,74 +1842,52 @@ class VaultSyncSession:
         if self._store is None:
             return processed_hashes, case_a_recovered
 
+        entries = current_snapshot.get("entries", {})
+        core_eligible = self._is_validated_core_path_eligible(validated_core)
         is_clean_rebuild = bool(ticket is not None and getattr(ticket, "operation_type", "") == "clean_rebuild")
         if is_clean_rebuild:
+            for rel_path in entries:
+                self._validate_raw_reconcile_path(v_root_path, rel_path)
             table_names = self._store._table_names() if hasattr(self._store, "_table_names") else set()
             if "knowledge_vectors" in table_names:
                 self._store.delete_all()
             elif hasattr(self._store, "create_knowledge_vector_table"):
                 self._store.create_knowledge_vector_table()
-            for rel_path, entry_meta in current_snapshot.get("entries", {}).items():
-                full_path = (v_root_path / rel_path).resolve()
-                if not self._is_file_eligible(full_path):
-                    continue
-                full_source = str(full_path)
-                expected_file_sha = entry_meta.get("sha256")
-                file_bytes = full_path.read_bytes()
-                actual_sha = hashlib.sha256(file_bytes).hexdigest()
-                if expected_file_sha and actual_sha != expected_file_sha:
-                    raise VaultSyncSnapshotDriftError(
-                        f"File '{rel_path}' changed on disk during reconciliation (TOCTOU violation)"
-                    )
-                processed_hashes[rel_path] = actual_sha
-                self._index_single_file(full_path, validated_core=validated_core)
-            if validated_core is not None and self._is_file_eligible(validated_core.path):
+            for rel_path, entry_meta in entries.items():
+                self._reconcile_note_entry(
+                    v_root_path,
+                    rel_path,
+                    entry_meta if isinstance(entry_meta, dict) else {},
+                    processed_hashes,
+                    validated_core,
+                    delete_prior=False,
+                )
+            if core_eligible:
                 self._recover_missing_core_records(validated_core, auth_ticket=ticket)
         else:
+            for rel_path in (*removed_paths, *modified_paths, *added_paths):
+                self._validate_raw_reconcile_path(v_root_path, rel_path)
+
             # 3. Handle removed notes
             for rel_path in removed_paths:
-                full_source = str((v_root_path / rel_path).resolve())
-                self._store.delete_source(full_source)
+                raw_path = self._validate_raw_reconcile_path(v_root_path, rel_path)
+                self._store.delete_source(str(raw_path.resolve()))
 
-            # 4. Handle modified notes: delete old vectors, verify content, re-ingest
-            for rel_path in modified_paths:
-                full_path = (v_root_path / rel_path).resolve()
-                if not self._is_file_eligible(full_path):
-                    continue
-                full_source = str(full_path)
-                expected_file_sha = current_snapshot.get("entries", {}).get(rel_path, {}).get("sha256")
-                file_bytes = full_path.read_bytes()
-                actual_sha = hashlib.sha256(file_bytes).hexdigest()
-                if expected_file_sha and actual_sha != expected_file_sha:
-                    raise VaultSyncSnapshotDriftError(
-                        f"File '{rel_path}' changed on disk during reconciliation (TOCTOU violation)"
-                    )
-                processed_hashes[rel_path] = actual_sha
-
-                self._store.delete_source(full_source)
-                self._index_single_file(full_path, validated_core=validated_core)
-
-            # 5. Handle added notes: delete lingering vectors for idempotence, verify content, ingest
-            for rel_path in added_paths:
-                full_path = (v_root_path / rel_path).resolve()
-                if not self._is_file_eligible(full_path):
-                    continue
-                full_source = str(full_path)
-                expected_file_sha = current_snapshot.get("entries", {}).get(rel_path, {}).get("sha256")
-                file_bytes = full_path.read_bytes()
-                actual_sha = hashlib.sha256(file_bytes).hexdigest()
-                if expected_file_sha and actual_sha != expected_file_sha:
-                    raise VaultSyncSnapshotDriftError(
-                        f"File '{rel_path}' changed on disk during reconciliation (TOCTOU violation)"
-                    )
-                processed_hashes[rel_path] = actual_sha
-
-                self._store.delete_source(full_source)
-                self._index_single_file(full_path, validated_core=validated_core)
+            # 4 & 5. Handle modified and added notes through shared raw-path-checked helper
+            for rel_path in (*modified_paths, *added_paths):
+                entry_meta = entries.get(rel_path, {})
+                self._reconcile_note_entry(
+                    v_root_path,
+                    rel_path,
+                    entry_meta if isinstance(entry_meta, dict) else {},
+                    processed_hashes,
+                    validated_core,
+                    delete_prior=True,
+                )
 
             # 5b. Recover missing Core vectors non-destructively if needed
             case_a_recovered = 0
-            if validated_core is not None and self._is_file_eligible(validated_core.path):
+            if core_eligible:
                 case_a_recovered = self._recover_missing_core_records(validated_core, auth_ticket=ticket)
 
         return processed_hashes, case_a_recovered
@@ -1757,6 +1900,7 @@ class VaultSyncSession:
     ) -> tuple[dict | None, dict, Any, str, str]:
         """Perform pre-commit snapshot comparison, TOCTOU checks, and Core revalidation."""
         commit_snapshot = snapshot_vault(self._vault_root)
+        self._fail_on_truncated_snapshot(commit_snapshot, context="pre-commit revalidation")
         commit_snap_fp = compute_snapshot_fingerprint(commit_snapshot)
 
         # Verify snapshot fingerprint has not drifted
@@ -1861,6 +2005,7 @@ class VaultSyncSession:
             try:
                 # 1. Snapshot current vault
                 current_snapshot = snapshot_vault(self._vault_root)
+                self._fail_on_truncated_snapshot(current_snapshot, context="reconciliation")
                 current_snap_fp = compute_snapshot_fingerprint(current_snapshot)
                 prev_meta = self._store.get_metadata()
                 prev_manifest = prev_meta.get("manifest", self._manifest or {})
@@ -2091,26 +2236,32 @@ class VaultSyncSession:
             except VaultSyncConcurrencyError:
                 raise
             except Exception as exc:
-                from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
-                safe_err = sanitize_diagnostic_text(str(exc))
-                logger.exception("Vault synchronization failed")
-                self._status = SYNC_STATE_FAILED
-                self._error_message = safe_err
-                self._emit(
-                    kind="warning",
-                    stage="synchronization",
-                    message=f"Vault synchronization failed for {self._vault_id}: {safe_err}",
-                    metadata={"vault_id": self._vault_id, "error": safe_err},
-                )
-                return {
-                    "authorized": self._authorized,
-                    "vault_id": self._vault_id,
-                    "status": self._status,
-                    "fresh": False,
-                    "error": safe_err,
-                }
+                return self._handle_reconcile_exception(exc)
             finally:
                 self._current_reconciliation_ticket = None
+
+    def _handle_reconcile_exception(self, exc: Exception) -> dict:
+        """Handle reconciliation errors while re-raising snapshot integrity failures."""
+        from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+        safe_err = sanitize_diagnostic_text(str(exc))
+        self._status = SYNC_STATE_FAILED
+        self._error_message = safe_err
+        if isinstance(exc, VaultSyncError) and getattr(exc, "error_code", "") == "snapshot_integrity_failure":
+            raise exc
+        logger.exception("Vault synchronization failed")
+        self._emit(
+            kind="warning",
+            stage="synchronization",
+            message=f"Vault synchronization failed for {self._vault_id}: {safe_err}",
+            metadata={"vault_id": self._vault_id, "error": safe_err},
+        )
+        return {
+            "authorized": self._authorized,
+            "vault_id": self._vault_id,
+            "status": self._status,
+            "fresh": False,
+            "error": safe_err,
+        }
 
     def _index_single_file(self, file_path: Path, validated_core=None) -> int:
         """Ingest and index a single eligible markdown file into the dedicated store."""
@@ -2322,8 +2473,477 @@ class VaultSyncMonitor(threading.Thread):
         self.join(timeout=0.5)
 
 
+def _map_core_error_code(category_val: str) -> str:
+    if category_val in ("core_directory_missing", "core_directory_empty", "core_note_missing", "core_note_empty"):
+        return "core_missing"
+    return "core_identity_unverified"
+
+
+def _verify_persisted_snapshot_baseline(
+    vault_root: str,
+    vector_db_root: str,
+    validated_core: Any = None,
+    pipeline: Any = None,
+    *,
+    allow_ordinary_drift: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only verification of a Vault's persisted snapshot and Core integrity.
+
+    NEVER writes to the Vault or to the LanceDB store. Does not even connect to
+    LanceDB unless the dedicated index directory already exists on disk.
+    """
+    from src.living_authenticity.knowledge.vault.core_validator import (
+        CoreResolutionError,
+        VAULT_CORE_FOLDER,
+        compute_core_record_id,
+        compute_core_vector_digest,
+        is_core_relative_path,
+        is_trusted_validation_context,
+        resolve_schema_core_folder,
+        validate_and_load_core,
+        verify_core_units_provenance,
+    )
+
+    if not isinstance(vault_root, str) or not vault_root.strip():
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "index_corrupted_or_unreadable",
+            "reason": "vault_root must be a non-empty string",
+        }
+    try:
+        v_path = validate_no_symlink_path(
+            vault_root,
+            must_exist=True,
+            must_be_dir=True,
+        )
+    except PathSymlinkError as exc:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "snapshot_integrity_failure",
+            "reason": f"vault_root failed symlink security validation: {exc}",
+        }
+    except PathOutsideBoundaryError:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "index_corrupted_or_unreadable",
+            "reason": "vault_root must be an existing non-symlink directory",
+        }
+
+    if not isinstance(vector_db_root, str) or not vector_db_root.strip():
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "index_corrupted_or_unreadable",
+            "reason": "vector_db_root must be a non-empty string",
+        }
+    try:
+        vdb_path = validate_no_symlink_path(
+            vector_db_root,
+            must_exist=False,
+            must_be_dir=True,
+        )
+    except PathSymlinkError as exc:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "snapshot_integrity_failure",
+            "reason": f"vector_db_root failed symlink security validation: {exc}",
+        }
+    except PathOutsideBoundaryError as exc:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "index_corrupted_or_unreadable",
+            "reason": f"vector_db_root failed path validation: {exc}",
+        }
+
+    if PathBoundary(str(v_path)).is_allowed(str(vdb_path)) or PathBoundary(str(vdb_path)).is_allowed(str(v_path)):
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "error_code": "index_corrupted_or_unreadable",
+            "reason": "vector_db_root and vault_root must be mutually disjoint",
+        }
+
+    v_root_str = str(v_path)
+    vault_id = compute_vault_id(v_root_str)
+    try:
+        index_dir = resolve_vault_index_dir(str(vdb_path), v_root_str)
+        PathBoundary(str(vdb_path)).validate_no_symlink(
+            index_dir,
+            must_exist=False,
+            must_be_dir=True,
+            check_children=True,
+        )
+    except (PathSymlinkError, PathOutsideBoundaryError, ValueError) as exc:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": False,
+            "drifted": False,
+            "empty": False,
+            "verified": False,
+            "snapshot_verified": False,
+            "vault_id": vault_id,
+            "error_code": "snapshot_integrity_failure",
+            "reason": f"Persistent Vault index path failed security validation: {exc}",
+        }
+
+    def _fail(error_code: str, reason: str, *, empty: bool = False, drifted: bool = False, stale: bool = False, diff: dict | None = None) -> dict[str, Any]:
+        return {
+            "usable": False,
+            "fresh": False,
+            "stale": stale,
+            "drifted": drifted,
+            "empty": empty,
+            "verified": False,
+            "snapshot_verified": False,
+            "vault_id": vault_id,
+            "index_dir": str(index_dir),
+            "error_code": error_code,
+            "reason": reason,
+            "diff": diff or {},
+        }
+
+    if not index_dir.exists():
+        return _fail(
+            "core_missing" if validated_core is not None else "index_corrupted_or_unreadable",
+            f"dedicated Vault index for {vault_id} does not exist yet",
+            empty=True,
+        )
+
+    # Re-validate path and boundary immediately before opening LanceDB
+    try:
+        validated_index_dir = PathBoundary(str(vdb_path)).validate_no_symlink(
+            index_dir,
+            must_exist=True,
+            must_be_dir=True,
+            check_children=True,
+        )
+    except (PathSymlinkError, PathOutsideBoundaryError) as exc:
+        return _fail(
+            "snapshot_integrity_failure",
+            f"Persistent Vault index failed pre-open path validation: {exc}",
+        )
+
+    try:
+        store = LanceDBManager(db_path=str(validated_index_dir))
+        state_info = store.inspect_store_state()
+    except Exception as exc:
+        err_code = str(getattr(exc, "error_code", "") or "index_corrupted_or_unreadable")
+        return _fail(err_code, f"Failed opening Vault vector index: {exc}")
+
+    state = str(state_info.get("state", "error"))
+    v_count = int(state_info.get("vector_count", 0))
+    meta = state_info.get("metadata") or {}
+
+    if state in ("genuine_first_init", "uninitialized_empty") and v_count == 0:
+        return _fail(
+            "core_missing" if validated_core is not None else "index_corrupted_or_unreadable",
+            f"dedicated Vault index for {vault_id} holds 0 vectors",
+            empty=True,
+        )
+    if state == "missing_metadata":
+        return _fail("manifest_missing_or_incomplete", "Vector index metadata or manifest is missing")
+    if state in ("corrupted_metadata", "interrupted_sync", "inconsistent_initialized", "inconsistent_baseline", "error"):
+        return _fail("index_corrupted_or_unreadable", f"Vector index store state is invalid: '{state}'")
+    if state == "unverified" or meta.get("unverified") is True:
+        return _fail("snapshot_integrity_failure", "Vector index is marked unverified and cannot be trusted for retrieval")
+    if state != "valid" or str(meta.get("status", "")) != SYNC_STATE_FRESH:
+        return _fail("snapshot_integrity_failure", f"Vector index status is not verified fresh ('{meta.get('status', state)}')")
+    if v_count == 0:
+        return _fail("core_missing" if validated_core is not None else "index_corrupted_or_unreadable", f"Vector index holds 0 rows (state='{state}')")
+
+    meta_vault_id = str(meta.get("vault_id", "") or "").strip()
+    if meta_vault_id and meta_vault_id != vault_id:
+        return _fail("snapshot_integrity_failure", f"Vector index vault_id '{meta_vault_id}' mismatches active vault '{vault_id}'")
+
+    # Check 3: Manifest completeness
+    manifest = meta.get("manifest")
+    if isinstance(manifest, dict) and bool(manifest.get("scan_truncated", False)):
+        return _fail(
+            "snapshot_integrity_failure",
+            "Persisted Vault snapshot manifest is marked scan_truncated=True and cannot be verified complete",
+        )
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("entries"), dict) or not manifest.get("entries"):
+        return _fail("manifest_missing_or_incomplete", "Vector index metadata is missing a complete snapshot manifest")
+    for rel_entry, entry_info in manifest["entries"].items():
+        if not isinstance(rel_entry, str) or not isinstance(entry_info, dict):
+            return _fail("manifest_missing_or_incomplete", "Vector index snapshot manifest contains malformed entries")
+        sha_val = entry_info.get("sha256", "")
+        if not isinstance(sha_val, str) or len(sha_val) != 64:
+            return _fail("manifest_missing_or_incomplete", f"Manifest entry '{rel_entry}' lacks a valid SHA-256 hash")
+
+    try:
+        rows = store.show_all()
+    except Exception as exc:
+        return _fail("index_corrupted_or_unreadable", f"Failed reading vector rows from store: {exc}")
+    if not isinstance(rows, list):
+        return _fail("index_corrupted_or_unreadable", "Vector store returned invalid row structure")
+
+    exp_vectors = meta.get("indexed_vectors")
+    if isinstance(exp_vectors, int) and exp_vectors != len(rows):
+        return _fail(
+            "manifest_verification_failed",
+            f"Manifest indexed_vectors ({exp_vectors}) mismatches live vector row count ({len(rows)})",
+        )
+
+    # Checks 2 & 4: Core identity, provenance, baseline digest, and hash match
+    core_val = validated_core
+    if core_val is None:
+        try:
+            core_val = validate_and_load_core("personal_vault", vault_root=v_root_str, pipeline=pipeline)
+        except CoreResolutionError as exc:
+            return _fail(_map_core_error_code(exc.category.value), exc.safe_diagnostic)
+        except Exception as exc:
+            return _fail("core_identity_unverified", f"Failed validating authoritative Core: {exc}")
+
+    val_ctx = getattr(core_val, "validation_context", None)
+    if val_ctx is None or not is_trusted_validation_context(val_ctx):
+        return _fail("core_identity_unverified", "Validated Core lacks trusted validation context")
+
+    core_units = getattr(core_val, "units", ())
+    core_sha = str(getattr(core_val, "sha256", "") or "").strip()
+    if not core_sha or not core_units:
+        return _fail("core_missing", "Authoritative Core has no validated content or digest")
+
+    try:
+        verify_core_units_provenance(core_units, context=core_val, expected_core_hash=core_sha)
+    except Exception as exc:
+        return _fail("core_provenance_mismatch", f"Core unit provenance verification failed: {exc}")
+
+    meta_core_hash = str(meta.get("core_hash", "") or "").strip()
+    if not meta_core_hash:
+        return _fail("manifest_missing_or_incomplete", "Vector index metadata is missing 'core_hash'")
+    if meta_core_hash != core_sha:
+        return _fail("core_hash_mismatch", f"Indexed Core hash '{meta_core_hash}' does not match current validated Core '{core_sha}'")
+
+    if "core_vector_digest" not in meta or "core_vector_count" not in meta or "core_record_ids" not in meta:
+        return _fail("manifest_missing_or_incomplete", "Vector index metadata is missing required Core baseline fields")
+
+    core_digest = meta.get("core_vector_digest")
+    core_count = meta.get("core_vector_count")
+    core_ids = meta.get("core_record_ids")
+    if (
+        not isinstance(core_digest, str)
+        or len(core_digest) != 64
+        or not isinstance(core_count, int)
+        or isinstance(core_count, bool)
+        or core_count <= 0
+        or not isinstance(core_ids, list)
+        or len(core_ids) != core_count
+    ):
+        return _fail("snapshot_integrity_failure", "Vector index Core baseline metadata is malformed")
+
+    try:
+        core_folder = resolve_schema_core_folder()
+    except Exception:
+        core_folder = VAULT_CORE_FOLDER
+
+    def _is_core_path(rel_p: str) -> bool:
+        try:
+            return is_core_relative_path(rel_p)
+        except Exception:
+            norm = rel_p.replace("\\", "/").lstrip("/")
+            return norm == core_folder or norm.startswith(f"{core_folder}/")
+
+    def _norm_path(p: str) -> str:
+        return str(Path(p).resolve()).replace("\\", "/").lower()
+
+    core_norm_src = _norm_path(str(core_val.path))
+    expected_core_ids = {compute_core_record_id(u, core_val) for u in core_units}
+
+    live_core_rows: list[dict] = []
+    ordinary_rows: list[dict] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            return _fail("index_corrupted_or_unreadable", "Vector index contains non-dict row")
+        rid = str(r.get("id", ""))
+        r_is_core = bool(r.get("is_core", False))
+        r_src = str(r.get("source", ""))
+        r_norm_src = _norm_path(r_src) if r_src else ""
+        src_is_core = bool(_is_core_path(r_src) or r_norm_src == core_norm_src)
+
+        if r_is_core:
+            if not src_is_core or not rid.startswith("core_vec_"):
+                return _fail("core_identity_unverified", f"Corrupted or impersonated Core row identity '{rid}'")
+            if str(r.get("core_hash", "") or "") != core_sha:
+                return _fail("core_hash_mismatch", f"Live Core row '{rid}' core_hash mismatches validated Core")
+            live_core_rows.append(r)
+        else:
+            if src_is_core or rid.startswith("core_vec_"):
+                return _fail("core_identity_unverified", f"Misclassified Core/ordinary vector row '{rid}'")
+            ordinary_rows.append(r)
+
+    if len(live_core_rows) == 0:
+        return _fail("core_missing", "Vector index contains zero Core vector rows")
+    if len(live_core_rows) != core_count:
+        return _fail("core_provenance_mismatch", f"Live Core vector count ({len(live_core_rows)}) mismatches metadata baseline ({core_count})")
+    live_core_id_set = {str(r.get("id", "")) for r in live_core_rows}
+    if live_core_id_set != set(str(x) for x in core_ids) or live_core_id_set != expected_core_ids:
+        return _fail("core_provenance_mismatch", "Live Core record IDs do not match validated Core provenance or metadata baseline")
+    if compute_core_vector_digest(live_core_rows) != core_digest:
+        return _fail("snapshot_integrity_failure", "Live Core vector digest mismatches persisted baseline digest")
+
+    # Verify all ordinary rows correspond to manifested non-Core files
+    manifested_ordinary_sources: set[str] = set()
+    v_boundary = PathBoundary(str(v_path))
+    for rel_p in manifest["entries"]:
+        if _is_core_path(rel_p):
+            continue
+        raw_entry_p = v_path / rel_p
+        if (
+            find_symlink_component(raw_entry_p) is not None
+            or is_symlink_or_junction(raw_entry_p)
+            or not v_boundary.is_allowed(str(raw_entry_p))
+        ):
+            return _fail(
+                "snapshot_integrity_failure",
+                f"Manifest entry '{rel_p}' traverses a symlink, junction, or escapes Vault boundary",
+            )
+        manifested_ordinary_sources.add(_norm_path(str(raw_entry_p.resolve())))
+    for r in ordinary_rows:
+        r_src = str(r.get("source", ""))
+        if not r_src or _norm_path(r_src) not in manifested_ordinary_sources:
+            return _fail("manifest_verification_failed", f"Vector row '{r.get('id')}' references source outside verified snapshot manifest")
+
+    # Checks 1 & 5: Drift detection against current Vault disk state
+    current_snapshot = snapshot_vault(v_root_str)
+    if isinstance(current_snapshot, dict) and bool(current_snapshot.get("scan_truncated", False)):
+        unprocessed = int(current_snapshot.get("unprocessed_entries", 0) or 0)
+        return _fail(
+            "snapshot_integrity_failure",
+            f"Vault scan truncated during drift verification: traversal entry budget exceeded "
+            f"({unprocessed} unprocessed entry/entries); incomplete Vault cannot be verified.",
+        )
+    diff = diff_manifests(manifest, current_snapshot)
+    changed_paths = list(diff.get("added", [])) + list(diff.get("modified", [])) + list(diff.get("removed", []))
+    core_added = [p for p in diff.get("added", []) if _is_core_path(p)]
+    core_modified = [p for p in diff.get("modified", []) if _is_core_path(p)]
+    core_removed = [p for p in diff.get("removed", []) if _is_core_path(p)]
+
+    if core_added or core_modified or core_removed:
+        err_c = "core_missing" if core_removed and not (core_added or core_modified) else "core_hash_mismatch"
+        return _fail(err_c, "Authoritative Core note drifted on disk relative to stored snapshot", drifted=True, stale=True, diff=diff)
+
+    if diff.get("stale", False):
+        if not allow_ordinary_drift:
+            return _fail(
+                "snapshot_drift_detected",
+                f"Vault snapshot drift detected after restart ({len(changed_paths)} changed file(s)); explicit re-authorization/sync review required",
+                drifted=True,
+                stale=True,
+                diff=diff,
+            )
+        return {
+            "usable": True,
+            "fresh": False,
+            "stale": True,
+            "drifted": True,
+            "empty": False,
+            "verified": True,
+            "snapshot_verified": True,
+            "vault_id": vault_id,
+            "index_dir": str(index_dir),
+            "vector_count": len(rows),
+            "core_hash": core_sha,
+            "error_code": "",
+            "reason": "Human rejected index update on ordinary-note drift; read-only snapshot fallback verified.",
+            "diff": diff,
+        }
+
+    return {
+        "usable": True,
+        "fresh": True,
+        "stale": False,
+        "drifted": False,
+        "empty": False,
+        "verified": True,
+        "snapshot_verified": True,
+        "vault_id": vault_id,
+        "index_dir": str(index_dir),
+        "vector_count": len(rows),
+        "core_hash": core_sha,
+        "error_code": "",
+        "reason": "Verified read-only snapshot matches Vault state with zero drift.",
+        "diff": diff,
+    }
+
+
+def inspect_vault_index_drift(
+    vault_root: str,
+    vector_db_root: str,
+    validated_core: Any = None,
+    pipeline: Any = None,
+) -> dict[str, Any]:
+    """I.2 post-restart read-only snapshot verification (all 5 checks must pass)."""
+    return _verify_persisted_snapshot_baseline(
+        vault_root=vault_root,
+        vector_db_root=vector_db_root,
+        validated_core=validated_core,
+        pipeline=pipeline,
+        allow_ordinary_drift=False,
+    )
+
+
+def verify_snapshot_fallback_eligibility(
+    vault_root: str,
+    vector_db_root: str,
+    validated_core: Any = None,
+    pipeline: Any = None,
+) -> dict[str, Any]:
+    """G.2 verification: permit read-only snapshot fallback ONLY for ordinary-note drift with intact Core & manifest."""
+    return _verify_persisted_snapshot_baseline(
+        vault_root=vault_root,
+        vector_db_root=vector_db_root,
+        validated_core=validated_core,
+        pipeline=pipeline,
+        allow_ordinary_drift=True,
+    )
+
+
 __all__ = [
     "VaultSyncSession",
+    "inspect_vault_index_drift",
+    "verify_snapshot_fallback_eligibility",
     "VaultSyncError",
     "VaultSyncSchemaResolutionError",
     "VaultSyncUnauthorizedError",

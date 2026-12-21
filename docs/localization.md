@@ -3,10 +3,10 @@
 Three INDEPENDENT language domains (English `en` / Persian `fa` only):
 
 * `app` (APP / UI / PROCESS presentation language)
-* `staging` (STAGING NOTE output language in which newly generated staging content and proposals are written and recorded)
+* `staging` (recorded STAGING language preference; source knowledge content and headings are never auto-translated or rewritten into `staging`, preserving the original knowledge language end-to-end)
 * `audit` (AUDIT human-readable language in which persistent audit narratives and live DeepThink-style `Current Audit` reasoning traces are written and recorded)
 
-Changing one domain never changes another. As the second pillar of the **Cross-Cutting Verification Triad** (`Knowledge Language Alignment & Translation Layer`, enforced alongside `Continuous Cognitive Audit Hook` and `Frontend State & UI Sync Verification` across all 16 unified stages from `STAGE 1: INPUT` through `STAGE 16: OUTPUT`), `Audit` and `Staging` are coordinated with the active `Knowledge Language` configuration so that `Audit` records/streams and `Staging` notes are written and persisted directly in their selected domain language (`en` or `fa`) while preserving source provenance. Alongside domain authoring, an interactive on-demand **`Translate`** layer (`POST /api/translate`) overlays all `Audit`, `Staging`, `Current Audit`, and `ProcessingResult` surfaces so any item can be translated between English and Persian without mutating authoritative provenance.
+Changing one domain never changes another. As the second pillar of the **Cross-Cutting Verification Triad** (`Knowledge Language Alignment & Translation Layer`, enforced alongside `Continuous Cognitive Audit Hook` and `Frontend State & UI Sync Verification` across all 16 unified stages from `STAGE 1: INPUT` through `STAGE 16: OUTPUT`), `Audit` narratives follow `language.audit` while `Staging` knowledge content and generated headings preserve their original source language without automatic translation (with `language.staging` recorded strictly as a preference alongside source provenance). Alongside domain authoring, an interactive on-demand **`Translate`** layer (`POST /api/translate`) overlays `Audit`, `Staging`, `Current Audit`, and `ProcessingResult` UI surfaces so any item can be viewed in English or Persian without mutating authoritative provenance.
 
 ## Configuration
 
@@ -59,7 +59,7 @@ The audit subsystem provides canonical bilingual narrative generation (`src.livi
 The UI exposes independent controls backed by the launcher API and synchronized across every workflow stage:
 1. **App Presentation Language (`language.app`):** Configured via the Settings gear popover (`⚙`), toggling between English and Persian. Updates `dir="rtl"` / `dir="ltr"` and `lang` on `document.documentElement` and persists to `Config/localization.local.yaml`.
 2. **Knowledge Language (`language.staging` & `language.audit`):** Configured via the top-header `Knowledge Language` dropdown menu, with separate selections for `Staging Language` and `Audit Language`. Persists via `POST /api/config` and is passed on `POST /api/run` so that:
-   - `Staging` note drafts and executed artifacts are written and recorded in the selected `Staging Language`.
+   - `Staging` note drafts and executed artifacts preserve the original source knowledge language (`language.staging` is recorded as preference metadata and never auto-translates knowledge content).
    - Persistent `Audit` lifecycle narratives and the live DeepThink-style `Current Audit` thought stream (which runs continuously across all stages and pauses/resumes in sync with the unified `Human Review & Explicit Approval` stage) are written and recorded in the selected `Audit Language`.
 3. **Live Translation Actions (`TranslateAction` / Universal `Translate` Overlay):** Inline `Translate` controls on proposals (`ProcessingResult`), `Current Audit`, `Recent Audits`, and `Recent Staging` journal excerpts send requests to `POST /api/translate`, querying the active LLM provider or falling back to deterministic template localization (`"template-fallback"`).
    - For audit narratives, passes `source_kind="audit_narrative"` and `source_id=record_id`.

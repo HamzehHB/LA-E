@@ -18,6 +18,7 @@ Semantic boundaries preserved by construction:
   and released after retrieval processing.
 """
 from collections.abc import Sequence
+import math
 from typing import Any, Protocol, runtime_checkable
 
 from src.living_authenticity.database.lancedb_manager import (
@@ -60,6 +61,18 @@ def _validate_vector_output(vec: Any, expected_dim: int = 0) -> None:
         raise ValueError(
             f"embedding dimensionality mismatch: expected {expected_dim}, got {length}"
         )
+    try:
+        values = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+        for idx, item in enumerate(values):
+            f_val = float(item)
+            if math.isnan(f_val) or math.isinf(f_val):
+                raise ValueError(
+                    f"embedding vector contains non-finite value at index {idx}"
+                )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"embedding vector values could not be validated: {exc}") from exc
 
 
 def _unit_text(unit: KnowledgeUnit) -> str:
@@ -104,6 +117,9 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
         validated_core_source_path: str = "",
         validated_core: Any = None,
         raise_on_integrity_error: bool = False,
+        snapshot_stale: bool = False,
+        index_fresh: bool = True,
+        snapshot_verified: bool = True,
     ) -> None:
         if not isinstance(embedding_service, VectorEmbeddingService):
             raise TypeError("embedding_service must expose embed(text)")
@@ -130,6 +146,10 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
         self._raise_on_integrity_error = bool(raise_on_integrity_error)
         self._core_baseline_verified = True
         self._core_baseline_error = ""
+        self._core_baseline_error_code = ""
+        self._snapshot_stale = bool(snapshot_stale)
+        self._index_fresh = bool(index_fresh)
+        self._snapshot_verified = bool(snapshot_verified)
         self.set_validated_core(validated_core)
 
     def _clear_validated_core(self) -> None:
@@ -266,6 +286,25 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
     def set_vault_id(self, vault_id: str) -> None:
         self._vault_id = str(vault_id or "")
 
+    def _fail_integrity(
+        self,
+        exc_cls: type[Exception],
+        msg: str,
+        error_code: str,
+        raise_on_error: bool,
+        cause: Exception | None = None,
+    ) -> tuple[bool, str]:
+        self._core_baseline_verified = False
+        self._core_baseline_error = msg
+        self._core_baseline_error_code = error_code
+        if raise_on_error:
+            err = exc_cls(msg)
+            setattr(err, "error_code", error_code)
+            if cause is not None:
+                raise err from cause
+            raise err
+        return False, msg
+
     def _verify_core_database_baseline_integrity(
         self, table: Any, meta: dict, raise_on_error: bool = False
     ) -> tuple[bool, str]:
@@ -299,13 +338,17 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
         has_core_in_meta = bool(meta.get("core_hash") or meta.get("core_source_path") or "core_vector_digest" in meta)
         has_validated_core = self.validated_core is not None
 
+        self._core_baseline_error_code = ""
         try:
             live_rows = table.to_arrow().to_pylist()
         except Exception as exc:
-            err = f"Failed inspecting live vector database records: {exc}"
-            if raise_on_error:
-                raise DatabaseOperationError(err) from exc
-            return False, err
+            return self._fail_integrity(
+                DatabaseOperationError,
+                f"Failed inspecting live vector database records: {exc}",
+                "index_corrupted_or_unreadable",
+                raise_on_error,
+                cause=exc,
+            )
 
         live_core_rows = [r for r in live_rows if isinstance(r, dict) and bool(r.get("is_core", False))]
         has_core_in_db = bool(live_core_rows)
@@ -315,119 +358,148 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
 
         # 1. Baseline Metadata Presence & Structure Checks
         if "core_vector_digest" not in meta:
-            err = "Vector store index metadata is missing required Core baseline integrity digest ('core_vector_digest')"
-            if raise_on_error:
-                raise VaultMetadataMissingError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataMissingError,
+                "Vector store index metadata is missing required Core baseline integrity digest ('core_vector_digest')",
+                "manifest_missing_or_incomplete",
+                raise_on_error,
+            )
 
         core_digest = meta.get("core_vector_digest")
         if not isinstance(core_digest, str):
-            err = f"Vector store index metadata contains invalid 'core_vector_digest' type: {type(core_digest).__name__}"
-            if raise_on_error:
-                raise VaultMetadataCorruptionError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataCorruptionError,
+                f"Vector store index metadata contains invalid 'core_vector_digest' type: {type(core_digest).__name__}",
+                "snapshot_integrity_failure",
+                raise_on_error,
+            )
 
         if "core_vector_count" not in meta:
-            err = "Vector store index metadata is missing required Core record count ('core_vector_count')"
-            if raise_on_error:
-                raise VaultMetadataMissingError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataMissingError,
+                "Vector store index metadata is missing required Core record count ('core_vector_count')",
+                "manifest_missing_or_incomplete",
+                raise_on_error,
+            )
         core_count = meta.get("core_vector_count")
         if not isinstance(core_count, int) or isinstance(core_count, bool) or core_count < 0:
-            err = f"Vector store index metadata contains invalid 'core_vector_count': {core_count}"
-            if raise_on_error:
-                raise VaultMetadataCorruptionError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataCorruptionError,
+                f"Vector store index metadata contains invalid 'core_vector_count': {core_count}",
+                "snapshot_integrity_failure",
+                raise_on_error,
+            )
 
         if "core_record_ids" not in meta:
-            err = "Vector store index metadata is missing required Core record IDs ('core_record_ids')"
-            if raise_on_error:
-                raise VaultMetadataMissingError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataMissingError,
+                "Vector store index metadata is missing required Core record IDs ('core_record_ids')",
+                "manifest_missing_or_incomplete",
+                raise_on_error,
+            )
         core_ids = meta.get("core_record_ids")
         if not isinstance(core_ids, list):
-            err = f"Vector store index metadata contains invalid 'core_record_ids' type: {type(core_ids).__name__}"
-            if raise_on_error:
-                raise VaultMetadataCorruptionError(err)
-            return False, err
+            return self._fail_integrity(
+                VaultMetadataCorruptionError,
+                f"Vector store index metadata contains invalid 'core_record_ids' type: {type(core_ids).__name__}",
+                "snapshot_integrity_failure",
+                raise_on_error,
+            )
 
         if core_count > 0:
             if len(core_digest) != 64 or not all(c in "0123456789abcdefABCDEF" for c in core_digest):
-                err = f"Vector store index metadata contains malformed 'core_vector_digest' (expected 64-char hex SHA-256): '{core_digest}'"
-                if raise_on_error:
-                    raise VaultMetadataCorruptionError(err)
-                return False, err
+                return self._fail_integrity(
+                    VaultMetadataCorruptionError,
+                    f"Vector store index metadata contains malformed 'core_vector_digest' (expected 64-char hex SHA-256): '{core_digest}'",
+                    "snapshot_integrity_failure",
+                    raise_on_error,
+                )
             if len(core_ids) != core_count:
-                err = f"Vector store index metadata baseline inconsistency: core_record_ids length ({len(core_ids)}) != core_vector_count ({core_count})"
-                if raise_on_error:
-                    raise VaultMetadataCorruptionError(err)
-                return False, err
+                return self._fail_integrity(
+                    VaultMetadataCorruptionError,
+                    f"Vector store index metadata baseline inconsistency: core_record_ids length ({len(core_ids)}) != core_vector_count ({core_count})",
+                    "snapshot_integrity_failure",
+                    raise_on_error,
+                )
 
         # 2. Live Database Core Record Verification
-        # Check for rogue ordinary records carrying Core ID prefix
         rogue_core_ids = [
             str(r.get("id", "")) for r in live_rows
             if isinstance(r, dict) and not bool(r.get("is_core", False)) and str(r.get("id", "")).startswith("core_vec_")
         ]
         if rogue_core_ids:
-            err = f"Detected ordinary vector record carrying Core record ID prefix 'core_vec_': {rogue_core_ids}"
-            if raise_on_error:
-                raise DatabaseOperationError(err)
-            return False, err
+            return self._fail_integrity(
+                DatabaseOperationError,
+                f"Detected ordinary vector record carrying Core record ID prefix 'core_vec_': {rogue_core_ids}",
+                "core_identity_unverified",
+                raise_on_error,
+            )
 
-        # Check Core record count
         if len(live_core_rows) != core_count:
-            err = f"Vector store Core record count mismatch: metadata baseline expected {core_count}, but live database contains {len(live_core_rows)}"
-            if raise_on_error:
-                raise DatabaseOperationError(err)
-            return False, err
+            err_code = "core_missing" if (len(live_core_rows) == 0 and (core_count > 0 or has_validated_core)) else "core_provenance_mismatch"
+            return self._fail_integrity(
+                DatabaseOperationError,
+                f"Vector store Core record count mismatch: metadata baseline expected {core_count}, but live database contains {len(live_core_rows)}",
+                err_code,
+                raise_on_error,
+            )
 
-        # Check Core record IDs
         live_core_ids = sorted(str(r.get("id", "")) for r in live_core_rows)
         expected_core_ids = sorted(str(i) for i in core_ids)
         if live_core_ids != expected_core_ids:
-            err = "Vector store Core record IDs mismatch between metadata baseline and live database"
-            if raise_on_error:
-                raise DatabaseOperationError(err)
-            return False, err
+            return self._fail_integrity(
+                DatabaseOperationError,
+                "Vector store Core record IDs mismatch between metadata baseline and live database",
+                "core_provenance_mismatch",
+                raise_on_error,
+            )
 
-        # Check Core Vector Digest (detects out-of-band embedding or content tampering)
         if core_count > 0:
             live_digest = compute_core_vector_digest(live_core_rows)
             if live_digest != core_digest:
-                err = "Vector store Core baseline integrity digest mismatch: live Core vectors or embeddings have been mutated out-of-band"
-                if raise_on_error:
-                    raise DatabaseOperationError(err)
-                return False, err
+                return self._fail_integrity(
+                    DatabaseOperationError,
+                    "Vector store Core baseline integrity digest mismatch: live Core vectors or embeddings have been mutated out-of-band",
+                    "snapshot_integrity_failure",
+                    raise_on_error,
+                )
 
         # 3. Validated Core Hash Binding Check
         if has_validated_core and self.validated_core is not None:
             val_hash = getattr(self.validated_core, "sha256", "")
             if not isinstance(val_hash, str) or not val_hash.strip():
-                err = f"Retriever validated Core has malformed or missing hash: '{val_hash}'"
-                if raise_on_error:
-                    raise DatabaseOperationError(err)
-                return False, err
+                return self._fail_integrity(
+                    DatabaseOperationError,
+                    f"Retriever validated Core has malformed or missing hash: '{val_hash}'",
+                    "core_identity_unverified",
+                    raise_on_error,
+                )
 
             if "core_hash" not in meta:
-                err = "Vector store index metadata is missing required 'core_hash' for validated Core"
-                if raise_on_error:
-                    raise VaultMetadataMissingError(err)
-                return False, err
+                return self._fail_integrity(
+                    VaultMetadataMissingError,
+                    "Vector store index metadata is missing required 'core_hash' for validated Core",
+                    "manifest_missing_or_incomplete",
+                    raise_on_error,
+                )
 
             raw_meta_hash = meta.get("core_hash")
             if not isinstance(raw_meta_hash, str) or not raw_meta_hash.strip():
-                err = f"Vector store index metadata contains malformed or invalid 'core_hash': '{raw_meta_hash}'"
-                if raise_on_error:
-                    raise VaultMetadataCorruptionError(err)
-                return False, err
+                return self._fail_integrity(
+                    VaultMetadataCorruptionError,
+                    f"Vector store index metadata contains malformed or invalid 'core_hash': '{raw_meta_hash}'",
+                    "snapshot_integrity_failure",
+                    raise_on_error,
+                )
 
             meta_hash = raw_meta_hash.strip()
             if meta_hash != val_hash.strip():
-                err = f"Vector store Core hash '{meta_hash}' does not match active validated Core '{val_hash.strip()}'"
-                if raise_on_error:
-                    raise DatabaseOperationError(err)
-                return False, err
+                return self._fail_integrity(
+                    DatabaseOperationError,
+                    f"Vector store Core hash '{meta_hash}' does not match active validated Core '{val_hash.strip()}'",
+                    "core_hash_mismatch",
+                    raise_on_error,
+                )
 
         return True, ""
 
@@ -634,47 +706,71 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
             state_info = self._db_manager.inspect_store_state()
             state = state_info.get("state")
             if state == "missing_metadata":
-                raise VaultMetadataMissingError(
+                err = VaultMetadataMissingError(
                     f"Cannot retrieve from vector store with missing metadata (state: '{state}')"
                 )
+                setattr(err, "error_code", "manifest_missing_or_incomplete")
+                raise err
             if state == "corrupted_metadata":
-                raise VaultMetadataCorruptionError(
+                err = VaultMetadataCorruptionError(
                     f"Cannot retrieve from a corrupted vector store (state: '{state}')"
                 )
+                setattr(err, "error_code", "index_corrupted_or_unreadable")
+                raise err
             if state == "error":
-                raise DatabaseOperationError(
+                err = DatabaseOperationError(
                     f"Cannot retrieve from a failed vector store (state: '{state}', error: '{state_info.get('error')}')"
                 )
+                setattr(err, "error_code", "index_corrupted_or_unreadable")
+                raise err
             if state == "interrupted_sync":
-                raise DatabaseOperationError(
+                err = DatabaseOperationError(
                     "Cannot retrieve from an unverified, incomplete or uncommitted vector store (interrupted synchronization)"
                 )
+                setattr(err, "error_code", "index_corrupted_or_unreadable")
+                raise err
+            if state == "inconsistent_initialized":
+                err = DatabaseOperationError(
+                    f"Cannot retrieve from an unverified or invalid vector store (state: '{state}')"
+                )
+                setattr(err, "error_code", "index_corrupted_or_unreadable")
+                raise err
             if state == "inconsistent_baseline":
-                raise DatabaseOperationError(
+                err = DatabaseOperationError(
                     "Cannot retrieve from a vector store with inconsistent vector and metadata baseline"
                 )
+                setattr(err, "error_code", "index_corrupted_or_unreadable")
+                raise err
 
             v_count = state_info.get("vector_count", 0)
             meta: dict[str, Any] = state_info.get("metadata") or {}
             if v_count == 0:
                 if state not in ("genuine_first_init", "uninitialized_empty", "valid"):
-                    raise DatabaseOperationError(
+                    err = DatabaseOperationError(
                         f"Cannot retrieve from an unverified or invalid vector store (state: '{state}')"
                     )
+                    setattr(err, "error_code", "snapshot_integrity_failure")
+                    raise err
             else:
                 if state != "valid":
-                    raise DatabaseOperationError(
+                    err = DatabaseOperationError(
                         f"Cannot retrieve from an unverified or invalid vector store (state: '{state}')"
                     )
+                    setattr(err, "error_code", "snapshot_integrity_failure")
+                    raise err
                 meta_status = str(meta.get("status", ""))
                 if meta_status != "fresh" or meta.get("unverified") is True:
-                    raise DatabaseOperationError(
+                    err = DatabaseOperationError(
                         f"Cannot retrieve from an unverified, incomplete or uncommitted vector store (status: '{meta_status or 'unverified'}')"
                     )
+                    setattr(err, "error_code", "snapshot_integrity_failure")
+                    raise err
                 if "manifest" in meta and not isinstance(meta.get("manifest"), dict):
-                    raise VaultMetadataCorruptionError(
+                    err = VaultMetadataCorruptionError(
                         "Cannot retrieve from vector store: manifest is malformed in metadata"
                     )
+                    setattr(err, "error_code", "manifest_missing_or_incomplete")
+                    raise err
 
             table = self._db_manager.get_table()
             raw_ver_pre = getattr(table, "version", None)
@@ -683,15 +779,38 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
             v_pre = str(raw_ver_pre).strip()
 
             eff_raise = raise_on_integrity_error if raise_on_integrity_error is not None else self._raise_on_integrity_error
-            if v_count > 0:
+            if v_count > 0 or (state == "valid" and bool(meta)):
                 is_base_valid, base_err = self._verify_core_database_baseline_integrity(
                     table=table, meta=meta, raise_on_error=eff_raise
                 )
                 self._core_baseline_verified = is_base_valid
                 self._core_baseline_error = base_err
+                if v_count == 0 and self.validated_core is not None and is_base_valid:
+                    missing_msg = (
+                        "Cannot retrieve from vector store with 0 vectors when authoritative Core is configured"
+                    )
+                    self._core_baseline_verified = False
+                    self._core_baseline_error = missing_msg
+                    self._core_baseline_error_code = "core_missing"
+                    if eff_raise:
+                        err = DatabaseOperationError(missing_msg)
+                        setattr(err, "error_code", "core_missing")
+                        raise err
+            elif self.validated_core is not None:
+                missing_msg = (
+                    "Cannot retrieve from vector store with 0 vectors when authoritative Core is configured"
+                )
+                self._core_baseline_verified = False
+                self._core_baseline_error = missing_msg
+                self._core_baseline_error_code = "core_missing"
+                if eff_raise:
+                    err = DatabaseOperationError(missing_msg)
+                    setattr(err, "error_code", "core_missing")
+                    raise err
             else:
                 self._core_baseline_verified = True
                 self._core_baseline_error = ""
+                self._core_baseline_error_code = ""
 
             # Post-verification table version snapshot to close TOCTOU window
             try:
@@ -757,9 +876,14 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
                 else list(query_vec)
             )
             try:
-                if not hasattr(table, "search") or not callable(getattr(table, "search", None)):
-                    raise DatabaseOperationError("Reacquired vector table lacks callable search method")
-                rows = table.search(search_vec).limit(self._max_candidates).to_list()
+                if self._max_candidates <= 0:
+                    rows = []
+                else:
+                    if not hasattr(table, "search") or not callable(getattr(table, "search", None)):
+                        raise DatabaseOperationError("Reacquired vector table lacks callable search method")
+                    # Over-fetch before post-search self-exclusion and Core boost re-ranking, then trim to k.
+                    fetch_limit = max(2 * self._max_candidates, self._max_candidates + 5)
+                    rows = table.search(search_vec).limit(fetch_limit).to_list()
             except (DatabaseOperationError, VaultMetadataError):
                 raise
             except Exception as search_exc:
@@ -840,7 +964,9 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
                 raw_dist = row.get("_distance")
                 dist_val: float | None = None
                 if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool):
-                    dist_val = float(raw_dist)
+                    parsed_dist = float(raw_dist)
+                    if math.isfinite(parsed_dist):
+                        dist_val = parsed_dist
 
                 similarity_val = (
                     float(1.0 / (1.0 + dist_val))
@@ -1065,10 +1191,16 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
             metadata["core_baseline_verified"] = False
             metadata["core_trusted"] = False
             metadata["core_baseline_error"] = getattr(self, "_core_baseline_error", "")
+            if getattr(self, "_core_baseline_error_code", ""):
+                metadata["core_baseline_error_code"] = getattr(self, "_core_baseline_error_code", "")
             note = f"Vector store Core baseline integrity unverified: {getattr(self, '_core_baseline_error', '')}"
         else:
             metadata["core_baseline_verified"] = True
             metadata["core_trusted"] = True
+
+        metadata["snapshot_stale"] = bool(getattr(self, "_snapshot_stale", False))
+        metadata["index_fresh"] = bool(getattr(self, "_index_fresh", True))
+        metadata["snapshot_verified"] = bool(getattr(self, "_snapshot_verified", True))
 
         if _is_canc():
             self._emit(

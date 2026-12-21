@@ -332,3 +332,35 @@ class TestPipelineSubstages:
         expected = "Observation:\nBOM check.\n"
         for reader in (ConcreteBaseReader(), ChatInputReader(), TXTReader(), MarkdownReader()):
             assert reader.read_text(raw) == expected
+
+    def test_chunking_and_extraction_registry_failures_emit_failed_phase(self):
+        """Lookup failures in chunker_registry or extractor_registry emit phase='failed' under phased telemetry."""
+        events_chunk = []
+        pipe_chunk = _pipeline(stage_observer=events_chunk.append)
+        pipe_chunk.reader_registry.register("missing_chunker", pipe_chunk.reader_registry.get("text"))
+        pipe_chunk.extractor_registry.register("missing_chunker", pipe_chunk.extractor_registry.get("text"))
+
+        with pytest.raises(ValueError, match="No chunker"):
+            pipe_chunk.ingest_text("Observation:\nCheck chunker lookup.", kind="missing_chunker", phased=True)
+
+        assert any(
+            e.get("operation") == "chunking" and e.get("phase") == "started" for e in events_chunk
+        )
+        assert any(
+            e.get("operation") == "chunking" and e.get("phase") == "failed" for e in events_chunk
+        )
+
+        events_ext = []
+        pipe_ext = _pipeline(stage_observer=events_ext.append)
+        pipe_ext.reader_registry.register("missing_ext", pipe_ext.reader_registry.get("text"))
+        pipe_ext.chunker_registry.register("missing_ext", pipe_ext.chunker_registry.get("text"))
+
+        with pytest.raises(ValueError, match="No knowledge unit extractor"):
+            pipe_ext.ingest_text("Observation:\nCheck extractor lookup.", kind="missing_ext", phased=True)
+
+        assert any(
+            e.get("operation") == "extraction" and e.get("phase") == "started" for e in events_ext
+        )
+        assert any(
+            e.get("operation") == "extraction" and e.get("phase") == "failed" for e in events_ext
+        )

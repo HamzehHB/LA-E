@@ -14,6 +14,7 @@ from src.living_authenticity.knowledge.analysis.relations.outcome import (
     RelationDetectionResult,
 )
 from src.living_authenticity.knowledge.analysis.retrieval.result import RetrievalResult
+from src.living_authenticity.localization.bidi_core import contains_persian
 
 from .outcome import PROPOSAL_ACTIONS, Proposal
 
@@ -99,8 +100,45 @@ class ProposalBuilder:
         if not isinstance(destination, str):
             raise TypeError("destination must be a string")
         has_cands = bool(retrieval is not None and retrieval.candidates)
+        is_vector_retrieval = bool(
+            has_cands
+            and retrieval is not None
+            and (
+                "vector" in str(getattr(retrieval, "strategy", "") or "").lower()
+                or any(
+                    getattr(c, "vector_distance", None) is not None
+                    for c in retrieval.candidates
+                )
+            )
+        )
+        cross_language_uncertain = False
+        if is_vector_retrieval and retrieval is not None:
+            q_text = (
+                query.cleaned_text or query.normalized_text
+                or query.meaning or query.original_text or ""
+            )
+            q_persian = contains_persian(q_text)
+            cmp_by_id = {c.candidate_unit_id: c for c in items}
+            for cand in retrieval.candidates:
+                c_text = str(getattr(cand, "text", "") or "")
+                if c_text and contains_persian(c_text) != q_persian:
+                    cmp_entry = cmp_by_id.get(getattr(cand, "unit_id", ""))
+                    overlap_cand = int(getattr(cand, "overlap_score", 0) or 0)
+                    overlap_cmp = int(getattr(cmp_entry, "overlap_count", 0) or 0) if cmp_entry is not None else 0
+                    if overlap_cand == 0 and overlap_cmp == 0 and (
+                        cmp_entry is None
+                        or cmp_entry.category == "distinct"
+                        or not cmp_entry.shared_terms
+                    ):
+                        cross_language_uncertain = True
+                        break
         action, reason, uncerts = _decide_action(
-            classification, items, relation, core, has_cands
+            classification,
+            items,
+            relation,
+            core,
+            has_cands,
+            cross_language_uncertain=cross_language_uncertain,
         )
         if action not in PROPOSAL_ACTIONS:
             action = "NEEDS_REVIEW"
@@ -169,9 +207,12 @@ class ProposalBuilder:
 DefaultProposalBuilder = ProposalBuilder
 
 def _decide_action(classification, comparisons, relation, core,
-                   has_candidates: bool) -> tuple:
+                   has_candidates: bool,
+                   cross_language_uncertain: bool = False) -> tuple:
     """Return (action, reason, uncertainties) deterministically."""
     uncertainties: list = []
+    if cross_language_uncertain:
+        uncertainties.append("cross-language semantic match cannot be verified lexically")
     cats = {c.category for c in comparisons}
     if classification is None:
         uncertainties.append("classification evidence missing")
@@ -250,6 +291,13 @@ def _decide_action(classification, comparisons, relation, core,
             "CREATE",
             "No existing candidates and no conflicting evidence; "
             "a new draft is proposed for human review.",
+            tuple(uncertainties),
+        )
+    if cross_language_uncertain:
+        return (
+            "NEEDS_REVIEW",
+            "Cross-language semantic candidates cannot be verified lexically; "
+            "human review is required.",
             tuple(uncertainties),
         )
     only_distinct = bool(comparisons) and all(

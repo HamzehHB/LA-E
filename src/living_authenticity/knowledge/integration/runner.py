@@ -258,7 +258,6 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 return "failed_operational"
         _emit("stage_completed", "ingestion", str(child))
     else:
-        _emit("stage_started", "ingestion", "text input")
         try:
             ri_kwargs = {"corpus": corpus_units, "core_units": cores}
             ri_sig = _inspect.signature(pipe.run_ingestion)
@@ -272,6 +271,19 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             ingestion = pipe.run_ingestion(ingestion, **ri_kwargs)
         except Exception as exc:
             cls_outcome = _classify_ingestion_exception(exc)
+            err_stage = str(
+                getattr(exc, "stage", "")
+                or (
+                    "retrieval"
+                    if type(exc).__name__ in (
+                        "DatabaseOperationError",
+                        "VaultMetadataError",
+                        "VaultMetadataMissingError",
+                        "VaultMetadataCorruptionError",
+                    )
+                    else "analysis"
+                )
+            )
             from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
             from src.living_authenticity.security.diagnostic import (
                 safe_exception_diagnostic,
@@ -279,10 +291,10 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             import uuid as _uuid
             rec_id = f"aud-{_uuid.uuid4().hex[:12]}"
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
-                exc, stage="ingestion", category=cls_outcome
+                exc, stage=err_stage, category=cls_outcome
             )
             if cls_outcome == "failed_validation":
-                _emit("stage_failed", "ingestion", f"validation error reading text input: {safe_stop_reason}")
+                _emit("stage_failed", err_stage, f"validation error during {err_stage} on text input: {safe_stop_reason}")
                 audits.append(AuditRecord(
                     record_id=rec_id,
                     run_id=run_id,
@@ -297,13 +309,13 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 ))
                 return "failed_validation"
             else:
-                _emit("stage_failed", "ingestion", f"operational error reading text input: {safe_stop_reason}")
+                _emit("stage_failed", err_stage, f"operational error during {err_stage} on text input: {safe_stop_reason}")
                 audits.append(AuditRecord(
                     record_id=rec_id,
                     run_id=run_id,
                     query_source="<text-input>",
                     terminal_outcome="infrastructure_error",
-                    validation_result="ingestion_failed",
+                    validation_result="analysis_failed",
                     stop_reason=safe_stop_reason,
                     errors=safe_errors,
                     operating_mode=operating_mode,
@@ -311,7 +323,6 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     resumed_from_record_id=resumed_from_record_id,
                 ))
                 return "failed_operational"
-        _emit("stage_completed", "ingestion", "text input")
 
     has_units = bool(hasattr(ingestion, "units") and ingestion.units)
     if not has_units:
@@ -466,7 +477,8 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
                             audit_requested: bool | None = None,
                             recoverable_errors: int = 0,
                             resumed_from_run_id: str = "", resumed_from_record_id: str = "",
-                            validated_core: Any = None) -> IntegrationRunReport:
+                            validated_core: Any = None,
+                            emit_run_started: bool = True) -> IntegrationRunReport:
     """Run one bounded local-integration pass; return an in-memory report.
 
     Three explicit input shapes, one governance path:
@@ -577,8 +589,9 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
         except Exception:
             pass
 
-    emit({"kind": "run_started", "stage": "",
-          "message": "bounded integration run started"})
+    if emit_run_started:
+        emit({"kind": "run_started", "stage": "",
+              "message": "bounded integration run started"})
     if staging_language != "en" or audit_language != "en":
         emit({"kind": "status", "stage": "localization",
               "message": f"requested languages: staging={staging_language} audit={audit_language}; "

@@ -20,7 +20,13 @@ from src.living_authenticity.embedding.service import EmbeddingService
 from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
     LanceDBVectorRetriever,
 )
-from src.living_authenticity.security.path_boundary import PathBoundary
+from src.living_authenticity.security.path_boundary import (
+    PathBoundary,
+    PathOutsideBoundaryError,
+    PathSymlinkError,
+    find_symlink_component,
+    validate_no_symlink_path,
+)
 
 from .guard import _ALLOWED_SOURCE_SUFFIXES
 
@@ -68,12 +74,14 @@ def check_vector_store_eligible(db_path, production_vector_db="",
     """
     if not isinstance(db_path, str) or not db_path.strip():
         return (False, "vector store path missing", "vector_db")
-    candidate = Path(db_path)
-    if candidate.exists():
-        if candidate.is_symlink():
-            return (False, "vector store is a symlink", "vector_db")
-        if not candidate.is_dir():
-            return (False, "vector store is not a directory", "vector_db")
+    symlink_part = find_symlink_component(db_path)
+    if symlink_part is not None:
+        return (False, f"vector store path contains a symlink or junction ({symlink_part})", "vector_db")
+    candidate = Path(db_path.strip()).expanduser()
+    if candidate.is_symlink():
+        return (False, "vector store is a symlink", "vector_db")
+    if candidate.exists() and not candidate.is_dir():
+        return (False, "vector store is not a directory", "vector_db")
     test_output_root = (REPOSITORY_ROOT / "tests" / "output").resolve()
     candidate_resolved = candidate.expanduser().resolve()
     is_inside_repo = PathBoundary(str(REPOSITORY_ROOT)).is_allowed(db_path)
@@ -112,7 +120,12 @@ def check_vector_store_eligible(db_path, production_vector_db="",
 
 def build_vector_components(vector_db_path, embedder=None, model_path=None,
                             max_candidates: int = 5, cache=None, vault_id: str = "",
-                            validated_core_hash: str = "", validated_core: Any = None):
+                            validated_core_hash: str = "", validated_core: Any = None,
+                            raise_on_integrity_error: bool = False,
+                            snapshot_stale: bool = False,
+                            index_fresh: bool = True,
+                            snapshot_verified: bool = True,
+                            read_only: bool = False):
     """Build the isolated vector retrieval triple for one run.
 
     Returns ``(embedder, store, retriever)``. When ``embedder`` is not
@@ -120,17 +133,32 @@ def build_vector_components(vector_db_path, embedder=None, model_path=None,
     ``model_path``; tests inject a deterministic stub embedder instead
     so the tracked suite needs no model files.
     """
+    try:
+        validated_db_path = validate_no_symlink_path(
+            vector_db_path,
+            must_exist=read_only,
+            must_be_dir=True,
+            check_children=True,
+        )
+    except (PathSymlinkError, PathOutsideBoundaryError) as exc:
+        setattr(exc, "error_code", "snapshot_integrity_failure")
+        raise
     if embedder is not None and hasattr(embedder, "embed"):
         service = embedder
     else:
         if not isinstance(model_path, str) or not model_path.strip():
             raise ValueError("model_path is required without an embedder")
         service = EmbeddingService(model_path)
-    store = LanceDBManager(db_path=vector_db_path)
-    store.create_knowledge_vector_table()
+    store = LanceDBManager(db_path=str(validated_db_path))
+    if not read_only:
+        store.create_knowledge_vector_table()
     retriever = LanceDBVectorRetriever(
         embedding_service=service, db_manager=store,
         max_candidates=max_candidates, cache=cache, vault_id=vault_id,
         validated_core_hash=validated_core_hash,
-        validated_core=validated_core)
+        validated_core=validated_core,
+        raise_on_integrity_error=raise_on_integrity_error,
+        snapshot_stale=snapshot_stale,
+        index_fresh=index_fresh,
+        snapshot_verified=snapshot_verified)
     return (service, store, retriever)

@@ -88,3 +88,13 @@ def test_cleaner_preserves_special_characters():
     cleaned = cleaner.clean(text)
     assert "&" in cleaned
     assert "calmness & peace" in cleaned
+
+
+def test_cleaner_preserves_persian_zwnj_and_content_without_loss():
+    cleaner = Cleaner()
+    persian = "مشاهده مطرح\u200cشده:\nافراد می\u200cتوانند آگاهی\u200cشان را با [[اصالت]] و #پژوهش گسترش دهند.\n"
+    cleaned = cleaner.clean(persian)
+    assert "\u200c" in cleaned
+    assert "[[اصالت]]" in cleaned
+    assert "#پژوهش" in cleaned
+    assert cleaned == persian

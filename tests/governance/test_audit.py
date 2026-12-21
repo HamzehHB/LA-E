@@ -422,3 +422,89 @@ def test_persist_record_resilient_catastrophic_failure(tmp_path):
     assert "catastrophic audit storage failure" in res["reason"]
     assert len(receipts) == 1
     assert receipts[0]["persisted"] is False
+
+
+def test_trace_for_audit_parses_cited_evidence_and_no_fabricated_candidates():
+    """Phase 5 Task 5: Parse cited unit IDs, preserve retrieval candidate fields, hash full LLM candidates, and never fabricate retrieval_candidates."""
+    from src.living_authenticity.knowledge.analysis.retrieval.candidate import RetrievedCandidate
+    from src.living_authenticity.knowledge.analysis.retrieval.result import RetrievalResult
+    from src.living_authenticity.knowledge.integration.unit_loop import _trace_for_audit
+    from src.living_authenticity.llm.base import LLMProvider
+    from src.living_authenticity.llm.orchestration import Synthesis
+    from src.living_authenticity.llm.schema import CandidateOutput, LLMResult
+
+    class _UnitRes:
+        retrieval_result = RetrievalResult(
+            query_unit_id="u1",
+            query_source="src",
+            query_position=0,
+            strategy="lancedb_vector",
+            candidates=(
+                RetrievedCandidate(
+                    unit_id="u-cand",
+                    source="vault/core.md",
+                    position=0,
+                    text="Core principle text",
+                    retriever="lancedb_vector",
+                    evidence_basis="vector_similarity",
+                    vector_distance=0.18,
+                    is_core=True,
+                    core_hash="corehash123",
+                ),
+            ),
+        )
+        proposal: Proposal | None = None
+        core_analysis = None
+
+    query = _query()
+    prop = _proposal(evidence=("comparison:u-cand=distinct",))
+    _UnitRes.proposal = prop
+    res1 = LLMResult(
+        candidates=(
+            CandidateOutput(title="Same Title", body="First body", suggested_type="Observation", reason="R1", uncertainty="U1"),
+        ),
+    )
+    res2 = LLMResult(
+        candidates=(
+            CandidateOutput(title="Same Title", body="Different body", suggested_type="Observation", reason="R1", uncertainty="U1"),
+        ),
+    )
+
+    class _DummyProvider(LLMProvider):
+        @property
+        def name(self) -> str:
+            return "dummy"
+
+        @property
+        def model(self) -> str:
+            return "qwen-test"
+
+        @property
+        def endpoint(self) -> str:
+            return "http://127.0.0.1:11434"
+
+        def complete(self, prompt: str) -> str:
+            return "{}"
+
+    synth = Synthesis(_DummyProvider())
+    assert synth.model_name == "qwen-test"
+
+    t1 = _trace_for_audit(query=query, unit_result=_UnitRes(), llm_result=res1, proposal=prop, synthesis=synth)
+    t2 = _trace_for_audit(query=query, unit_result=_UnitRes(), llm_result=res2, proposal=prop, synthesis=synth)
+
+    assert len(t1["retrieval_candidates"]) == 1
+    c = t1["retrieval_candidates"][0]
+    assert c["used_as_evidence"] is True
+    assert c["vector_distance"] == 0.18
+    assert c["evidence_basis"] == "vector_similarity"
+    assert c["candidate_identity_key"] == "vault/core.md:0:u-cand"
+    assert c["is_core"] is True
+    assert c["core_hash"] == "corehash123"
+    assert t1["evidence_hash"] != ""
+    assert t1["llm_model"] == "qwen-test"
+    assert t1["synthesis_result_id"] != t2["synthesis_result_id"]
+
+    # build_audit_record must NOT fabricate retrieval_candidates from proposal.evidence when trace lacks them
+    request, outcome, _, _, _, revalidation = _chain()
+    rec = build_audit_record(request, outcome, revalidation, None, prop, trace={"record_id": "rec-no-cands"})
+    assert rec.retrieval_candidates == ()

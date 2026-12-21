@@ -29,7 +29,7 @@ from tests.adapter.test_launcher_transport import _request, _server
 
 
 def test_process_input_valid_text():
-    """Valid text with >= 30 words and default chat_input returns valid result with provenance."""
+    """Valid text with >= 50 authentic letters and default chat_input returns valid result with provenance."""
     text = (
         "This is an authentic research observation documenting how existential autonomy and "
         "self-concordant decisions emerge across experiential modalities in qualitative inquiry, "
@@ -55,7 +55,7 @@ def test_process_input_valid_text():
 
 
 def test_process_input_persian_multiline_text():
-    """Persian multiline input meeting word count computes accurate byte and character lengths."""
+    """Persian multiline input meeting authentic letter count computes accurate byte and character lengths."""
     text = (
         "یادداشت پژوهشی شماره یک درباره اصالت وجودی و خودآگاهی پایدار انسان.\n"
         "این سطر دوم است که مشاهدات تجربی، مبانی فلسفی و شواهد کیفی را با دقت فراوان "
@@ -77,7 +77,7 @@ def test_process_input_custom_valid_input_id():
     custom_id = "inp-client12345"
     text = (
         "This valid research note provides substantive phenomenological depth and clear conceptual "
-        "boundaries across multiple qualitative dimensions to comfortably satisfy the minimum word count "
+        "boundaries across multiple qualitative dimensions to comfortably satisfy the minimum 50-letter "
         "threshold required by the knowledge input evaluation system."
     )
     result = process_input(text, source_type="chat_input", input_id=custom_id)
@@ -419,17 +419,26 @@ def test_count_letters_and_tokens_accuracy():
 
 
 def test_process_input_halts_under_min_letters_boundary():
-    """Inputs with fewer than 50 letters halt at input stage with NEEDS_CLARIFICATION and Persian reason."""
+    """Inputs with fewer than 50 authentic letters halt appropriately at input stage with English reasons."""
+    punctuation_inputs = ["???", "....", "---", "ـ" * 60]
+    for p_text in punctuation_inputs:
+        res = process_input(p_text)
+        assert res.valid is False
+        assert res.outcome.value == "REJECTED"
+        assert res.error_code == "punctuation_only"
+        assert res.recovery_options == ()
+
+    ambiguous_inputs = ["a", "x", "1", "ب", "(x)"]
+    for a_text in ambiguous_inputs:
+        res = process_input(a_text)
+        assert res.valid is False
+        assert res.outcome.value == "NEEDS_CLARIFICATION"
+        assert res.error_code == "clarification_needed"
+        assert res.recovery_options == ()
+
     short_inputs = [
-        "???",
-        "....",
-        "---",
         "aaaaaaaaaaaaaaaa",
         "asdfasdfasdfasdf",
-        "a",
-        "x",
-        "1",
-        "ب",
         "Why?",
         "چرا؟",
         "AI-001",
@@ -444,7 +453,7 @@ def test_process_input_halts_under_min_letters_boundary():
         assert res.valid is False
         assert res.outcome.value == "NEEDS_CLARIFICATION"
         assert res.error_code == "insufficient_letter_count"
-        assert "نیاز به داده بیشتر برای سنجش است" in res.reason
+        assert "minimum 50 authentic letters required" in res.reason.lower()
         assert res.recovery_options == ()  # No Fix or Stop for INPUT
 
 
@@ -459,7 +468,7 @@ def test_process_input_rejects_repeated_character_spam():
 
 
 def test_process_input_accepts_substantive_multilingual_research():
-    """Research content meeting the 30-word minimum boundary is accepted with provenance."""
+    """Research content meeting the 50 authentic letters minimum boundary is accepted with provenance."""
     text_en = (
         "This qualitative research inquiry investigates how authentic individual agency and "
         "existential self-awareness interact within organizational knowledge structures, comparing "
@@ -558,3 +567,121 @@ def test_cancellation_before_downstream_stops_cleanly(tmp_path):
     assert secret_text not in content
 
 
+def test_i1_unicode_letter_counting_rules():
+    """I.1 rules: NFC normalization, Persian/Arabic, exclude Tatweel/ZWNJ/marks/digits/punct/ws, keep valid Lm."""
+    import unicodedata
+    import src.living_authenticity.knowledge.input as input_pkg
+    import src.living_authenticity.knowledge.input.processor as proc
+
+    # Dead 30-word symbols removed
+    assert not hasattr(proc, "DEFAULT_MIN_WORDS")
+    assert not hasattr(proc, "count_words")
+    assert "DEFAULT_MIN_LETTERS" in input_pkg.__all__
+    assert DEFAULT_MIN_LETTERS == 50
+
+    # NFC normalization: NFD Hangul Jamo composes to 1 NFC syllable; NFD Latin accent composes to 1 letter
+    hangul_nfd = "\u1100\u1161"  # NFD: 2 Jamo Lo chars; NFC: \uac00 (1 Lo char)
+    assert unicodedata.normalize("NFC", hangul_nfd) == "\uac00"
+    assert count_letters(hangul_nfd) == 1
+    assert count_letters("\uac00") == 1
+
+    latin_nfd = "e\u0301"
+    assert count_letters(latin_nfd) == 1
+    assert count_letters(unicodedata.normalize("NFC", latin_nfd)) == 1
+
+    # Persian and Arabic letters counted accurately
+    assert count_letters("سلام") == 4
+    assert count_letters("کتابِ پژوهش") == 9  # kasra U+0650 combining mark excluded, space excluded
+
+    # ZWNJ (U+200C) and Arabic Tatweel (U+0640) excluded
+    assert count_letters("می\u200cشود") == 5
+    assert count_letters("س\u0640\u0640\u0640لام") == 4
+    assert count_letters("\u0640" * 50) == 0
+
+    # Combining marks, digits (Latin & Persian), punctuation, whitespace excluded
+    noise_padding = "\u064e\u0650\u0301 0123456789 ۰۱۲۳۴۵۶۷۸۹ !?.,،؛:\t\n"
+    assert count_letters(noise_padding) == 0
+
+    # Valid modifier letters (category Lm) in other languages MUST NOT be discarded
+    for mod_letter in ("\u30fc", "\u3005", "\u02b0", "\u02d0", "\u02bb", "\u02bc"):
+        assert unicodedata.category(mod_letter) == "Lm"
+        assert count_letters(mod_letter) == 1
+
+
+def test_i1_exact_50_letter_boundary_and_noise_filters():
+    """Exact 49 vs 50 authentic letter boundary, punctuation-only, fragment spam, and English reason."""
+    noise = "\u0640" * 10 + "\u200c" * 5 + "\u064e\u0650" + "۱۲۳۴۵67890!?.,،   \n"
+    letters_49 = "ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیabcdefghijklmnopqrstuvwxyz"[:49]
+    assert count_letters(letters_49 + noise) == 49
+    res_49 = process_input(letters_49 + noise)
+    assert res_49.valid is False
+    assert res_49.outcome.value == "NEEDS_CLARIFICATION"
+    assert res_49.error_code == "insufficient_letter_count"
+    assert "minimum 50 authentic letters required" in res_49.reason.lower()
+
+    # Adding 1 valid non-Tatweel Lm modifier letter reaches 50 and passes
+    letters_50_with_lm = letters_49 + "\u30fc" + noise
+    assert count_letters(letters_50_with_lm) == 50
+    res_50 = process_input(letters_50_with_lm)
+    assert res_50.valid is True
+    assert res_50.outcome.value == "ACCEPTED"
+
+    # Repeated fragment noise >= 50 letters rejected cleanly in noise_defense
+    frag_spam = "asdfasdf" * 8
+    res_frag = process_input(frag_spam)
+    assert res_frag.valid is False
+    assert res_frag.outcome.value == "REJECTED"
+    assert res_frag.error_code == "repeated_fragment_noise"
+
+    # Punctuation/Tatweel-only >= 50 chars rejected cleanly as punctuation_only
+    punct_long = "!?.،؛\u0640" * 15
+    res_punct = process_input(punct_long)
+    assert res_punct.valid is False
+    assert res_punct.outcome.value == "REJECTED"
+    assert res_punct.error_code == "punctuation_only"
+
+
+def test_api_run_accepts_near_1mb_utf8_payload_envelope():
+    """HTTP transport MAX_JSON_BODY headroom lets a ~1MB input_text reach process_input() instead of 413."""
+    launcher, server = _server()
+    try:
+        chunk = "Authentic qualitative observation on phenomenological agency and self-awareness. "
+        reps = MAX_TEXT_BYTES // len(chunk.encode("utf-8"))
+        near_1mb_text = (chunk * reps).ljust(MAX_TEXT_BYTES - 10, "a")
+        assert len(near_1mb_text.encode("utf-8")) == MAX_TEXT_BYTES - 10
+        body = {"input_text": near_1mb_text, "source_mode": "examples", "source_type": "chat_input"}
+        assert len(json.dumps(body).encode("utf-8")) > MAX_TEXT_BYTES
+        status, data = _request(
+            server,
+            "POST",
+            "/api/run",
+            body=body,
+            token=launcher.token,
+        )
+        assert status == 202
+        assert json.loads(data)["accepted"] is True
+    finally:
+        server.shutdown()
+
+
+def test_persist_input_failure_audit_validates_receipt(tmp_path, monkeypatch):
+    """If record_input_failure_audit returns an invalid/unconfirmed receipt, Launcher emits audit_failed."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    import src.living_authenticity.knowledge.input.processor as proc
+
+    monkeypatch.setattr(
+        proc,
+        "record_input_failure_audit",
+        lambda *a, **kw: {"persisted": True, "durability": "unconfirmed", "record_id": "aud-1", "audit_path": "x"},
+    )
+    run_id = "run-bad-receipt"
+    launcher._run_thread(run_id=run_id, input_text="too short", mode_value="examples")
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    assert any(e.get("kind") == "audit_failed" for e in events)
+    assert not any(e.get("kind") == "audit_persisted" for e in events)
+    assert launcher.run_status(run_id)["audit_persisted"] is False

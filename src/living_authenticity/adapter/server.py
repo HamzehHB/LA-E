@@ -28,7 +28,9 @@ from .app import (
 from .events import TransportEvictionError
 
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")
-MAX_JSON_BODY = MAX_BODY_BYTES
+# Permit a small JSON envelope margin around a MAX_TEXT_BYTES payload so near-1MB
+# inputs reach process_input()'s authoritative UTF-8 byte boundary check.
+MAX_JSON_BODY = MAX_BODY_BYTES + 65_536
 
 _BOOTSTRAP_MARK = "</head>"
 _BOOTSTRAP_SCRIPT = (
@@ -91,9 +93,11 @@ def _make_handler(launcher: Launcher):
         def _send_json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False))
 
-        def _error(self, code, kind, message):
-            self._send_json(code, {"error": {"kind": kind,
-                                             "message": message}})
+        def _error(self, code, kind, message, error_code=""):
+            err_obj = {"kind": kind, "message": message}
+            if error_code:
+                err_obj["error_code"] = str(error_code)
+            self._send_json(code, {"error": err_obj})
 
         def _origin_ok(self):
             host = (self.headers.get("Host") or "").split(":")[0].lower()
@@ -390,7 +394,7 @@ def _make_handler(launcher: Launcher):
                             "purpose must be a known folder purpose")
                 return
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, {
                 "purpose": purpose, "status": status,
@@ -413,7 +417,7 @@ def _make_handler(launcher: Launcher):
                     input_id=data.get("input_id"),
                 )
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(202, result)
 
@@ -441,7 +445,7 @@ def _make_handler(launcher: Launcher):
                 status_code = 409 if (exc.kind == "conflict"
                                       or "already" in exc.message
                                       or "cancelled" in exc.message) else 400
-                self._error(status_code, exc.kind, exc.message)
+                self._error(status_code, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -453,7 +457,7 @@ def _make_handler(launcher: Launcher):
                 result = launcher.consent(
                     data.get("consent_id"), data.get("decision"))
             except AdapterError as exc:
-                self._error(409, exc.kind, exc.message)
+                self._error(409, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -464,7 +468,7 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.request_cancel(data.get("run_id"))
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -479,7 +483,7 @@ def _make_handler(launcher: Launcher):
                     reason=data.get("reason"),
                     client_hash=data.get("proposal_hash"))
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -490,7 +494,7 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.update_config(data)
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -512,7 +516,7 @@ def _make_handler(launcher: Launcher):
                     source_id=source_id,
                 )
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -532,7 +536,7 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.index_vault()
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -548,7 +552,7 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.authorize_vault_sync(vault_root=vault_root)
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -565,11 +569,11 @@ def _make_handler(launcher: Launcher):
                 result = launcher.reconcile_vault_sync(ticket_id=ticket_id)
             except AdapterError as exc:
                 if exc.kind == "approval_required":
-                    self._error(403, "approval_required", exc.message)
+                    self._error(403, "approval_required", exc.message, error_code=exc.error_code)
                 elif exc.kind in ("conflict", "stale_approval"):
-                    self._error(409, "stale_approval", exc.message)
+                    self._error(409, "stale_approval", exc.message, error_code=exc.error_code)
                 else:
-                    self._error(400, exc.kind, exc.message)
+                    self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             except Exception as exc:
                 self._error(500, "internal_error", str(exc))
@@ -606,7 +610,7 @@ def _make_handler(launcher: Launcher):
                     code = 403
                 else:
                     code = 400
-                self._error(code, exc.kind, exc.message)
+                self._error(code, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -636,7 +640,7 @@ def _make_handler(launcher: Launcher):
                                       or "already" in exc.message
                                       or "cancelled" in exc.message
                                       or "timed out" in exc.message) else 400
-                self._error(status_code, exc.kind, exc.message)
+                self._error(status_code, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 
@@ -656,7 +660,7 @@ def _make_handler(launcher: Launcher):
                     retrieval_mode=str(raw_retrieval) if raw_retrieval is not None else None,
                 )
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(202, result)
 
@@ -668,7 +672,7 @@ def _make_handler(launcher: Launcher):
                 run_id = str(data.get("run_id") or "")
                 result = launcher.retry_paused_run(run_id=run_id)
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(202, result)
 
@@ -679,7 +683,7 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.stop_paused_run(run_id=data.get("run_id", ""))
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message)
+                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, result)
 

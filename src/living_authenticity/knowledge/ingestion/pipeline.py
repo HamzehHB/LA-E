@@ -522,20 +522,21 @@ class IngestionPipeline:
         )
 
         # Sub-stage 6: Chunking
-        chunker = self.chunker_registry.get(kind)
-        chunker_name = type(chunker).__name__
         if is_phased:
             self._emit(
                 obs,
                 "status",
-                f"Chunking text into units via {chunker_name}",
+                f"Selecting chunker and splitting text for '{source}'",
                 operation="chunking",
                 phase="started",
-                extra={"chunker": chunker_name},
+                extra={"source": source},
                 run_id=prov_run_id,
                 errors_collector=run_errors,
             )
+        chunker_name = ""
         try:
+            chunker = self.chunker_registry.get(kind)
+            chunker_name = type(chunker).__name__
             accepts_parsed = False
             try:
                 sig = inspect.signature(chunker.split)
@@ -552,13 +553,16 @@ class IngestionPipeline:
                 chunks = chunker.split(text_for_analysis)
         except Exception as exc:
             if is_phased:
+                extra_err = {"error": str(exc)}
+                if chunker_name:
+                    extra_err["chunker"] = chunker_name
                 self._emit(
                     obs,
                     "status",
                     f"Chunking failed: {exc}",
                     operation="chunking",
                     phase="failed",
-                    extra={"error": str(exc), "chunker": chunker_name},
+                    extra=extra_err,
                     run_id=prov_run_id,
                     errors_collector=run_errors,
                 )
@@ -625,18 +629,18 @@ class IngestionPipeline:
         )
 
         # Sub-stage 8: Knowledge Unit Extraction & Provenance Recording
-        extractor = self.extractor_registry.get(kind)
         if is_phased:
             self._emit(
                 obs,
                 "status",
-                "Extracting knowledge units and recording provenance",
+                "Selecting extractor and extracting knowledge units with provenance",
                 operation="extraction",
                 phase="started",
                 run_id=prov_run_id,
                 errors_collector=run_errors,
             )
         try:
+            extractor = self.extractor_registry.get(kind)
             accepts_extra = False
             accepts_parsed = True
             accepts_parser = True

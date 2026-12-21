@@ -404,3 +404,47 @@ def test_launcher_edit_proposal_rejects_non_create_proposal():
 
     assert exc_info.value.kind == "validation_error"
     assert "only CREATE proposals can be edited" in str(exc_info.value.message)
+
+
+def test_apply_proposal_edit_preserves_body_verbatim_and_ignores_spoofed_frontmatter():
+    """I.3 / Task 5: Edited note preserves new_body verbatim, propagates provenance onto note, and ignores client frontmatter spoofing."""
+    query = _query()
+    proposal = _proposal()
+    note = _make_note(query, proposal, "# Title One\n\nInitial server markdown.")
+    h0 = canonical_proposal_hash(proposal_payload(proposal, None, note))
+
+    spoofed_body = (
+        "---\n"
+        "proposal_action: DELETE\n"
+        "provenance: spoofed_prov\n"
+        "supersedes: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n"
+        "proposed_location: /etc/passwd\n"
+        "---\n"
+        "# Human Edited Body\n"
+        "Authentic preserved human content."
+    )
+    edited = apply_proposal_edit(
+        proposal,
+        note,
+        title="Edited Title",
+        body=spoofed_body,
+        reason="Updated human rationale",
+    )
+
+    # I.3: Client edited body is preserved verbatim as markdown
+    assert edited.note.markdown == spoofed_body
+    assert edited.note.body == spoofed_body
+    # Server-side provenance propagates onto note and links supersedes:<h0>
+    assert edited.note.provenance == edited.proposal.provenance
+    assert f"supersedes:{h0}" in edited.note.provenance
+    assert "client_frontmatter_ignored" in edited.note.provenance
+    # Spoofed frontmatter fields never overwrite server-side proposal or note metadata
+    assert edited.proposal.action == "CREATE"
+    assert edited.proposal.destination == proposal.destination
+    assert edited.note.proposal_action == "CREATE"
+    fm_dict = dict(edited.note.frontmatter)
+    assert fm_dict.get("title") == "Edited Title"
+    assert fm_dict.get("proposal_action") == "CREATE"
+    assert fm_dict.get("proposed_location") == proposal.destination
+    assert "spoofed_prov" not in edited.note.provenance
+    assert not any("ffffffffffffffff" in p for p in edited.note.provenance)

@@ -160,12 +160,33 @@ def _synthesize_candidates(synthesis, unit_result, vault_context=None):
 
 
 def _rendered_note_for_candidate(query, proposal, classification, confidence,
-                                  candidate, generator):
+                                  candidate, generator, retrieval=None,
+                                  comparisons=(), relation=None, core=None,
+                                  filter_outcome=None):
     from src.living_authenticity.knowledge.output.outcome import GeneratedNote
+    import inspect as _inspect
+    from typing import Any, cast
 
-    base = generator.generate(query, proposal=proposal,
-                              classification=classification,
-                              confidence=confidence)
+    gen_kwargs: dict[str, Any] = {
+        "proposal": proposal,
+        "classification": classification,
+        "confidence": confidence,
+    }
+    try:
+        gen_sig = _inspect.signature(generator.generate)
+        has_var = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values())
+        for k, v in (
+            ("retrieval", retrieval),
+            ("comparisons", comparisons),
+            ("relation", relation),
+            ("core", core),
+            ("filter_outcome", filter_outcome),
+        ):
+            if k in gen_sig.parameters or has_var:
+                gen_kwargs[k] = v
+    except Exception:
+        pass
+    base = cast(Any, generator).generate(query, **gen_kwargs)
     section = ("## LLM synthesis\n\n"
                + "Suggested type: "
                + (candidate.suggested_type or "(unresolved)") + "\n\n"
@@ -313,6 +334,16 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
         for item in getattr(proposal, "evidence", ()) or ():
             if isinstance(item, str) and item:
                 evidence_ids.add(item)
+                if item.startswith("comparison:") or item.startswith("relation:"):
+                    tail_part = item.split(":", 1)[1]
+                    uid_part = tail_part.split("=", 1)[0].strip()
+                    if uid_part:
+                        evidence_ids.add(uid_part)
+                elif item.startswith("candidate:"):
+                    tail_part = item[len("candidate:"):]
+                    uid_part = tail_part.split("@", 1)[0].strip()
+                    if uid_part:
+                        evidence_ids.add(uid_part)
             elif hasattr(item, "unit_id"):
                 evidence_ids.add(str(getattr(item, "unit_id", "") or ""))
     if retrieval is not None:
@@ -327,6 +358,11 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
                 "overlap_score": getattr(item, "overlap_score", 0),
                 "matched_terms": list(getattr(item, "matched_terms", ()) or ()),
                 "retriever": getattr(item, "retriever", ""),
+                "vector_distance": getattr(item, "vector_distance", None),
+                "evidence_basis": getattr(item, "evidence_basis", ""),
+                "candidate_identity_key": getattr(item, "candidate_identity_key", ""),
+                "is_core": bool(getattr(item, "is_core", False)),
+                "core_hash": getattr(item, "core_hash", ""),
                 "rank": order,
                 # Considered + retrieved: present in the retrieval result.
                 "considered": True,
@@ -384,10 +420,24 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
                        if config_text else "")
     synthesis_id = ""
     if llm_result is not None:
-        titles = [getattr(item, "title", "") or ""
-                  for item in getattr(llm_result, "candidates", ()) or ()]
-        synthesis_id = hashlib.sha256("|".join(
-            titles).encode("utf-8")).hexdigest() if titles else ""
+        import json as _json_synth
+        cand_objs = [
+            {
+                "title": getattr(item, "title", "") or "",
+                "body": getattr(item, "body", "") or "",
+                "suggested_type": getattr(item, "suggested_type", "") or "",
+                "reason": getattr(item, "reason", "") or "",
+                "uncertainty": getattr(item, "uncertainty", "") or "",
+            }
+            for item in getattr(llm_result, "candidates", ()) or ()
+        ]
+        synthesis_id = (
+            hashlib.sha256(
+                _json_synth.dumps(cand_objs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if cand_objs
+            else ""
+        )
     core = (getattr(unit_result, "core_analysis", None)
             if unit_result is not None else None)
     retrieval_meta = getattr(retrieval, "metadata", {}) if retrieval is not None else {}
@@ -851,7 +901,7 @@ def _govern_candidate(child, query, proposal, confidence, note, gate,
             confidence=confidence,
             filter_outcome=filter_outcome,
             llm_result=llm_result,
-            prompt_sha256="",
+            prompt_sha256=prompt_sha256,
             candidate_index=candidate_index,
             human_decision=outcome,
             revalidation=revalidation,
@@ -975,7 +1025,12 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
         if proposal.action != "CREATE":
             note = _rendered_note_for_candidate(
                 query, proposal, unit_result.classification, confidence,
-                candidate, generator)
+                candidate, generator,
+                retrieval=unit_result.retrieval_result,
+                comparisons=unit_result.comparisons,
+                relation=unit_result.relation_result,
+                core=unit_result.core_analysis,
+                filter_outcome=unit_result.filter_outcome)
             from src.living_authenticity.knowledge.governance.approval.proposal_hash import (
                 canonical_proposal_hash,
                 proposal_payload,
@@ -1233,7 +1288,12 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
             continue
         note = _rendered_note_for_candidate(
             query, proposal, unit_result.classification, confidence,
-            candidate, generator)
+            candidate, generator,
+            retrieval=unit_result.retrieval_result,
+            comparisons=unit_result.comparisons,
+            relation=unit_result.relation_result,
+            core=unit_result.core_analysis,
+            filter_outcome=unit_result.filter_outcome)
         _govern_candidate(
             child, query, proposal, confidence, note, gate, validator,
             runner, pinned_staging, guarded, schema_version,

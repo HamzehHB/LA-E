@@ -14,7 +14,7 @@ LABEL_LINE_PATTERN = re.compile(
 
 
 def _normalize_label(label: str) -> str:
-    cleaned = label.replace("\u200c", " ").strip().lower()
+    cleaned = label.replace("\u200c", " ").replace("\u200b", " ").strip().lower()
     return re.sub(r"\s+", " ", cleaned)
 
 
@@ -80,6 +80,36 @@ _ADDITIONAL_LABELS = {
     "examples",
     "نمونه های مطرح شده",
 }
+
+_KNOWN_LABELS = (
+    frozenset(_TYPE_BY_LABEL)
+    | _BODY_LABELS
+    | _RELATION_LABELS
+    | _TAG_LABELS
+    | _ORIGIN_LABELS
+    | _QUESTION_LABELS
+    | _STATUS_LABELS
+    | _CONFLICT_LABELS
+    | _ADDITIONAL_LABELS
+)
+
+
+def _iter_label_matches(text: str) -> list[re.Match[str]]:
+    """Return matches for recognized canonical Obsidian section headers only.
+
+    Ignores URL lines (``rest`` starting with ``//``) and ordinary colon-containing
+    prose lines (e.g. ``Note: ...`` or ``Time: 10:30``) so content is never
+    misclassified or silently dropped.
+    """
+    matches: list[re.Match[str]] = []
+    for match in LABEL_LINE_PATTERN.finditer(text):
+        rest = (match.group("rest") or "").lstrip()
+        if rest.startswith("//"):
+            continue
+        if _normalize_label(match.group("label")) not in _KNOWN_LABELS:
+            continue
+        matches.append(match)
+    return matches
 
 
 def _non_empty_lines(text: str) -> list[str]:
@@ -163,7 +193,7 @@ class ObsidianParser(BaseParser):
         )
 
     def _split_sections(self, text: str) -> list[tuple[str, str]]:
-        matches = list(LABEL_LINE_PATTERN.finditer(text))
+        matches = _iter_label_matches(text)
         if not matches:
             return [("", text)]
 
@@ -193,7 +223,7 @@ class ObsidianParser(BaseParser):
 
         Sections without a leading label are returned with an empty label.
         """
-        matches = list(LABEL_LINE_PATTERN.finditer(text))
+        matches = _iter_label_matches(text)
         if not matches:
             return [("", 0, len(text))]
 

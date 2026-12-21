@@ -112,7 +112,7 @@ export interface CurrentRunView {
   classification_type: string;
   proposal_title: string;
   proposal_body: string;
-  confidence_level: ConfidenceLevel;
+  confidence_level: ConfidenceLevel | "";
   confidence_score?: number;
   confidence_score_band?: string;
   filter_verdict: FilterVerdict;
@@ -129,6 +129,12 @@ export interface CurrentRunView {
   provenance?: string[];
   uncertainties?: string[];
   is_executable?: boolean;
+  input_id?: string;
+  input_hash?: string;
+  snapshot_stale?: boolean;
+  index_fresh?: boolean;
+  snapshot_verified?: boolean;
+  sync_authorized?: boolean;
   audit_status?: "pending" | "normal_persisted" | "emergency_persisted" | "persistence_failed" | "unknown";
 }
 

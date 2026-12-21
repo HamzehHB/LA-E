@@ -16,8 +16,10 @@ bilingual audit records.
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
+import re
 from typing import Any
 
+from src.living_authenticity.localization.bidi_core import isolate_machine_segments, wrap_ltr
 from src.living_authenticity.localization.config import normalize_language
 from src.living_authenticity.localization.present import (
     TranslationRecord,
@@ -58,6 +60,15 @@ def _safe_str(val: Any) -> str:
     if val is None:
         return ""
     return str(val).strip()
+
+
+def _isolate_outside_backticks(text: str) -> str:
+    """Apply LTR bidi isolation to machine tokens outside backtick spans."""
+    parts = re.split(r"(`[^`]*`)", text)
+    return "".join(
+        part if idx % 2 == 1 else isolate_machine_segments(part)
+        for idx, part in enumerate(parts)
+    )
 
 
 def generate_lifecycle_narrative(
@@ -103,7 +114,9 @@ def generate_lifecycle_narrative(
         exec_desc = "successfully published to staging" if exec_executed else (f"halted/rejected ({exec_reason})" if exec_reason else "not executed")
 
     if lang == "fa":
-        fa_reval = "معتبر و تاییدشده" if reval_valid else (f"نامعتبر ({reval_reason})" if reval_reason else "نامعتبر")
+        fa_reval_reason = _isolate_outside_backticks(reval_reason) if reval_reason else ""
+        fa_exec_reason = _isolate_outside_backticks(exec_reason) if exec_reason else ""
+        fa_reval = "معتبر و تاییدشده" if reval_valid else (f"نامعتبر ({fa_reval_reason})" if fa_reval_reason else "نامعتبر")
         fa_decision = "تاییدشده توسط بازبین انسانی" if approved else "تاییدنشده یا معلق"
         if term_outcome == "audit_persistence_failed":
             if "partial quarantine" in exec_reason:
@@ -113,10 +126,11 @@ def generate_lifecycle_narrative(
             else:
                 fa_exec = f"اجرا شد اما ثبت پایدار بررسی و قرنطینه ناموفق بود (پرونده در `{art_path}` باقی ماند)" if art_path else "اجرا شد اما ثبت پایدار بررسی و قرنطینه ناموفق بود"
         else:
-            fa_exec = "با موفقیت در مرحله پیش‌نویس موقت منتشر شد" if exec_executed else (f"متوقف/رد شده ({exec_reason})" if exec_reason else "اجرا نشده")
+            fa_exec = "با موفقیت در مرحله پیش‌نویس موقت منتشر شد" if exec_executed else (f"متوقف/رد شده ({fa_exec_reason})" if fa_exec_reason else "اجرا نشده")
 
+        fa_rec_label = wrap_ltr(rec_id) if rec_id else "نامشخص"
         lines = [
-            f"### گزارش حسابرسی پیوسته و شفاف (شناسه: {rec_id or 'نامشخص'})",
+            f"### گزارش حسابرسی پیوسته و شفاف (شناسه: {fa_rec_label})",
             f"- **شناسه اجرا**: `{run_id}` | **زمان ثبت**: `{timestamp}`",
             "",
             "#### ۱. مرحله ورودی و استخراج دانش",
@@ -139,7 +153,7 @@ def generate_lifecycle_narrative(
                     c_score = getattr(cand, "overlap_score", 0) if hasattr(cand, "overlap_score") else (cand.get("overlap_score", 0) if isinstance(cand, dict) else 0)
                     lines.append(f"  * واحد `{c_id}` از `{c_src}` با امتیاز همپوشانی {c_score}")
         if ret_note:
-            lines.append(f"- یادداشت بازیابی: {ret_note}")
+            lines.append(f"- یادداشت بازیابی: {_isolate_outside_backticks(ret_note)}")
         lines.extend([
             "",
             "#### ۳. مرز نظارت، اعتبارسنجی و تصمیم‌گیری انسانی",
@@ -153,7 +167,7 @@ def generate_lifecycle_narrative(
         if art_path:
             lines.append(f"- مسیر پرونده قرنطینه‌شده: `{art_path}`" if term_outcome == "audit_persistence_failed" else f"- مسیر فایل پیش‌نویس: `{art_path}`")
         if art_digest:
-            lines.append(f"- چکیده امنیتی (SHA-256): `{art_digest}`")
+            lines.append(f"- چکیده امنیتی ({wrap_ltr('SHA-256')}): `{art_digest}`")
         lines.extend([
             "",
             f"#### ۵. سرانجام نهایی: `{term_outcome}`",

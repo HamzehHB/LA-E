@@ -68,3 +68,22 @@ class OllamaProvider(LLMProvider):
         if not isinstance(text, str) or not text.strip():
             raise LLMUnavailable("Ollama returned an empty response")
         return text
+
+    def complete_text(self, prompt: str) -> str:
+        """Complete ``prompt`` as plain text without forcing the synthesis JSON schema."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise LLMUnavailable("prompt must be a non-empty string")
+        payload = {
+            "model": self._model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": self._temperature},
+        }
+        data = post_json(
+            self._endpoint + "/api/generate", payload, self._timeout)
+        if not isinstance(data, dict):
+            raise LLMUnavailable("unexpected Ollama response shape")
+        text = data.get("response")
+        if not isinstance(text, str) or not text.strip():
+            raise LLMUnavailable("Ollama returned an empty response")
+        return text

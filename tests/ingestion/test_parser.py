@@ -117,3 +117,34 @@ def test_parse_preserves_unicode_in_body():
         "Meta",
         "Archive",
     }
+
+
+def test_parse_preserves_urls_time_and_colon_prose():
+    """Colon-containing prose, timestamps, and URLs are never dropped as unknown sections."""
+    text = (
+        "Observation:\n"
+        "Reflective inquiry benefits from external references.\n"
+        "Note: this prose line starts with a colon prefix.\n"
+        "Time: 10:30 AM recorded in field notes.\n"
+        "https://example.org/authentic-inquiry\n\n"
+        "Relations:\n"
+        "[[Inquiry]]\n"
+    )
+    parsed = ObsidianParser().parse(text)
+    assert parsed.note_type == NoteType.OBSERVATION.value
+    assert "Note: this prose line starts with a colon prefix." in parsed.body
+    assert "Time: 10:30 AM recorded in field notes." in parsed.body
+    assert "https://example.org/authentic-inquiry" in parsed.body
+    assert parsed.relations == ["Inquiry"]
+
+
+def test_parse_unlabeled_colon_prose_preserved():
+    """Unlabeled notes containing colon-prefixed sentences and URLs keep every line in body."""
+    text = (
+        "Note: standalone insight without canonical header.\n"
+        "Reference: https://example.org/paper\n"
+    )
+    parsed = ObsidianParser().parse(text)
+    assert parsed.note_type == ""
+    assert "Note: standalone insight without canonical header." in parsed.body
+    assert "Reference: https://example.org/paper" in parsed.body

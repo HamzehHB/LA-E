@@ -50,41 +50,68 @@ class PlainTextKnowledgeExtractor(KnowledgeUnitExtractor):
         )
 
         blocks = [b for b in re.split(r"\n\s*\n", cleaned_text) if b.strip()]
+        orig_blocks = [b for b in re.split(r"\n\s*\n", original_text) if b.strip()] if original_text else []
+        norm_blocks = [b for b in re.split(r"\n\s*\n", normalized_text) if b.strip()] if normalized_text else []
         units: list[KnowledgeUnit] = []
+        pos = 0
 
         for index, block in enumerate(blocks):
+            c_block = block.strip()
+            o_block = orig_blocks[index].strip() if len(orig_blocks) == len(blocks) else c_block
+            n_block = norm_blocks[index].strip() if len(norm_blocks) == len(blocks) else c_block
             items = [
                 ln.strip().lstrip("-*• \t").strip()
-                for ln in block.splitlines()
+                for ln in c_block.splitlines()
                 if ln.strip()
             ]
             if len(items) > 1 and all(_is_independent_sentence(it) for it in items):
+                o_items = [ln.strip().lstrip("-*• \t").strip() for ln in o_block.splitlines() if ln.strip()]
+                n_items = [ln.strip().lstrip("-*• \t").strip() for ln in n_block.splitlines() if ln.strip()]
                 for sub_index, item in enumerate(items):
                     units.append(self._make_unit(
-                        source, item, index + sub_index,
+                        source,
+                        item,
+                        pos,
                         "independent_list_items",
-                        input_id=input_id, input_hash=input_hash,
+                        orig_body=o_items[sub_index] if len(o_items) == len(items) else item,
+                        norm_body=n_items[sub_index] if len(n_items) == len(items) else item,
+                        input_id=input_id,
+                        input_hash=input_hash,
                     ))
+                    pos += 1
                 continue
 
             units.append(self._make_unit(
-                source, block.strip(), index, "paragraph_fallback",
-                input_id=input_id, input_hash=input_hash,
+                source,
+                c_block,
+                pos,
+                "paragraph_fallback",
+                orig_body=o_block,
+                norm_body=n_block,
+                input_id=input_id,
+                input_hash=input_hash,
             ))
+            pos += 1
 
         return units
 
     @staticmethod
     def _make_unit(
-        source: str, body: str, position: int, basis: str,
-        input_id: str = "", input_hash: str = "",
+        source: str,
+        body: str,
+        position: int,
+        basis: str,
+        orig_body: str = "",
+        norm_body: str = "",
+        input_id: str = "",
+        input_hash: str = "",
     ) -> KnowledgeUnit:
         return KnowledgeUnit(
             id=make_unit_id(source, position, body),
             source=source,
-            original_text=body,
+            original_text=orig_body or body,
             cleaned_text=body,
-            normalized_text=body,
+            normalized_text=norm_body or body,
             meaning=body,
             context="",
             proposed_type="",

@@ -12,16 +12,23 @@ import hashlib
 import json
 import logging
 import secrets
+import sys
 import threading
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, ContextManager
+from typing import TYPE_CHECKING, Any, ContextManager, NoReturn
+
+if TYPE_CHECKING:
+    from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
+        VectorEmbeddingService,
+    )
 
 from .events import RUN_SCOPED_EVENT_KINDS
 
 logger = logging.getLogger(__name__)
+_UNSET_SYNC_SESSION = object()
 
 APP_NAME = "living-authenticity"
 VERSION = "0.1.0"
@@ -51,10 +58,11 @@ _RUN_SCOPED_EVENT_KINDS = RUN_SCOPED_EVENT_KINDS
 class AdapterError(Exception):
     """Typed, bounded launcher error (never a raw stack trace)."""
 
-    def __init__(self, kind: str, message: str) -> None:
+    def __init__(self, kind: str, message: str, error_code: str = "") -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
+        self.error_code = str(error_code or "")
 
 
 def _utcnow() -> str:
@@ -333,16 +341,28 @@ class Launcher:
         self._vault_sync_run_info: dict[str, dict] = {}
         self._reports = {}
         from .events import RunEventLog
-        from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
-            VectorEmbeddingService,
-        )
-        from src.living_authenticity.knowledge.vault.sync import VaultSyncSession
 
-        self._vault_sync_session = VaultSyncSession(stage_observer=self._sink)
+        self._vault_sync_session_instance: Any = _UNSET_SYNC_SESSION
         self._reconcile_lock = threading.Lock()
-        self._embedder: VectorEmbeddingService | None = None
+        self._embedder: "VectorEmbeddingService | None" = None
         self.events = RunEventLog()
         self._bootstrap_from_paths()
+
+    def _sync_session_observer(self, payload: Any) -> None:
+        if isinstance(payload, dict) and payload.get("kind") == "sync_approval_required":
+            return
+        self._sink(payload)
+
+    @property
+    def _vault_sync_session(self) -> Any:
+        if self._vault_sync_session_instance is _UNSET_SYNC_SESSION:
+            from src.living_authenticity.knowledge.vault.sync import VaultSyncSession
+            self._vault_sync_session_instance = VaultSyncSession(stage_observer=self._sync_session_observer)
+        return self._vault_sync_session_instance
+
+    @_vault_sync_session.setter
+    def _vault_sync_session(self, value: Any) -> None:
+        self._vault_sync_session_instance = value
 
     def _bootstrap_from_paths(self) -> None:
         """Initialize session destinations from valid configured paths if present on disk."""
@@ -352,31 +372,34 @@ class Launcher:
             return
         if not isinstance(paths, dict):
             return
+        from src.living_authenticity.security.path_boundary import (
+            find_symlink_component,
+        )
         vault = paths.get("obsidian", {}).get("vault", "")
         if isinstance(vault, str) and vault.strip():
             candidate = Path(vault.strip())
-            if candidate.is_dir() and not candidate.is_symlink():
+            if find_symlink_component(candidate) is None and candidate.is_dir():
                 self._session_destinations["vault"] = str(candidate)
                 self._active_source_mode = "personal_vault"
         staging = paths.get("staging", {}).get("root", "")
         if isinstance(staging, str) and staging.strip():
             candidate = Path(staging.strip())
-            if candidate.is_dir() and not candidate.is_symlink():
+            if find_symlink_component(candidate) is None and candidate.is_dir():
                 self._session_destinations["staging"] = str(candidate)
         audit = paths.get("audit", {}).get("root", "")
         if isinstance(audit, str) and audit.strip():
             candidate = Path(audit.strip())
-            if candidate.is_dir() and not candidate.is_symlink():
+            if find_symlink_component(candidate) is None and candidate.is_dir():
                 self._session_destinations["audit"] = str(candidate)
         vector_db = paths.get("vector_db", {}).get("lancedb", "")
         if isinstance(vector_db, str) and vector_db.strip():
             candidate = Path(vector_db.strip())
-            if candidate.is_dir() and not candidate.is_symlink():
+            if find_symlink_component(candidate) is None and candidate.is_dir():
                 self._session_destinations["vector_db"] = str(candidate)
         bge_m3 = paths.get("models", {}).get("bge_m3", "")
         if isinstance(bge_m3, str) and bge_m3.strip():
             candidate = Path(bge_m3.strip())
-            if candidate.exists() and not candidate.is_symlink():
+            if find_symlink_component(candidate) is None and candidate.exists():
                 self._session_destinations["embedding_model"] = str(candidate)
         try:
             from Config.settings import load_languages
@@ -800,19 +823,83 @@ class Launcher:
             resumed_from_record_id=resumed_from_record_id,
         )
 
+    def _persist_input_failure_audit(
+        self,
+        *,
+        run_id: str,
+        validation_result: Any,
+        mode_value: str,
+        input_text: object,
+        terminal_outcome: str,
+        resumed_from_run_id: str = "",
+        audit_message: str = "",
+    ) -> bool:
+        """Persist an input-stage rejection/clarification/cancellation audit and verify its receipt."""
+        from src.living_authenticity.knowledge.governance.audit import AuditWriter
+        from src.living_authenticity.knowledge.governance.audit.persistence import (
+            validate_persistence_receipt,
+        )
+        from src.living_authenticity.knowledge.input.processor import (
+            record_input_failure_audit,
+        )
+        from src.living_authenticity.knowledge.integration.guard import (
+            resolve_authorized_audit_root,
+        )
+
+        session_audit = self._session_destinations.get("audit", "")
+        authorized_audit = session_audit.strip() if isinstance(session_audit, str) else ""
+        if not authorized_audit:
+            authorized_audit = resolve_authorized_audit_root(self.paths())
+
+        input_audit_persisted = False
+        if authorized_audit:
+            try:
+                writer = AuditWriter(authorized_audit)
+                receipt = record_input_failure_audit(
+                    writer,
+                    run_id=run_id,
+                    validation_result=validation_result,
+                    operating_mode=mode_value,
+                    input_text=input_text,
+                    resumed_from_run_id=resumed_from_run_id,
+                )
+                is_valid, _ = validate_persistence_receipt(receipt)
+                input_audit_persisted = bool(
+                    is_valid and isinstance(receipt, dict) and receipt.get("persisted") is True
+                )
+            except Exception:
+                input_audit_persisted = False
+
+        if input_audit_persisted:
+            self._sink({
+                "kind": "audit_persisted",
+                "stage": "audit",
+                "run_id": run_id,
+                "persisted": True,
+                "message": audit_message or f"input validation audit persisted ({terminal_outcome})",
+                "audit_mode": "normal",
+                "audit_partition": "failed",
+                "audit_partitions": ["failed"],
+            })
+        else:
+            self._sink({
+                "kind": "audit_failed",
+                "stage": "audit",
+                "run_id": run_id,
+                "message": "input validation audit persistence failed",
+                "audit_mode": "unconfigured" if not authorized_audit else "failed",
+                "audit_partition": "failed",
+            })
+        return input_audit_persisted
+
     def _run_thread(self, run_id, input_text, mode_value,
                     retrieval_mode="lexical", staging_language="en",
                     audit_language="en", source_type="chat_input",
                     input_id=None, resumed_from_run_id="", resumed_from_record_id=""):
         from src.living_authenticity.knowledge.input.processor import (
             process_input,
-            record_input_failure_audit,
             InputEvaluationResult,
             InputOutcome,
-        )
-        from src.living_authenticity.knowledge.governance.audit import AuditWriter
-        from src.living_authenticity.knowledge.integration.guard import (
-            resolve_authorized_audit_root,
         )
 
         try:
@@ -861,29 +948,26 @@ class Launcher:
                         message_key="ui.recovery.stoppedTitle",
                         recovery_options=("fix_input", "stop"),
                     )
-                    session_audit = self._session_destinations.get("audit", "")
-                    authorized_audit = (session_audit.strip() if isinstance(session_audit, str) else "")
-                    if not authorized_audit:
-                        authorized_audit = resolve_authorized_audit_root(self.paths())
-                    if authorized_audit and Path(authorized_audit).is_dir():
-                        writer = AuditWriter(authorized_audit)
-                        record_input_failure_audit(
-                            writer,
-                            run_id=run_id,
-                            validation_result=cancelled_result,
-                            operating_mode=mode_value,
-                            input_text=input_text,
-                            resumed_from_run_id=resumed_from_run_id,
-                        )
+                    input_audit_persisted = self._persist_input_failure_audit(
+                        run_id=run_id,
+                        validation_result=cancelled_result,
+                        mode_value=mode_value,
+                        input_text=input_text,
+                        terminal_outcome="stopped_by_user",
+                        resumed_from_run_id=resumed_from_run_id,
+                        audit_message="input cancellation audit persisted (stopped_by_user)",
+                    )
                     with self._lock:
                         self._reports[run_id] = {
                             "run_id": run_id,
                             "accepted": False,
                             "outcome": "STOPPED",
                             "reason": "run cancelled by user",
+                            "error_code": "stopped_by_user",
                             "processed": 0,
                             "executed": 0,
                             "held": 0,
+                            "audit_persisted": input_audit_persisted,
                             "terminal_outcome": "stopped_by_user",
                         }
                     return
@@ -939,47 +1023,14 @@ class Launcher:
                         "recovery_options": list(input_result.recovery_options) or ["fix_input", "stop"],
                     })
 
-                    session_audit = self._session_destinations.get("audit", "")
-                    authorized_audit = (session_audit.strip()
-                                        if isinstance(session_audit, str) else "")
-                    if not authorized_audit:
-                        authorized_audit = resolve_authorized_audit_root(self.paths())
-                    input_audit_persisted = False
-                    if authorized_audit:
-                        try:
-                            writer = AuditWriter(authorized_audit)
-                            record_input_failure_audit(
-                                writer,
-                                run_id=run_id,
-                                validation_result=input_result,
-                                operating_mode=mode_value,
-                                input_text=input_text,
-                                resumed_from_run_id=resumed_from_run_id,
-                            )
-                            input_audit_persisted = True
-                        except Exception:
-                            input_audit_persisted = False
-
-                    if input_audit_persisted:
-                        self._sink({
-                            "kind": "audit_persisted",
-                            "stage": "audit",
-                            "run_id": run_id,
-                            "persisted": True,
-                            "message": f"input validation audit persisted ({terminal_outcome})",
-                            "audit_mode": "normal",
-                            "audit_partition": "failed",
-                            "audit_partitions": ["failed"],
-                        })
-                    else:
-                        self._sink({
-                            "kind": "audit_failed",
-                            "stage": "audit",
-                            "run_id": run_id,
-                            "message": "input validation audit persistence failed",
-                            "audit_mode": "unconfigured" if not authorized_audit else "failed",
-                            "audit_partition": "failed",
-                        })
+                    input_audit_persisted = self._persist_input_failure_audit(
+                        run_id=run_id,
+                        validation_result=input_result,
+                        mode_value=mode_value,
+                        input_text=input_text,
+                        terminal_outcome=terminal_outcome,
+                        resumed_from_run_id=resumed_from_run_id,
+                    )
 
                     with self._lock:
                         self._reports[run_id] = {
@@ -1022,29 +1073,26 @@ class Launcher:
                         message_key="ui.recovery.stoppedTitle",
                         recovery_options=("fix_input", "stop"),
                     )
-                    session_audit = self._session_destinations.get("audit", "")
-                    authorized_audit = (session_audit.strip() if isinstance(session_audit, str) else "")
-                    if not authorized_audit:
-                        authorized_audit = resolve_authorized_audit_root(self.paths())
-                    if authorized_audit and Path(authorized_audit).is_dir():
-                        writer = AuditWriter(authorized_audit)
-                        record_input_failure_audit(
-                            writer,
-                            run_id=run_id,
-                            validation_result=cancelled_result,
-                            operating_mode=mode_value,
-                            input_text=input_text,
-                            resumed_from_run_id=resumed_from_run_id,
-                        )
+                    input_audit_persisted = self._persist_input_failure_audit(
+                        run_id=run_id,
+                        validation_result=cancelled_result,
+                        mode_value=mode_value,
+                        input_text=input_text,
+                        terminal_outcome="stopped_by_user",
+                        resumed_from_run_id=resumed_from_run_id,
+                        audit_message="input cancellation audit persisted (stopped_by_user)",
+                    )
                     with self._lock:
                         self._reports[run_id] = {
                             "run_id": run_id,
                             "accepted": False,
                             "outcome": "STOPPED",
                             "reason": "run cancelled by user",
+                            "error_code": "stopped_by_user",
                             "processed": 0,
                             "executed": 0,
                             "held": 0,
+                            "audit_persisted": input_audit_persisted,
                             "terminal_outcome": "stopped_by_user",
                         }
                     return
@@ -1078,6 +1126,9 @@ class Launcher:
                 self._sink({"kind": "run_completed", "stage": "",
                             "message": "run finished" + (" (with audit warnings)" if summary.get("audit_warning") else "")})
         except Exception as exc:  # bounded; never leaks a raw traceback
+            from src.living_authenticity.knowledge.integration.guard import (
+                resolve_authorized_audit_root,
+            )
             from src.living_authenticity.security.diagnostic import (
                 safe_exception_diagnostic,
             )
@@ -1144,16 +1195,31 @@ class Launcher:
                     "audit_partition": "errors",
                 })
 
-            from src.living_authenticity.knowledge.vault.core_validator import (
-                CoreResolutionError,
+            core_validator_mod = sys.modules.get(
+                "src.living_authenticity.knowledge.vault.core_validator"
             )
-            if isinstance(exc, CoreResolutionError):
+            core_resolution_err_cls = (
+                getattr(core_validator_mod, "CoreResolutionError", None)
+                if core_validator_mod is not None
+                else None
+            )
+            if isinstance(exc, AdapterError) and exc.error_code:
+                is_core_error = exc.error_code.startswith("core_")
+                err_cat = exc.error_code
+                recovery_opts = ["retry", "fix_core", "stop"] if is_core_error else ["fix_input", "stop"]
+            elif core_resolution_err_cls is not None and isinstance(exc, core_resolution_err_cls):
                 is_core_error = True
-                err_cat = str(exc.category.value)
+                cat_obj = getattr(exc, "category", None)
+                err_cat = str(getattr(cat_obj, "value", cat_obj or ""))
                 recovery_opts = ["retry", "fix_core", "stop"]
             else:
+                ec_attr = getattr(exc, "error_code", "")
                 cat_attr = getattr(exc, "category", None)
-                if cat_attr is not None:
+                if ec_attr:
+                    err_cat = str(ec_attr)
+                    is_core_error = err_cat.startswith("core_")
+                    recovery_opts = ["retry", "fix_core", "stop"] if is_core_error else ["fix_input", "stop"]
+                elif cat_attr is not None:
                     is_core_error = True
                     err_cat = str(getattr(cat_attr, "value", cat_attr))
                     recovery_opts = ["retry", "fix_core", "stop"]
@@ -1175,6 +1241,8 @@ class Launcher:
                     "executed": 0,
                     "held": 0,
                 }
+                if err_cat:
+                    rep["error_code"] = err_cat
                 if resumed_from_run_id:
                     rep["resumed_from_run_id"] = resumed_from_run_id
                 if resumed_from_record_id:
@@ -1188,6 +1256,7 @@ class Launcher:
                     "retrieval_mode": retrieval_mode,
                     "error": type(exc).__name__,
                     "error_category": err_cat,
+                    "error_code": err_cat,
                     "error_message": safe_stop_reason,
                     "recovery_options": recovery_opts,
                     "timestamp": _utcnow(),
@@ -1197,7 +1266,7 @@ class Launcher:
                 if resumed_from_record_id:
                     self._paused_run["resumed_from_record_id"] = resumed_from_record_id
 
-            self._sink({
+            rej_ev = {
                 "kind": "run_rejected",
                 "stage": "paused",
                 "run_id": run_id,
@@ -1206,7 +1275,10 @@ class Launcher:
                 "terminal_outcome": "infrastructure_error",
                 "recovery_options": recovery_opts,
                 "error_category": err_cat,
-            })
+            }
+            if err_cat:
+                rej_ev["error_code"] = err_cat
+            self._sink(rej_ev)
         finally:
             with self._lock:
                 if self._pending_approval and getattr(self._pending_approval, "run_id", "") == run_id:
@@ -1534,8 +1606,9 @@ class Launcher:
         Vault Mode ("personal_vault"):
         - Evaluates against the researcher's configured personal Obsidian Vault
           (`session_destination("vault")` or `paths["obsidian"]["vault"]`).
-        - Ingests notes via `read_vault_units(vault_root, pipeline)`.
-        - Ingests Core notes via `resolve_vault_core_root(vault_root)` and `read_vault_units`.
+        - Discovers notes via `scan_vault_files(vault_root)` (failing closed when
+          `scan_truncated=True`) and ingests them via `_ingest_vault_files`.
+        - Ingests Core notes via `resolve_vault_core_root(vault_root)` / `validate_and_load_core`.
         - Provides informational bounded context via `read_vault_context(vault_root)`.
         - If unconfigured or empty, reports honest status and runs against empty baseline.
         """
@@ -1572,15 +1645,30 @@ class Launcher:
 
         # Vault Mode ("personal_vault")
         from src.living_authenticity.knowledge.vault.context import (
-            read_vault_units,
+            _ingest_vault_files,
             read_vault_context,
             resolve_vault_core_root,
+            scan_vault_files,
         )
         vault_root = (
             self.session_destination("vault")
             or paths.get("obsidian", {}).get("vault", "")
             or paths.get("vault", {}).get("root", "")
         )
+        if isinstance(vault_root, str) and vault_root.strip():
+            from src.living_authenticity.security.path_boundary import (
+                find_symlink_component as _find_symlink_component,
+                is_symlink_or_junction as _is_symlink_or_junction,
+            )
+            if (
+                _find_symlink_component(vault_root) is not None
+                or _is_symlink_or_junction(vault_root)
+            ):
+                raise AdapterError(
+                    "validation_error",
+                    "Vault Mode: configured Vault root contains a symlink or junction",
+                    error_code="snapshot_integrity_failure",
+                )
         if not vault_root or not Path(vault_root).is_dir():
             self._sink({
                 "kind": "status",
@@ -1597,15 +1685,41 @@ class Launcher:
             return [], [], None
 
         try:
-            vault_units, vault_files, vault_skipped = read_vault_units(vault_root, pipeline)
+            scan = scan_vault_files(vault_root)
+            if scan.scan_truncated:
+                msg = (
+                    "Vault Mode: Vault scan truncated because traversal entry budget was exceeded "
+                    f"({scan.unprocessed_entries} unprocessed entry/entries); refusing incomplete lexical retrieval."
+                )
+                self._sink({
+                    "kind": "status",
+                    "stage": "retrieval",
+                    "operation": "vault_discovery",
+                    "phase": "failed",
+                    "run_id": run_id,
+                    "error_code": "snapshot_integrity_failure",
+                    "scan_truncated": True,
+                    "unprocessed_entries": scan.unprocessed_entries,
+                    "message": msg,
+                })
+                raise AdapterError(
+                    "validation_error",
+                    msg,
+                    error_code="snapshot_integrity_failure",
+                )
+            vault_units, vault_files, vault_skipped = _ingest_vault_files(
+                scan.files, scan.files_skipped, pipeline
+            )
+        except AdapterError:
+            raise
         except Exception as exc:
-            self._sink({
-                "kind": "status",
-                "stage": "retrieval",
-                "run_id": run_id,
-                "message": f"Vault Mode: failed reading vault units ({exc}); evaluated against empty baseline.",
-            })
-            return [], [], None
+            from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+            safe_msg = sanitize_diagnostic_text(f"Vault Mode: failed reading vault units ({exc})")
+            raise AdapterError(
+                "validation_error",
+                safe_msg,
+                error_code="index_corrupted_or_unreadable",
+            ) from exc
 
         if validated_core is not None:
             core_units = list(validated_core.units)
@@ -1640,10 +1754,80 @@ class Launcher:
                 "run_id": run_id,
                 "message": (
                     f"Vault note discovery: {vault_files} note(s) included, "
-                    f"{vault_skipped} item(s) excluded (.obsidian/system folders, non-markdown files, unreadable, or oversized)."
+                    f"{vault_skipped} note(s) skipped (hidden, symlinked, unreadable, or over resource limits)."
                 ),
             })
         return list(vault_units), core_units, vault_context
+
+    def _persist_sync_error_audit(
+        self,
+        *,
+        paths: dict,
+        run_id: str,
+        mode_value: str,
+        active_vault_id: str,
+        raw_error: object,
+        report_prefix: str,
+        error_code: str = "",
+        resumed_from_run_id: str = "",
+        resumed_from_record_id: str = "",
+    ) -> NoReturn:
+        """Sanitize, persist to errors/ (verified), populate report, and fail closed."""
+        from src.living_authenticity.knowledge.integration.guard import (
+            resolve_authorized_audit_root,
+        )
+        from src.living_authenticity.security.diagnostic import safe_exception_diagnostic
+
+        safe_reason, safe_errs = safe_exception_diagnostic(
+            raw_error, stage="synchronization", category="operational_error"
+        )
+        session_audit = self._session_destinations.get("audit", "")
+        auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
+        if not auth_audit:
+            auth_audit = resolve_authorized_audit_root(paths)
+        if auth_audit and Path(auth_audit).is_dir():
+            try:
+                from src.living_authenticity.knowledge.governance.audit import AuditWriter
+                from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+                from src.living_authenticity.knowledge.governance.audit.persistence import (
+                    validate_persistence_receipt,
+                )
+
+                writer = AuditWriter(auth_audit)
+                rec = AuditRecord(
+                    run_id=run_id,
+                    operating_mode=mode_value,
+                    vault_id=active_vault_id,
+                    terminal_outcome="infrastructure_error",
+                    validation_result="FAILED",
+                    stop_reason=safe_reason,
+                    errors=safe_errs,
+                    resumed_from_run_id=resumed_from_run_id,
+                    resumed_from_record_id=resumed_from_record_id,
+                )
+                receipt = writer.append(rec)
+                validate_persistence_receipt(receipt, expected_record_id=rec.record_id or None)
+            except Exception:
+                pass
+        with self._lock:
+            rep = {
+                "run_id": run_id,
+                "accepted": False,
+                "outcome": "FAILED",
+                "reason": f"{report_prefix}: {safe_reason}",
+                "processed": 0,
+                "executed": 0,
+                "held": 0,
+                "terminal_outcome": "infrastructure_error",
+            }
+            if error_code:
+                rep["error_code"] = error_code
+            self._reports[run_id] = rep
+        raise AdapterError(
+            "validation_error",
+            f"{report_prefix}: {safe_reason}",
+            error_code=error_code,
+        )
 
     def _execute_run(self, run_id, input_text, mode_value,
                      retrieval_mode="lexical", staging_language="en",
@@ -1670,51 +1854,6 @@ class Launcher:
             UnsupportedStrategyError,
         )
 
-        self._sink({
-            "kind": "status",
-            "stage": "retrieval",
-            "operation": "retrieval_method_validation",
-            "phase": "started",
-            "run_id": run_id,
-            "message": f"validating retrieval method '{retrieval_mode}' readiness",
-        })
-        try:
-            strategy_defn = RetrievalStrategyRegistry().validate(retrieval_mode)
-            effective_retrieval = strategy_defn.name
-            if effective_retrieval == "semantic":
-                vector_db = (
-                    self.session_destination("vector_db")
-                    or paths.get("vector_db", {}).get("lancedb", "")
-                    or paths.get("vector_db", {}).get("root", "")
-                )
-                if not vector_db:
-                    raise AdapterError(
-                        "validation_error",
-                        "semantic retrieval requested but no vector database selected",
-                    )
-        except Exception as exc:
-            self._sink({
-                "kind": "status",
-                "stage": "retrieval",
-                "operation": "retrieval_method_validation",
-                "phase": "failed",
-                "run_id": run_id,
-                "error_code": "retrieval_readiness_failed",
-                "message": f"retrieval method validation failed: {exc}",
-            })
-            if isinstance(exc, UnsupportedStrategyError):
-                raise AdapterError("validation_error", str(exc))
-            raise
-        self._sink({
-            "kind": "status",
-            "stage": "retrieval",
-            "operation": "retrieval_method_validation",
-            "phase": "completed",
-            "run_id": run_id,
-            "strategy": effective_retrieval,
-            "message": f"retrieval method '{effective_retrieval}' validated and ready",
-        })
-
         # Step 0: Authoritative Pre-Flight Core Validation
         from src.living_authenticity.knowledge.vault.core_validator import (
             validate_and_load_core,
@@ -1732,11 +1871,13 @@ class Launcher:
             "run_id": run_id,
             "message": f"validating authoritative Core (mode={mode_value})",
         })
+        core_pipe = EvidenceFirstPipeline(stage_observer=None)
         validated_core = validate_and_load_core(
             mode_value=mode_value,
             paths=paths,
             vault_root=vault_dest,
             examples_root=examples_dest,
+            pipeline=core_pipe,
         )
         self._sink({
             "kind": "stage_completed",
@@ -1748,6 +1889,77 @@ class Launcher:
             "core_sha256": validated_core.sha256,
         })
 
+        # Knowledge-language contract (honest). The requested content
+        # languages are recorded on the run, but the pipeline does not
+        # auto-translate generated Audit/Staging content or knowledge units.
+        # Existing records keep their stored source language.
+        self._sink(
+            {
+                "kind": "status",
+                "stage": "localization",
+                "run_id": run_id,
+                "message": (
+                    "requested content languages: "
+                    f"staging={staging_language} "
+                    f"audit={audit_language}; no translation "
+                    "provider is configured, so generated "
+                    "content language is unchanged"
+                ),
+            }
+        )
+
+        custom_pipe = (
+            self._pipeline_factory(self._sink)
+            if self._pipeline_factory is not None
+            else None
+        )
+        ingestion_pipe = (
+            custom_pipe
+            if custom_pipe is not None
+            else EvidenceFirstPipeline(stage_observer=self._sink)
+        )
+        source_label = (
+            f"{input_provenance.source_type}:{input_provenance.input_id}"
+            if input_provenance
+            else "<text-input>"
+        )
+        self._sink(
+            {
+                "kind": "stage_started",
+                "stage": "ingestion",
+                "run_id": run_id,
+                "message": "ingesting and extracting knowledge units",
+            }
+        )
+        source_type = (
+            getattr(input_provenance, "source_type", "")
+            if input_provenance
+            else "chat_input"
+        )
+        kind = (
+            source_type if source_type in ("chat_input", "text") else "chat_input"
+        )
+        if hasattr(ingestion_pipe, "ingestion"):
+            ingestion_pipe.ingestion.phased = True
+        ingestion = ingestion_pipe.ingestion.ingest_text(
+            input_text,
+            source=source_label,
+            kind=kind,
+            observer=self._sink,
+            input_provenance=input_provenance,
+            phased=True,
+        )
+        self._sink(
+            {
+                "kind": "stage_completed",
+                "stage": "ingestion",
+                "run_id": run_id,
+                "message": (
+                    f"ingestion completed ({len(ingestion.knowledge_units)} unit(s) extracted)"
+                ),
+            }
+        )
+
         vector_components = None
         vector_service = None
         vector_retriever = None
@@ -1756,6 +1968,48 @@ class Launcher:
         got = 0
         sync_requested = False
         sync_decision = None
+        snapshot_stale = False
+        index_fresh = True
+        snapshot_verified = True
+        sync_authorized = False
+
+        self._sink({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "retrieval_method_validation",
+            "phase": "started",
+            "run_id": run_id,
+            "message": f"validating retrieval method '{retrieval_mode}' readiness",
+        })
+        retrieval_val_emitted_failed = False
+        try:
+            strategy_defn = RetrievalStrategyRegistry().validate(retrieval_mode)
+            effective_retrieval = strategy_defn.name
+            if effective_retrieval == "semantic":
+                vector_db = (
+                    self.session_destination("vector_db")
+                    or paths.get("vector_db", {}).get("lancedb", "")
+                    or paths.get("vector_db", {}).get("root", "")
+                )
+                if not vector_db:
+                    raise AdapterError(
+                        "validation_error",
+                        "semantic retrieval requested but no vector database selected",
+                    )
+        except Exception as exc:
+            retrieval_val_emitted_failed = True
+            self._sink({
+                "kind": "status",
+                "stage": "retrieval",
+                "operation": "retrieval_method_validation",
+                "phase": "failed",
+                "run_id": run_id,
+                "error_code": "retrieval_readiness_failed",
+                "message": f"retrieval method validation failed: {exc}",
+            })
+            if isinstance(exc, UnsupportedStrategyError):
+                raise AdapterError("validation_error", str(exc))
+            raise
 
         if effective_retrieval == "semantic":
             from src.living_authenticity.knowledge.integration import (
@@ -1787,15 +2041,22 @@ class Launcher:
             )
             eligible, reason, _check = _vector.check_vector_store_eligible(
                 vector_db,
-                _vector.resolve_production_vector_db(paths),
+                _vector.resolve_production_vector_db(paths) if mode_value == "examples" else "",
                 vault_root=vault_dest,
                 audit_root=audit_dest,
                 staging_root=staging_dest,
+                allow_test_output=self._is_test_mode,
             )
             if not eligible:
+                err_c = (
+                    "snapshot_integrity_failure"
+                    if any(tok in reason.lower() for tok in ("symlink", "junction", "outside"))
+                    else ""
+                )
                 raise AdapterError(
                     "validation_error",
                     f"semantic retrieval requested but vector database is not eligible: {reason}",
+                    error_code=err_c,
                 )
             if mode_value == "personal_vault" and not vault_dest:
                 raise AdapterError(
@@ -1803,26 +2064,72 @@ class Launcher:
                     "semantic retrieval in Vault mode requires a configured Vault",
                 )
 
-            if vault_dest:
+            vdb_boundary = None
+            if mode_value == "personal_vault" and vault_dest:
                 from src.living_authenticity.knowledge.vault.identity import (
                     compute_vault_id,
                     resolve_vault_index_dir,
                 )
-                active_vault_id = compute_vault_id(vault_dest)
-                target_vector_db = str(resolve_vault_index_dir(vector_db, vault_dest))
+                from src.living_authenticity.security.path_boundary import (
+                    PathBoundary as _PathBoundary,
+                    PathOutsideBoundaryError as _PathOutsideBoundaryError,
+                    PathSymlinkError as _PathSymlinkError,
+                    validate_no_symlink_path as _validate_no_symlink_path,
+                )
+                try:
+                    v_canonical = _validate_no_symlink_path(
+                        vault_dest,
+                        must_exist=True,
+                        must_be_dir=True,
+                    )
+                    vdb_canonical = _validate_no_symlink_path(
+                        vector_db,
+                        must_exist=False,
+                        must_be_dir=True,
+                    )
+                    active_vault_id = compute_vault_id(str(v_canonical))
+                    target_dir_path = resolve_vault_index_dir(
+                        str(vdb_canonical), str(v_canonical)
+                    )
+                    vdb_boundary = _PathBoundary(str(vdb_canonical))
+                    vdb_boundary.validate_no_symlink(
+                        target_dir_path,
+                        must_exist=False,
+                        must_be_dir=True,
+                        check_children=True,
+                    )
+                    target_vector_db = str(target_dir_path)
+                except (_PathSymlinkError, _PathOutsideBoundaryError, ValueError) as exc:
+                    raise AdapterError(
+                        "validation_error",
+                        f"semantic retrieval path security check failed: {exc}",
+                        error_code="snapshot_integrity_failure",
+                    ) from exc
 
-                # Check Vault / index freshness and handle explicit sync approval
-                if (
-                    self._vault_sync_session.is_authorized
-                    and self._vault_sync_session.vault_root == str(Path(vault_dest).resolve())
-                ):
+                session_inst = self._vault_sync_session_instance
+                session_active = (
+                    session_inst is not None
+                    and session_inst is not _UNSET_SYNC_SESSION
+                    and session_inst.is_authorized
+                    and session_inst.vault_root == str(v_canonical)
+                )
+                if session_active:
+                    sync_authorized = True
                     try:
                         changes = self._vault_sync_session.check_changes()
                     except Exception as exc:
                         raise AdapterError(
                             "validation_error",
                             f"Vault vector index freshness check failed: {exc}",
+                            error_code=str(getattr(exc, "error_code", "") or "index_corrupted_or_unreadable"),
                         ) from exc
+
+                    if not changes.get("core_valid", True):
+                        raise AdapterError(
+                            "validation_error",
+                            str(changes.get("core_error") or "Authoritative Core validation failed during sync check"),
+                            error_code=str(changes.get("core_error_category") or "core_identity_unverified"),
+                        )
 
                     if changes.get("stale", False):
                         sync_requested = True
@@ -1891,143 +2198,96 @@ class Launcher:
                                 try:
                                     reconcile_res = self._vault_sync_session.reconcile(ticket=pending.ticket)
                                 except Exception as exc:
-                                    from src.living_authenticity.security.diagnostic import (
-                                        safe_exception_diagnostic,
+                                    self._persist_sync_error_audit(
+                                        paths=paths,
+                                        run_id=run_id,
+                                        mode_value=mode_value,
+                                        active_vault_id=active_vault_id,
+                                        raw_error=exc,
+                                        report_prefix="Vault vector index reconciliation failed",
+                                        error_code=str(getattr(exc, "error_code", "") or "index_corrupted_or_unreadable"),
+                                        resumed_from_run_id=resumed_from_run_id,
+                                        resumed_from_record_id=resumed_from_record_id,
                                     )
-                                    safe_reason, safe_errs = safe_exception_diagnostic(
-                                        exc, stage="synchronization", category="operational_error"
-                                    )
-                                    session_audit = self._session_destinations.get("audit", "")
-                                    auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
-                                    if not auth_audit:
-                                        auth_audit = resolve_authorized_audit_root(paths)
-                                    if auth_audit and Path(auth_audit).is_dir():
-                                        from src.living_authenticity.knowledge.governance.audit import AuditWriter
-                                        from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
-                                        writer = AuditWriter(auth_audit)
-                                        rec = AuditRecord(
-                                            run_id=run_id,
-                                            operating_mode=mode_value,
-                                            vault_id=active_vault_id,
-                                            terminal_outcome="infrastructure_error",
-                                            validation_result="FAILED",
-                                            stop_reason=safe_reason,
-                                            errors=safe_errs,
-                                            resumed_from_run_id=resumed_from_run_id,
-                                            resumed_from_record_id=resumed_from_record_id,
-                                        )
-                                        writer.append(rec)
-                                    with self._lock:
-                                        self._reports[run_id] = {
-                                            "run_id": run_id,
-                                            "accepted": False,
-                                            "outcome": "FAILED",
-                                            "reason": f"Vault vector index reconciliation failed: {safe_reason}",
-                                            "processed": 0,
-                                            "executed": 0,
-                                            "held": 0,
-                                            "terminal_outcome": "infrastructure_error",
-                                        }
-                                    raise AdapterError(
-                                        "validation_error",
-                                        f"Vault vector index reconciliation failed: {safe_reason}",
-                                    ) from exc
 
                                 if not reconcile_res.get("fresh", False):
-                                    from src.living_authenticity.security.diagnostic import (
-                                        safe_exception_diagnostic,
-                                    )
                                     raw_err = reconcile_res.get("error") or "reconciliation failed to produce a fresh index"
-                                    safe_reason, safe_errs = safe_exception_diagnostic(
-                                        raw_err, stage="synchronization", category="operational_error"
-                                    )
-                                    session_audit = self._session_destinations.get("audit", "")
-                                    auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
-                                    if not auth_audit:
-                                        auth_audit = resolve_authorized_audit_root(paths)
-                                    if auth_audit and Path(auth_audit).is_dir():
-                                        from src.living_authenticity.knowledge.governance.audit import AuditWriter
-                                        from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
-                                        writer = AuditWriter(auth_audit)
-                                        rec = AuditRecord(
-                                            run_id=run_id,
-                                            operating_mode=mode_value,
-                                            vault_id=active_vault_id,
-                                            terminal_outcome="infrastructure_error",
-                                            validation_result="FAILED",
-                                            stop_reason=safe_reason,
-                                            errors=safe_errs,
-                                            resumed_from_run_id=resumed_from_run_id,
-                                            resumed_from_record_id=resumed_from_record_id,
-                                        )
-                                        writer.append(rec)
-                                    with self._lock:
-                                        self._reports[run_id] = {
-                                            "run_id": run_id,
-                                            "accepted": False,
-                                            "outcome": "FAILED",
-                                            "reason": f"Vault vector index is not fresh: {safe_reason}",
-                                            "processed": 0,
-                                            "executed": 0,
-                                            "held": 0,
-                                            "terminal_outcome": "infrastructure_error",
-                                        }
-                                    raise AdapterError(
-                                        "validation_error",
-                                        f"Vault vector index is not fresh: {safe_reason}",
+                                    self._persist_sync_error_audit(
+                                        paths=paths,
+                                        run_id=run_id,
+                                        mode_value=mode_value,
+                                        active_vault_id=active_vault_id,
+                                        raw_error=raw_err,
+                                        report_prefix="Vault vector index is not fresh",
+                                        error_code=str(reconcile_res.get("error_code", "") or "snapshot_stale"),
+                                        resumed_from_run_id=resumed_from_run_id,
+                                        resumed_from_record_id=resumed_from_record_id,
                                     )
 
+                                snapshot_stale = False
+                                index_fresh = True
+                                snapshot_verified = True
                                 if self._cancelled(run_id):
                                     decision = "cancelled"
 
                         if decision == "reject":
+                            # G.2: Permit strictly read-only Snapshot Fallback ONLY on ordinary-note staleness
+                            # after Core and snapshot baseline verification pass; fail closed on Core/integrity errors.
+                            from src.living_authenticity.knowledge.vault.sync import (
+                                verify_snapshot_fallback_eligibility,
+                            )
+                            fallback = verify_snapshot_fallback_eligibility(
+                                vault_dest,
+                                vector_db,
+                                validated_core=validated_core,
+                                pipeline=core_pipe,
+                            )
+                            if (
+                                changes.get("core_changed", False)
+                                or not changes.get("core_valid", True)
+                                or not fallback.get("usable", False)
+                            ):
+                                fail_code = str(
+                                    fallback.get("error_code")
+                                    or ("core_hash_mismatch" if changes.get("core_changed") else "snapshot_integrity_failure")
+                                )
+                                fail_reason = str(
+                                    fallback.get("reason")
+                                    or changes.get("core_error")
+                                    or "Core or snapshot verification failed when index synchronization was rejected"
+                                )
+                                self._persist_sync_error_audit(
+                                    paths=paths,
+                                    run_id=run_id,
+                                    mode_value=mode_value,
+                                    active_vault_id=active_vault_id,
+                                    raw_error=fail_reason,
+                                    report_prefix="Vault snapshot fallback rejected (fail closed)",
+                                    error_code=fail_code,
+                                    resumed_from_run_id=resumed_from_run_id,
+                                    resumed_from_record_id=resumed_from_record_id,
+                                )
+
+                            snapshot_stale = True
+                            index_fresh = False
+                            snapshot_verified = True
                             self._sink({
-                                "kind": "stopped",
+                                "kind": "status",
                                 "stage": "synchronization",
                                 "run_id": run_id,
                                 "vault_id": active_vault_id,
-                                "terminal_outcome": "sync_rejected_by_user",
-                                "outcome": "STOPPED",
-                                "reason": "Vault synchronization rejected by human operator",
-                                "message": "User rejected persistent index update; run stopped safely.",
-                                "metadata": {"fresh": False, "status": "stale"},
+                                "snapshot_stale": True,
+                                "index_fresh": False,
+                                "snapshot_verified": True,
+                                "snapshot_fallback": True,
+                                "sync_authorized": True,
+                                "sync_decision": "reject",
+                                "terminal_outcome": "sync_rejected_snapshot_fallback",
+                                "message": (
+                                    "User rejected persistent index update; proceeding with strictly read-only "
+                                    "Snapshot Fallback against the verified prior snapshot (snapshot_stale=true)."
+                                ),
                             })
-                            session_audit = self._session_destinations.get("audit", "")
-                            auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
-                            if not auth_audit:
-                                auth_audit = resolve_authorized_audit_root(paths)
-                            if auth_audit and Path(auth_audit).is_dir():
-                                from src.living_authenticity.knowledge.governance.audit import AuditWriter
-                                from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
-                                writer = AuditWriter(auth_audit)
-                                rec = AuditRecord(
-                                    run_id=run_id,
-                                    operating_mode=mode_value,
-                                    vault_id=active_vault_id,
-                                    terminal_outcome="sync_rejected_by_user",
-                                    validation_result="STOPPED",
-                                    stop_reason="Vault synchronization rejected by human operator",
-                                    resumed_from_run_id=resumed_from_run_id,
-                                )
-                                writer.append(rec)
-                            with self._lock:
-                                self._reports[run_id] = {
-                                    "run_id": run_id,
-                                    "accepted": False,
-                                    "outcome": "STOPPED",
-                                    "reason": "Vault synchronization rejected by human operator",
-                                    "processed": 0,
-                                    "executed": 0,
-                                    "held": 0,
-                                    "terminal_outcome": "sync_rejected_by_user",
-                                }
-                            return {
-                                "run_id": run_id,
-                                "accepted": False,
-                                "outcome": "STOPPED",
-                                "terminal_outcome": "sync_rejected_by_user",
-                                "reason": "Vault synchronization rejected by human operator",
-                            }
 
                         elif decision == "cancelled":
                             self._sink({
@@ -2075,81 +2335,201 @@ class Launcher:
                                 "terminal_outcome": "stopped_by_user",
                                 "reason": "run cancelled by user request",
                             }
+                else:
+                    # I.2: Post-restart / unauthorized sync session read-only verification
+                    sync_authorized = False
+                    from src.living_authenticity.knowledge.vault.sync import (
+                        inspect_vault_index_drift,
+                    )
+                    drift = inspect_vault_index_drift(
+                        vault_dest,
+                        vector_db,
+                        validated_core=validated_core,
+                        pipeline=core_pipe,
+                    )
+                    if drift.get("usable", False):
+                        snapshot_stale = False
+                        index_fresh = True
+                        snapshot_verified = True
+                        self._sink({
+                            "kind": "status",
+                            "stage": "synchronization",
+                            "run_id": run_id,
+                            "vault_id": active_vault_id,
+                            "snapshot_stale": False,
+                            "index_fresh": True,
+                            "snapshot_verified": True,
+                            "sync_authorized": False,
+                            "message": (
+                                f"Post-restart read-only snapshot verified for {active_vault_id} "
+                                "(zero drift; sync authorization not held, no writes permitted)."
+                            ),
+                        })
+                    elif drift.get("empty", False):
+                        raise AdapterError(
+                            "validation_error",
+                            f"semantic retrieval requested but dedicated Vault index for {active_vault_id} holds 0 vectors. Please synchronize the Vault first.",
+                            error_code="core_missing",
+                        )
+                    else:
+                        raise AdapterError(
+                            "validation_error",
+                            str(drift.get("reason") or "Vault vector snapshot verification failed"),
+                            error_code=str(drift.get("error_code") or "snapshot_integrity_failure"),
+                        )
             else:
                 target_vector_db = vector_db
                 active_vault_id = ""
+
+            with self._lock:
+                self._vault_sync_run_info[run_id] = {
+                    "requested": sync_requested,
+                    "decision": sync_decision,
+                    "index_fresh": index_fresh,
+                    "snapshot_stale": snapshot_stale,
+                    "snapshot_verified": snapshot_verified,
+                    "sync_authorized": sync_authorized,
+                }
 
             model_path = (
                 self.session_destination("embedding_model")
                 or paths.get("models", {}).get("bge_m3", "")
                 or paths.get("models", {}).get("root", "")
             )
-            if self._embedder is not None:
-                service = self._embedder
-                from src.living_authenticity.database.lancedb_manager import LanceDBManager
-                from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
-                    LanceDBVectorRetriever,
-                )
-                store = LanceDBManager(target_vector_db)
-                store.create_knowledge_vector_table()
-                retriever = LanceDBVectorRetriever(
-                    embedding_service=service,
-                    db_manager=store,
-                    vault_id=active_vault_id,
-                    validated_core_hash=validated_core.sha256 if validated_core is not None else "",
-                    validated_core=validated_core,
-                )
-            else:
-                if not model_path:
-                    raise AdapterError(
-                        "validation_error",
-                        "semantic retrieval requested but no embedding model selected",
-                    )
-                try:
-                    service, store, retriever = _vector.build_vector_components(
-                        target_vector_db, model_path=model_path, vault_id=active_vault_id
-                    )
-                    if hasattr(retriever, "set_validated_core_hash") and validated_core is not None:
-                        retriever.set_validated_core_hash(validated_core.sha256)
-                except Exception as exc:
-                    raise AdapterError(
-                        "validation_error",
-                        f"semantic retrieval requested but embedding model could not load ({type(exc).__name__}: {exc})",
-                    )
             try:
-                from src.living_authenticity.database import schema as _schema
-
-                expected = int(getattr(_schema, "VECTOR_DIMENSION", 0))
-            except Exception:
-                expected = 0
-            got = int(getattr(service, "dimension", 0))
-            if expected and got and expected != got:
-                raise AdapterError(
-                    "validation_error",
-                    f"semantic retrieval requested but embedding dimension {got} mismatches schema {expected}",
+                from src.living_authenticity.security.path_boundary import (
+                    PathOutsideBoundaryError as _PathOutsideBoundaryError,
+                    PathSymlinkError as _PathSymlinkError,
+                    validate_no_symlink_path as _validate_no_symlink_path,
                 )
-
-            if mode_value == "personal_vault" and vault_dest:
-                rows = store.show_all()
-                if not rows:
+                try:
+                    validated_target_db = _validate_no_symlink_path(
+                        target_vector_db,
+                        must_exist=(mode_value == "personal_vault"),
+                        must_be_dir=True,
+                        boundary=vdb_boundary,
+                        check_children=True,
+                    )
+                except (_PathSymlinkError, _PathOutsideBoundaryError) as exc:
                     raise AdapterError(
                         "validation_error",
-                        f"semantic retrieval requested but dedicated Vault index for {active_vault_id} holds 0 vectors. Please synchronize the Vault first.",
+                        f"semantic retrieval requested but vector database path validation failed: {exc}",
+                        error_code="snapshot_integrity_failure",
+                    ) from exc
+
+                if self._embedder is not None:
+                    service = self._embedder
+                    from src.living_authenticity.database.lancedb_manager import LanceDBManager
+                    from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
+                        LanceDBVectorRetriever,
                     )
+                    store = LanceDBManager(str(validated_target_db))
+                    if mode_value != "personal_vault":
+                        store.create_knowledge_vector_table()
+                    retriever = LanceDBVectorRetriever(
+                        embedding_service=service,
+                        db_manager=store,
+                        vault_id=active_vault_id,
+                        validated_core_hash=validated_core.sha256 if validated_core is not None else "",
+                        validated_core=validated_core,
+                        raise_on_integrity_error=True,
+                        snapshot_stale=snapshot_stale,
+                        index_fresh=index_fresh,
+                        snapshot_verified=snapshot_verified,
+                    )
+                else:
+                    if not model_path:
+                        raise AdapterError(
+                            "validation_error",
+                            "semantic retrieval requested but no embedding model selected",
+                        )
+                    try:
+                        service, store, retriever = _vector.build_vector_components(
+                            str(validated_target_db),
+                            model_path=model_path,
+                            vault_id=active_vault_id,
+                            validated_core_hash=validated_core.sha256 if validated_core is not None else "",
+                            validated_core=validated_core,
+                            raise_on_integrity_error=True,
+                            snapshot_stale=snapshot_stale,
+                            index_fresh=index_fresh,
+                            snapshot_verified=snapshot_verified,
+                            read_only=(mode_value == "personal_vault"),
+                        )
+                    except AdapterError:
+                        raise
+                    except (_PathSymlinkError, _PathOutsideBoundaryError) as exc:
+                        raise AdapterError(
+                            "validation_error",
+                            f"semantic retrieval requested but vector database path validation failed: {exc}",
+                            error_code="snapshot_integrity_failure",
+                        ) from exc
+                    except Exception as exc:
+                        raise AdapterError(
+                            "validation_error",
+                            f"semantic retrieval requested but embedding model could not load ({type(exc).__name__}: {exc})",
+                            error_code=str(getattr(exc, "error_code", "") or "index_corrupted_or_unreadable"),
+                        )
+                try:
+                    from src.living_authenticity.database import schema as _schema
+
+                    expected = int(getattr(_schema, "VECTOR_DIMENSION", 0))
+                except Exception:
+                    expected = 0
+                got = int(getattr(service, "dimension", 0))
+                if expected and got and expected != got:
+                    raise AdapterError(
+                        "validation_error",
+                        f"semantic retrieval requested but embedding dimension {got} mismatches schema {expected}",
+                    )
+
+                if mode_value == "personal_vault" and vault_dest:
+                    rows = store.show_all()
+                    if not rows:
+                        raise AdapterError(
+                            "validation_error",
+                            f"semantic retrieval requested but dedicated Vault index for {active_vault_id} holds 0 vectors. Please synchronize the Vault first.",
+                            error_code="core_missing",
+                        )
+            except Exception as exc:
+                if not retrieval_val_emitted_failed:
+                    retrieval_val_emitted_failed = True
+                    self._sink({
+                        "kind": "status",
+                        "stage": "retrieval",
+                        "operation": "retrieval_method_validation",
+                        "phase": "failed",
+                        "run_id": run_id,
+                        "error_code": str(getattr(exc, "error_code", "") or "retrieval_readiness_failed"),
+                        "message": f"retrieval method validation failed: {exc}",
+                    })
+                raise
 
             vector_service = service
             vector_retriever = retriever
             vector_components = (service, retriever)
 
-        if self._pipeline_factory is not None:
-            pipe = self._pipeline_factory(self._sink)
+        self._sink({
+            "kind": "status",
+            "stage": "retrieval",
+            "operation": "retrieval_method_validation",
+            "phase": "completed",
+            "run_id": run_id,
+            "strategy": effective_retrieval,
+            "message": f"retrieval method '{effective_retrieval}' validated and ready",
+        })
+
+        if custom_pipe is not None:
+            pipe = custom_pipe
+            if vector_components is not None and hasattr(pipe, "retriever"):
+                pipe.retriever = vector_components[1]
         elif vector_components is not None:
             _service, _retriever = vector_components
             pipe = EvidenceFirstPipeline(
                 stage_observer=self._sink, retriever=_retriever
             )
         else:
-            pipe = EvidenceFirstPipeline(stage_observer=self._sink)
+            pipe = ingestion_pipe
 
         if validated_core is not None and hasattr(pipe, "set_validated_core"):
             pipe.set_validated_core(validated_core)
@@ -2157,7 +2537,7 @@ class Launcher:
         if hasattr(pipe, "retriever") and hasattr(pipe.retriever, "retrieve"):
             _orig_retrieve = pipe.retriever.retrieve
 
-            def _attributed_retrieve(query, corpus, **kwargs):
+            def _attributed_retrieve(query, corpus=(), **kwargs):
                 qid = getattr(query, "id", "")
                 sink_obs = kwargs.get("observer") or getattr(pipe.retriever, "_observer", None) or self._sink
 
@@ -2174,7 +2554,7 @@ class Launcher:
                 kwargs["observer"] = _unit_obs
                 return _orig_retrieve(query, corpus, **kwargs)
 
-            pipe.retriever.retrieve = _attributed_retrieve
+            setattr(pipe.retriever, "retrieve", _attributed_retrieve)
 
         if effective_retrieval == "semantic":
             self._sink(
@@ -2182,6 +2562,10 @@ class Launcher:
                     "kind": "status",
                     "stage": "retrieval",
                     "run_id": run_id,
+                    "snapshot_stale": snapshot_stale,
+                    "index_fresh": index_fresh,
+                    "snapshot_verified": snapshot_verified,
+                    "sync_authorized": sync_authorized,
                     "message": (
                         "retrieval strategy: semantic "
                         "(isolated vector similarity with temporary embedding cache)"
@@ -2201,66 +2585,9 @@ class Launcher:
                 }
             )
 
-        # Knowledge-language contract (honest). The requested content
-        # languages are recorded on the run, but the pipeline has no
-        # translation provider, so generated Audit/Staging content is NOT
-        # rewritten or translated. Existing records keep their stored
-        # language. This never alters authorization or source meaning.
-        self._sink(
-            {
-                "kind": "status",
-                "stage": "localization",
-                "run_id": run_id,
-                "message": (
-                    "requested content languages: "
-                    f"staging={staging_language} "
-                    f"audit={audit_language}; no translation "
-                    "provider is configured, so generated "
-                    "content language is unchanged"
-                ),
-            }
-        )
-        source_label = (
-            f"{input_provenance.source_type}:{input_provenance.input_id}"
-            if input_provenance
-            else "<text-input>"
-        )
-        self._sink(
-            {
-                "kind": "stage_started",
-                "stage": "ingestion",
-                "run_id": run_id,
-                "message": "ingesting and extracting knowledge units",
-            }
-        )
-        source_type = (
-            getattr(input_provenance, "source_type", "")
-            if input_provenance
-            else "chat_input"
-        )
-        kind = (
-            source_type if source_type in ("chat_input", "text") else "chat_input"
-        )
-        if hasattr(pipe, "ingestion"):
-            pipe.ingestion.phased = True
-        ingestion = pipe.ingestion.ingest_text(
-            input_text,
-            source=source_label,
-            kind=kind,
-            observer=self._sink,
-            input_provenance=input_provenance,
-            phased=True,
-        )
-        self._sink(
-            {
-                "kind": "stage_completed",
-                "stage": "ingestion",
-                "run_id": run_id,
-                "message": (
-                    f"ingestion completed ({len(ingestion.knowledge_units)} unit(s) extracted)"
-                ),
-            }
-        )
+        # Knowledge-language contract (honest): source knowledge units
+        # are already ingested above in their original source language;
+        # no auto-translation occurs here.
 
         if effective_retrieval == "semantic":
             from src.living_authenticity.knowledge.analysis.retrieval.cache import (
@@ -2377,12 +2704,16 @@ class Launcher:
                 resumed_from_record_id=resumed_from_record_id,
                 recoverable_errors=1 if bool(resumed_from_run_id) else 0,
                 validated_core=validated_core,
+                emit_run_started=False,
             )
             with self._lock:
                 self._vault_sync_run_info[run_id] = {
                     "requested": sync_requested,
                     "decision": sync_decision,
-                    "index_fresh": self._vault_sync_session.is_fresh if self._vault_sync_session.is_authorized else False,
+                    "index_fresh": index_fresh,
+                    "snapshot_stale": snapshot_stale,
+                    "snapshot_verified": snapshot_verified,
+                    "sync_authorized": sync_authorized,
                 }
             return report
         finally:
@@ -2675,6 +3006,15 @@ class Launcher:
                         "narrative": str(record.get("narrative", "")),
                         "narrative_language": str(record.get("narrative_language", "")),
                         "emergency": bool(is_emergency or record.get("emergency", False)),
+                        "input_hash": str(record.get("input_hash", "")),
+                        "input_hash_source": str(record.get("input_hash_source", "")),
+                        "evidence_hash": str(record.get("evidence_hash", "")),
+                        "prompt_sha256": str(record.get("prompt_sha256", "")),
+                        "llm_provider": str(record.get("llm_provider", "")),
+                        "llm_model": str(record.get("llm_model", "")),
+                        "retrieval_strategy": str(record.get("retrieval_strategy", "")),
+                        "vault_id": str(record.get("vault_id", "")),
+                        "provenance": list(record.get("provenance", ())) if isinstance(record.get("provenance"), (list, tuple)) else [],
                     })
         except OSError:
             return items
@@ -2712,7 +3052,13 @@ class Launcher:
             auth_ctx = authorized_test_mode(authorizer)
 
         with auth_ctx:
-            result = validate_purpose(canonical, path, self.paths(), allow_test_output=self._is_test_mode)
+            result = validate_purpose(
+                canonical,
+                path,
+                self.paths(),
+                allow_test_output=self._is_test_mode,
+                source_mode=self._active_source_mode,
+            )
         if (result[0] == STATUS_CONFIGURED
                 and isinstance(path, str) and path.strip()):
             clean_path = path.strip()
@@ -2721,8 +3067,14 @@ class Launcher:
                 self._session_destinations[canonical] = clean_path
                 if canonical == "vault":
                     self._active_source_mode = "personal_vault"
-                    if prev_vault and prev_vault != clean_path and self._vault_sync_session is not None:
-                        self._vault_sync_session.revoke()
+                    session_inst = self._vault_sync_session_instance
+                    if (
+                        prev_vault
+                        and prev_vault != clean_path
+                        and session_inst is not None
+                        and session_inst is not _UNSET_SYNC_SESSION
+                    ):
+                        session_inst.revoke()
             try:
                 from Config.settings import save_paths_local
                 mapping = {}
@@ -2786,14 +3138,23 @@ class Launcher:
                 }
 
         llm_cfg = self.llm_config()
-        provider = llm_cfg.get("provider", "local") if isinstance(llm_cfg, dict) else "local"
+        raw_sub = llm_cfg.get("llm") if isinstance(llm_cfg, dict) else None
+        llm_section: dict[str, Any] = (
+            raw_sub
+            if isinstance(raw_sub, dict)
+            else (llm_cfg if isinstance(llm_cfg, dict) else {})
+        )
+        provider = str(llm_section.get("provider", "local") or "local")
         model_name = ""
         endpoint = ""
-        if isinstance(llm_cfg, dict):
-            provider_cfg = llm_cfg.get(provider, {})
-            if isinstance(provider_cfg, dict):
-                model_name = provider_cfg.get("model", "")
-                endpoint = provider_cfg.get("endpoint", "")
+        provider_cfg = llm_section.get(provider, {})
+        if isinstance(provider_cfg, dict):
+            model_name = str(provider_cfg.get("model", "") or "")
+            endpoint = str(provider_cfg.get("endpoint", "") or "")
+        if not model_name:
+            model_name = str(llm_section.get("model", "") or "")
+        if not endpoint:
+            endpoint = str(llm_section.get("endpoint", "") or "")
 
         return {
             "app": APP_NAME,
@@ -2885,15 +3246,22 @@ class Launcher:
         source_kind: str = "dynamic_text",
         source_id: str = "",
     ) -> dict:
-        """Translate text between en and fa using LLM or deterministic fallback."""
+        """Translate text between en and fa using local LLM or deterministic fallback."""
         import dataclasses
+        from types import SimpleNamespace
         from src.living_authenticity.localization.config import normalize_language
         from src.living_authenticity.localization.present import (
             build_translation_record,
             TranslationStatus,
         )
-
         from src.living_authenticity.localization.bidi_core import contains_persian
+
+        MAX_TRANSLATE_CHARS = 16_000
+        if isinstance(text, str) and len(text) > MAX_TRANSLATE_CHARS:
+            raise AdapterError(
+                "validation_error",
+                f"text exceeds maximum translation length ({MAX_TRANSLATE_CHARS} characters)",
+            )
 
         effective_target = normalize_language(
             target_lang if target_lang in LANGUAGE_MODES else ("en" if self._app_language == "fa" else "fa")
@@ -2943,25 +3311,35 @@ class Launcher:
 
         translated = ""
         translator_name = ""
+        translation_succeeded = False
+        cloud_privacy_blocked = False
         try:
             llm_cfg = self.llm_config()
             from src.living_authenticity.llm.registry import build_provider
             provider = build_provider(llm_cfg)
-            prompt = (
-                f"You are a professional translator. Translate the following text into "
-                f"{'Persian (Farsi)' if effective_target == 'fa' else 'English'}.\n"
-                f"Provide ONLY the translation, without explanation or introductory text:\n\n"
-                f"{text}"
-            )
-            resp_text = provider.complete(prompt)
-            if resp_text:
-                translated = resp_text.strip()
-                p_name = getattr(provider, "name", "llm-provider")
-                translator_name = f"llm-{p_name}"
+            if getattr(provider, "requires_privacy_confirmation", False):
+                # G.7: Fail closed for non-local providers requiring privacy confirmation
+                cloud_privacy_blocked = True
+                translator_name = "cloud-privacy-blocked"
+            else:
+                prompt = (
+                    f"You are a professional translator. Translate the following text into "
+                    f"{'Persian (Farsi)' if effective_target == 'fa' else 'English'}.\n"
+                    f"Provide ONLY the translation, without explanation or introductory text:\n\n"
+                    f"{text}"
+                )
+                complete_fn = getattr(provider, "complete_text", None) or provider.complete
+                resp_text = complete_fn(prompt)
+                if isinstance(resp_text, str) and resp_text.strip():
+                    translated = resp_text.strip()
+                    p_name = getattr(provider, "name", "llm-provider")
+                    translator_name = f"llm-{p_name}"
+                    translation_succeeded = True
         except Exception:
             translated = ""
+            translation_succeeded = False
 
-        if not translated:
+        if not translation_succeeded and not cloud_privacy_blocked:
             translations_en_to_fa = {
                 "Summary Of Recent Audits": "خلاصه بررسی‌های اخیر",
                 "Summary Of Recent Staging": "خلاصه یادداشت‌های اخیر آماده‌سازی",
@@ -2991,21 +3369,64 @@ class Launcher:
                 if matched:
                     translated = matched
                     translator_name = "static-dictionary-v1"
-                else:
-                    translated = f"«{text.strip()}» (ترجمه خودکار در دسترس نیست — مدل زبانی متصل نیست)"
-                    translator_name = "offline-fallback"
+                    translation_succeeded = True
             else:
                 matched = translations_fa_to_en.get(text.strip())
                 if matched:
                     translated = matched
                     translator_name = "static-dictionary-v1"
+                    translation_succeeded = True
+
+            if not translation_succeeded and kind == "audit_narrative" and src_id:
+                try:
+                    from src.living_authenticity.knowledge.integration.guard import (
+                        resolve_authorized_audit_root,
+                    )
+                    from src.living_authenticity.knowledge.governance.audit.narrative import (
+                        build_narrative_translation_record,
+                    )
+                    audit_base = self.session_destination("audit") or resolve_authorized_audit_root(self.paths())
+                    if audit_base and Path(audit_base).is_dir():
+                        matched_rec = None
+                        for sub in ("passed", "failed", "errors"):
+                            log_f = Path(audit_base) / sub / "audit.jsonl"
+                            if not log_f.is_file():
+                                continue
+                            for raw_line in log_f.read_text(encoding="utf-8").splitlines():
+                                sline = raw_line.strip()
+                                if not sline:
+                                    continue
+                                try:
+                                    parsed = json.loads(sline)
+                                except ValueError:
+                                    continue
+                                if isinstance(parsed, dict) and parsed.get("record_id") == src_id:
+                                    matched_rec = parsed
+                                    break
+                            if matched_rec is not None:
+                                break
+                        if matched_rec is not None:
+                            nav_rec = build_narrative_translation_record(
+                                SimpleNamespace(**matched_rec),
+                                target_language=effective_target,
+                            )
+                            if nav_rec.status == TranslationStatus.CURRENT and nav_rec.translated_text.strip():
+                                translated = nav_rec.translated_text
+                                translator_name = nav_rec.translator
+                                translation_succeeded = True
+                except Exception:
+                    pass
+
+            if not translation_succeeded:
+                if effective_target == "fa":
+                    translated = f"«{text.strip()}» (ترجمه خودکار در دسترس نیست — مدل زبانی متصل نیست)"
                 else:
                     translated = f"{text.strip()} (translation unavailable — LLM not connected)"
-                    translator_name = "offline-fallback"
+                translator_name = "offline-fallback"
 
         status = (
             TranslationStatus.CURRENT
-            if (translated and "متصل نیست" not in translated and "not connected" not in translated)
+            if translation_succeeded
             else TranslationStatus.UNAVAILABLE
         )
 
@@ -3508,7 +3929,11 @@ class Launcher:
             )
             if report.get("status") not in ("fresh", "stale", "sync_active"):
                 err = report.get("error") or "Initial synchronization failed to produce a fresh index"
-                raise AdapterError("validation_error", f"Vault synchronization authorization failed: {err}")
+                raise AdapterError(
+                    "validation_error",
+                    f"Vault synchronization authorization failed: {err}",
+                    error_code=str(report.get("error_code", "") or ""),
+                )
             return {
                 "indexed": report.get("status") in ("fresh", "stale"),
                 "vault_id": report.get("vault_id", ""),
@@ -3521,7 +3946,11 @@ class Launcher:
         except AdapterError:
             raise
         except Exception as exc:
-            raise AdapterError("validation_error", f"Vault synchronization authorization failed: {exc}")
+            raise AdapterError(
+                "validation_error",
+                f"Vault synchronization authorization failed: {exc}",
+                error_code=str(getattr(exc, "error_code", "") or ""),
+            )
 
     def revoke_vault_sync(self) -> dict:
         """Revoke synchronization authorization for the active Vault."""
@@ -3541,17 +3970,45 @@ class Launcher:
                 try:
                     return self._vault_sync_session.reconcile(ticket=ticket)
                 except Exception as exc:
-                    raise AdapterError("reconcile_error", str(exc)) from exc
+                    raise AdapterError(
+                        "reconcile_error",
+                        str(exc),
+                        error_code=str(getattr(exc, "error_code", "") or ""),
+                    ) from exc
             else:
-                changes = self._vault_sync_session.check_changes()
+                try:
+                    changes = self._vault_sync_session.check_changes()
+                except AdapterError:
+                    raise
+                except Exception as exc:
+                    raise AdapterError(
+                        "reconcile_error",
+                        str(exc),
+                        error_code=str(getattr(exc, "error_code", "") or ""),
+                    ) from exc
                 if changes.get("case_a_eligible"):
                     try:
                         return self._vault_sync_session.reconcile()
+                    except AdapterError:
+                        raise
                     except Exception as exc:
-                        raise AdapterError("reconcile_error", str(exc)) from exc
+                        raise AdapterError(
+                            "reconcile_error",
+                            str(exc),
+                            error_code=str(getattr(exc, "error_code", "") or ""),
+                        ) from exc
                 if changes.get("stale"):
                     raise AdapterError("approval_required", "Vault changes detected; explicit operator approval required")
-                return self._vault_sync_session.reconcile()
+                try:
+                    return self._vault_sync_session.reconcile()
+                except AdapterError:
+                    raise
+                except Exception as exc:
+                    raise AdapterError(
+                        "reconcile_error",
+                        str(exc),
+                        error_code=str(getattr(exc, "error_code", "") or ""),
+                    ) from exc
 
     def check_vault_sync_changes(self) -> dict:
         """Inspect current Vault changes against recorded index manifest without mutating."""
@@ -3563,8 +4020,9 @@ class Launcher:
 
     def close(self) -> None:
         """Shut down background monitor threads cleanly."""
-        if self._vault_sync_session is not None:
-            self._vault_sync_session.close()
+        session_inst = getattr(self, "_vault_sync_session_instance", None)
+        if session_inst is not None and session_inst is not _UNSET_SYNC_SESSION:
+            session_inst.close()
 
     # ---- health ---------------------------------------------------------
 

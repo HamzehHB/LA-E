@@ -433,3 +433,73 @@ def test_retrieval_method_validation_telemetry(tmp_path):
     assert val_events[0]["phase"] == "started"
     assert val_events[1]["phase"] == "failed"
     assert val_events[1]["error_code"] == "retrieval_readiness_failed"
+
+
+def test_examples_semantic_isolation_from_vault_index_and_picker_mode_validation(tmp_path):
+    """Test mode ('examples') + semantic never enters Vault index; picker allows Vault vector_db in personal_vault mode."""
+    from src.living_authenticity.adapter.picker import STATUS_CONFIGURED, STATUS_INVALID, validate_purpose
+    from src.living_authenticity.knowledge.integration import vector as _vector
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    vec_dir = tmp_path / "vdb_examples"
+    LanceDBManager(db_path=str(vec_dir)).create_knowledge_vector_table()
+    model_dir = tmp_path / "bge_m3"
+    model_dir.mkdir()
+
+    # Picker allows user-selected vector_db when source_mode='personal_vault', even when equal to paths.vector_db.lancedb
+    paths = {
+        "obsidian": {"vault": str(vault_dir)},
+        "staging": {"root": str(staging)},
+        "audit": {"root": str(audit)},
+        "vector_db": {"lancedb": str(vec_dir)},
+    }
+    st_pv, _, reason_pv = validate_purpose("vector_db", str(vec_dir), paths, source_mode="personal_vault")
+    assert st_pv == STATUS_CONFIGURED, reason_pv
+    st_ex, _, _ = validate_purpose("vector_db", str(vec_dir), paths, source_mode="examples")
+    assert st_ex == STATUS_INVALID
+
+    # Test Mode ('examples') with semantic does NOT resolve vault_<id> even when obsidian.vault is set
+    embedder = StubEmbedder()
+    isolated_ex_db = tmp_path / "isolated_ex_db"
+    mgr = LanceDBManager(db_path=str(isolated_ex_db))
+    mgr.create_knowledge_vector_table()
+    mgr.store("Example unit.", embedder.embed("Example unit."), {"source": "ex.md"})
+    mgr.save_metadata({"status": "fresh", "indexed_vectors": 1})
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+            "vector_db": {"lancedb": str(vec_dir)},  # configured prod DB
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher._session_destinations["vector_db"] = str(isolated_ex_db)
+    launcher._session_destinations["embedding_model"] = str(model_dir)
+
+    seen_paths = []
+    real_build = _vector.build_vector_components
+
+    def _capture_build(p, **kw):
+        seen_paths.append(p)
+        return real_build(p, embedder=embedder, max_candidates=2)
+
+    _vector.build_vector_components = _capture_build
+    try:
+        launcher._execute_run(
+            run_id="run-ex-sem-isolated",
+            input_text="Substantive synthetic input for examples semantic isolation testing across modes.",
+            mode_value="examples",
+            retrieval_mode="semantic",
+        )
+    finally:
+        _vector.build_vector_components = real_build
+
+    assert seen_paths == [str(isolated_ex_db)]
+    assert "vault_" not in seen_paths[0]

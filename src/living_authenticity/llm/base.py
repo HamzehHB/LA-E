@@ -62,3 +62,7 @@ class LLMProvider(ABC):
     def complete(self, prompt: str) -> str:
         """Return raw model text for ``prompt`` or raise LLMUnavailable."""
         raise NotImplementedError
+
+    def complete_text(self, prompt: str) -> str:
+        """Return plain-text output for ``prompt`` without synthesis JSON schema constraints."""
+        return self.complete(prompt)

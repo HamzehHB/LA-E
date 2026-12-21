@@ -6157,3 +6157,171 @@ def test_p4_sse_replay_framing_preserves_identity_and_stored_events():
         conn2.close()
     finally:
         server.shutdown()
+
+
+def test_launcher_state_unwraps_nested_llm_and_audit_log_exposes_safe_provenance(tmp_path):
+    """Phase 5 Task 5: Launcher.state() reads nested llm config and _read_audit_log includes safe provenance fields."""
+    from src.living_authenticity.adapter.app import Launcher
+
+    audit_dir = tmp_path / "audit"
+    staging_dir = tmp_path / "staging"
+    (audit_dir / "passed").mkdir(parents=True)
+    staging_dir.mkdir()
+
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_dir)}, "staging": {"root": str(staging_dir)}},
+        llm_config={
+            "llm": {
+                "provider": "local",
+                "local": {"model": "qwen2.5:7b", "endpoint": "http://127.0.0.1:11434"},
+            }
+        },
+    )
+    st = launcher.state()
+    assert st["llm"]["provider"] == "local"
+    assert st["llm"]["model"] == "qwen2.5:7b"
+    assert st["llm"]["endpoint"] == "http://127.0.0.1:11434"
+
+    passed_log = audit_dir / "passed" / "audit.jsonl"
+    passed_log.write_text(
+        json.dumps(
+            {
+                "record_id": "rec-prov-1",
+                "run_id": "run-prov-1",
+                "proposal_hash": "h-prov-1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "terminal_outcome": "executed",
+                "proposal_action": "CREATE",
+                "input_hash": "inhash123",
+                "input_hash_source": "input_provenance",
+                "evidence_hash": "evhash456",
+                "prompt_sha256": "prhash789",
+                "llm_provider": "ollama",
+                "llm_model": "qwen2.5:7b",
+                "retrieval_strategy": "lancedb_vector",
+                "vault_id": "vault-abc",
+                "provenance": ["query:u1", "supersedes:oldh"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = Launcher._read_audit_log(str(passed_log), "passed")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["input_hash"] == "inhash123"
+    assert row["input_hash_source"] == "input_provenance"
+    assert row["evidence_hash"] == "evhash456"
+    assert row["prompt_sha256"] == "prhash789"
+    assert row["llm_provider"] == "ollama"
+    assert row["llm_model"] == "qwen2.5:7b"
+    assert row["retrieval_strategy"] == "lancedb_vector"
+    assert row["vault_id"] == "vault-abc"
+    assert row["provenance"] == ["query:u1", "supersedes:oldh"]
+
+
+def test_g7_cloud_translation_blocked_ollama_plain_text_and_audit_narrative_fallback(tmp_path, monkeypatch):
+    """Phase 5 Task 6: G.7 blocks cloud translation fail-closed, Ollama uses plain-text complete_text, and status uses explicit flag."""
+    from src.living_authenticity.adapter.app import AdapterError, Launcher
+    from src.living_authenticity.llm.ollama import OllamaProvider
+    from src.living_authenticity.llm.context import output_contract
+    import src.living_authenticity.llm.ollama as ollama_mod
+
+    # 1. I.4 language preservation rule in LLM output contract
+    assert "Preserve the original language of the source knowledge unit" in output_contract()
+
+    # 2. G.7: Cloud provider with requires_privacy_confirmation=True fails closed with ZERO outbound HTTP
+    http_called = []
+
+    def _forbid_http(*args, **kwargs):
+        http_called.append((args, kwargs))
+        raise AssertionError("Outbound HTTP must NOT be called for cloud translation")
+
+    monkeypatch.setattr("src.living_authenticity.llm.http.post_json", _forbid_http)
+    monkeypatch.setenv("LAE_TEST_KEY", "dummy-test-key")
+    cloud_launcher = Launcher(
+        llm_config={
+            "llm": {
+                "provider": "cloud",
+                "model": "gpt-test",
+                "endpoint": "https://api.example.invalid/v1/chat",
+                "credential_env": "LAE_TEST_KEY",
+            }
+        }
+    )
+    res_cloud = cloud_launcher.translate_text(
+        "Sensitive personal note text", target_lang="fa", source_lang="en"
+    )
+    assert http_called == []
+    assert res_cloud["status"] == "unavailable"
+    assert res_cloud["translator"] == "cloud-privacy-blocked"
+    assert res_cloud["translated_text"] == ""
+
+    # 3. OllamaProvider.complete_text omits JSON "format" schema while complete() retains it
+    captured_payloads = []
+
+    def _fake_ollama_post(url, payload, timeout=120):
+        captured_payloads.append(payload)
+        return {"response": "این سیستم متصل نیست اما پاسخ داد"}
+
+    monkeypatch.setattr(ollama_mod, "post_json", _fake_ollama_post)
+    ollama = OllamaProvider(model="qwen2.5:7b", endpoint="http://127.0.0.1:11434")
+    ollama.complete_text("Translate hello")
+    assert "format" not in captured_payloads[-1]
+
+    # 4. Explicit translation_succeeded: LLM returning "متصل نیست" is STILL status="current"
+    local_launcher = Launcher(
+        llm_config={
+            "llm": {
+                "provider": "ollama",
+                "model": "qwen2.5:7b",
+                "endpoint": "http://127.0.0.1:11434",
+            }
+        }
+    )
+    res_llm = local_launcher.translate_text(
+        "This node is not connected yet", target_lang="fa", source_lang="en"
+    )
+    assert res_llm["status"] == "current"
+    assert res_llm["translator"] == "llm-ollama"
+    assert "متصل نیست" in res_llm["translated_text"]
+
+    # 5. Bounded translation text length enforced
+    with pytest.raises(AdapterError) as exc_len:
+        local_launcher.translate_text("a" * 16_001, target_lang="fa")
+    assert exc_len.value.kind == "validation_error"
+
+    # 6. Offline audit_narrative lookup falls back to build_narrative_translation_record
+    audit_dir = tmp_path / "audit_nav"
+    (audit_dir / "passed").mkdir(parents=True)
+    rec_payload = {
+        "record_id": "rec-nav-fb-1",
+        "run_id": "run-nav-1",
+        "query_unit_id": "ku-1",
+        "query_source": "src.md",
+        "query_position": 0,
+        "proposal_action": "CREATE",
+        "proposal_hash": "phash-1",
+        "terminal_outcome": "executed",
+        "approval_approved": True,
+        "revalidation_valid": True,
+        "execution_executed": True,
+        "narrative_language": "en",
+        "narrative": "### Continuous Lifecycle Narrative Audit (Record: rec-nav-fb-1)\nCustom audit text.",
+    }
+    (audit_dir / "passed" / "audit.jsonl").write_text(
+        json.dumps(rec_payload) + "\n", encoding="utf-8"
+    )
+    off_launcher = Launcher(
+        paths={"audit": {"root": str(audit_dir)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    res_nav = off_launcher.translate_text(
+        rec_payload["narrative"],
+        target_lang="fa",
+        source_lang="en",
+        source_kind="audit_narrative",
+        source_id="rec-nav-fb-1",
+    )
+    assert res_nav["status"] == "current"
+    assert "گزارش حسابرسی" in res_nav["translated_text"]

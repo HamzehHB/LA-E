@@ -282,3 +282,71 @@ def test_registry_behaviour():
         raise AssertionError("expected duplicate error")
     except ValueError:
         pass
+
+
+def test_g9_cross_script_vector_candidate_with_zero_overlap_routes_to_needs_review():
+    """G.9: Vector retrieval across scripts with 0 lexical overlap attaches uncertainty and routes to NEEDS_REVIEW."""
+    fa_cand = RetrievedCandidate(
+        unit_id="c-fa-1",
+        source="vault/fa_note.md",
+        position=0,
+        text="یادداشت اصیل درباره توجه و آرامش ذهن در کارهای روزمره",
+        matched_terms=(),
+        overlap_score=0,
+        retriever="lancedb_vector",
+        evidence_basis="vector_similarity",
+        vector_distance=0.14,
+    )
+    en_ret = RetrievalResult(
+        query_unit_id="q1",
+        query_source="inbox",
+        query_position=1,
+        strategy="lancedb_vector",
+        candidates=(fa_cand,),
+        corpus_size=3,
+        query_terms=("calm", "morning", "attention"),
+        note="vector search",
+    )
+    prop = ProposalBuilder().build(
+        _unit(text="A calm morning observation about attention"),
+        classification=_cls(certain=True, ptype="Observation"),
+        retrieval=en_ret,
+        comparisons=(_cmp(uid="c-fa-1", cat="distinct"),),
+        relation=_rel(uid="c-fa-1", rel="no_proposed_relation"),
+        core=_core(rel="no_observed_relevance"),
+    )
+    assert prop.action == "NEEDS_REVIEW"
+    assert any("cross-language" in u.lower() for u in prop.uncertainties)
+
+    # Same-script lexical distinct retrieval with same core/classification still proposes CREATE
+    lex_same_script = RetrievalResult(
+        query_unit_id="q1",
+        query_source="inbox",
+        query_position=1,
+        strategy="lancedb_vector",
+        candidates=(
+            RetrievedCandidate(
+                unit_id="c-en-1",
+                source="vault/en_note.md",
+                position=0,
+                text="Another unrelated English note about architecture and design",
+                matched_terms=(),
+                overlap_score=0,
+                retriever="lancedb_vector",
+                evidence_basis="vector_similarity",
+                vector_distance=0.45,
+            ),
+        ),
+        corpus_size=3,
+        query_terms=("calm", "morning", "attention"),
+        note="vector search",
+    )
+    prop_same = ProposalBuilder().build(
+        _unit(text="A calm morning observation about attention"),
+        classification=_cls(certain=True, ptype="Observation"),
+        retrieval=lex_same_script,
+        comparisons=(_cmp(uid="c-en-1", cat="distinct"),),
+        relation=_rel(uid="c-en-1", rel="no_proposed_relation"),
+        core=_core(rel="no_observed_relevance"),
+    )
+    assert prop_same.action == "CREATE"

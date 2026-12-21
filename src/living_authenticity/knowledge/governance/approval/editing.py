@@ -74,6 +74,18 @@ def _clean_text(value, field: str) -> str:
     return value
 
 
+def _has_leading_frontmatter(text: str) -> bool:
+    """True when ``text`` starts with a YAML frontmatter block."""
+    stripped = text.lstrip()
+    if not (stripped.startswith("---\n") or stripped.startswith("---\r\n")):
+        return False
+    lines = stripped.splitlines()
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return True
+    return False
+
+
 def apply_proposal_edit(proposal, note, *, title=None, body=None,
                         reason=None, confidence=None,
                         client_hash=None) -> EditedProposal:
@@ -117,9 +129,12 @@ def apply_proposal_edit(proposal, note, *, title=None, body=None,
     # Build the new immutable proposal, preserving identity/provenance and
     # recording that it supersedes the previous version.
     supersedes = previous_hash
-    new_provenance = tuple(proposal.provenance) + (
-        "supersedes:" + previous_hash,) if previous_hash else \
-        tuple(proposal.provenance)
+    prov_entries = list(proposal.provenance)
+    if previous_hash:
+        prov_entries.append("supersedes:" + previous_hash)
+    if body is not None and _has_leading_frontmatter(new_body):
+        prov_entries.append("client_frontmatter_ignored")
+    new_provenance = tuple(prov_entries)
     edited = _dc_replace(
         proposal,
         title=new_title,
@@ -127,10 +142,22 @@ def apply_proposal_edit(proposal, note, *, title=None, body=None,
         provenance=new_provenance,
     )
 
+    server_frontmatter = tuple(
+        (k, new_title if k == "title" else v)
+        for k, v in (note.frontmatter or ())
+    )
+
     # Regenerate the note body from the edited text; the markdown written
-    # to staging must be exactly the text the human approved.
-    edited_note = _dc_replace(note, title=new_title, body=new_body,
-                              markdown=new_body)
+    # to staging must be exactly the text the human approved while
+    # server-side provenance and frontmatter remain authoritative.
+    edited_note = _dc_replace(
+        note,
+        title=new_title,
+        body=new_body,
+        markdown=new_body,
+        provenance=new_provenance,
+        frontmatter=server_frontmatter,
+    )
 
     new_hash = canonical_proposal_hash(
         proposal_payload(edited, confidence, edited_note))

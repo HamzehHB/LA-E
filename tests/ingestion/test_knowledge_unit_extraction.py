@@ -288,3 +288,59 @@ class TestProvenance:
         assert len(units) == 1
         assert units[0].context == "Observation"
         assert "Body here." in units[0].cleaned_text
+
+
+class TestTask2ZeroLossAndPersianExtraction:
+    def test_persian_zwnj_metadata_section_excluded_while_content_retained(self):
+        """Persian ZWNJ metadata label (سؤال‌های باز) is filtered cleanly without dropping content."""
+        ext = _ext()
+        text = (
+            "مشاهده مطرح\u200cشده:\n"
+            "تجربه آگاهانه نیازمند مشاهده دقیق و پیوسته است.\n\n"
+            "سؤال\u200cهای باز:\n"
+            "این پیوستگی چگونه پایدار می\u200cماند؟\n"
+        )
+        parsed, parser = _parsed(text)
+        units = ext.extract("fa.md", text, text, text, parsed, parser)
+        assert len(units) == 1
+        assert "تجربه آگاهانه" in units[0].cleaned_text
+        assert "این پیوستگی چگونه" not in units[0].cleaned_text
+
+    def test_normalized_and_original_spans_stay_distinct_after_length_shift(self):
+        """Section span alignment preserves distinct original, cleaned, and normalized texts across multiple sections."""
+        ext = _ext()
+        original = (
+            "Observation:\nFirst    section has    multiple   spaces.\n\n"
+            "Concept:\nSecond   section stays   aligned accurately.\n"
+        )
+        cleaned = Cleaner().clean(original)
+        normalized = Normalizer().normalize(cleaned)
+        parsed, parser = _parsed(cleaned)
+        units = ext.extract("aligned.md", original, cleaned, normalized, parsed, parser)
+        assert len(units) == 2
+        assert "First    section has    multiple   spaces." in units[0].original_text
+        assert "First section has multiple spaces." in units[0].normalized_text
+        assert "Second   section stays   aligned accurately." in units[1].original_text
+        assert "Second section stays aligned accurately." in units[1].normalized_text
+        assert not units[1].normalized_text.startswith(":")
+
+    def test_from_blocks_monotonic_positions_and_distinct_representations(self):
+        """Markdown fallback blocks and PlainText extractor assign strictly unique monotonic positions and preserve representations."""
+        raw = (
+            "First   independent sentence item one.\n"
+            "Second   independent sentence item two.\n\n"
+            "Closing   paragraph block after list."
+        )
+        cleaned = Cleaner().clean(raw)
+        normalized = Normalizer().normalize(cleaned)
+
+        md_units = MarkdownKnowledgeExtractor().extract("plain.md", raw, cleaned, normalized, None, None)
+        assert [u.position for u in md_units] == [0, 1, 2]
+        assert md_units[0].original_text != md_units[0].normalized_text
+        assert "Closing paragraph block" in md_units[2].normalized_text
+
+        txt_units = PlainTextKnowledgeExtractor().extract("plain.txt", raw, cleaned, normalized, None, None)
+        assert [u.position for u in txt_units] == [0, 1, 2]
+        assert "First   independent" in txt_units[0].original_text
+        assert "First independent" in txt_units[0].normalized_text
+        assert "Closing paragraph block" in txt_units[2].normalized_text

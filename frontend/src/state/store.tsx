@@ -921,12 +921,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return;
       }
     }
-    if (event.kind === "status" && message.startsWith("retrieval mode:")) {
+    if (
+      event.kind === "status" &&
+      (message.startsWith("retrieval strategy:") || message.startsWith("retrieval mode:"))
+    ) {
       const effective = message.includes("semantic") ? "semantic" : "lexical";
       setState((s) => ({
         ...s,
         retrievalType: effective,
-        run: { ...s.run, status: message },
+        run: {
+          ...s.run,
+          status: message,
+          ...(typeof extra.snapshot_stale === "boolean" ? { snapshot_stale: extra.snapshot_stale } : {}),
+          ...(typeof extra.index_fresh === "boolean" ? { index_fresh: extra.index_fresh } : {}),
+          ...(typeof extra.snapshot_verified === "boolean" ? { snapshot_verified: extra.snapshot_verified } : {}),
+          ...(typeof extra.sync_authorized === "boolean" ? { sync_authorized: extra.sync_authorized } : {}),
+        },
       }));
       return;
     }
@@ -977,8 +987,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const confScore = typeof extra.confidence_score === "number"
           ? extra.confidence_score
           : (extra.confidence_score !== undefined && extra.confidence_score !== null && String(extra.confidence_score).trim() !== "" ? Number(extra.confidence_score) : undefined);
-        const confBand = String(extra.confidence_score_band ?? (confScore !== undefined ? (confScore >= 0.8 ? "high" : confScore >= 0.5 ? "moderate" : "low") : "unassessed"));
-        const classType = String(extra.classification_type ?? "Observation");
+        const confBand = String(
+          extra.confidence_score_band ??
+            (confScore !== undefined
+              ? confScore >= 0.8
+                ? "high"
+                : confScore >= 0.5
+                  ? "moderate"
+                  : "low"
+              : ""),
+        );
+        const classType = String(extra.classification_type ?? "");
         const action = String(extra.proposal_action ?? "");
         const isExecutable = extra.is_executable !== undefined ? Boolean(extra.is_executable) : action === "CREATE";
         const destination = String(extra.destination ?? "");
@@ -1022,6 +1041,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               classification_type: classType,
               proposal_title: String(extra.title ?? s.run.proposal_title),
               proposal_body: String(extra.body ?? s.run.proposal_body),
+              confidence_level: String(extra.confidence_level ?? "") as CurrentRunView["confidence_level"],
               confidence_score: confScore,
               confidence_score_band: confBand,
               proposal_hash: proposalHash,
@@ -1131,6 +1151,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             stopped: false,
             stop_reason: event.kind === "run_started" ? "" : s.run.stop_reason,
             audit_status: event.kind === "run_started" ? "pending" : s.run.audit_status,
+            ...(event.kind === "run_started"
+              ? {
+                  classification_type: "",
+                  confidence_level: "" as CurrentRunView["confidence_level"],
+                  confidence_score: undefined,
+                  confidence_score_band: "",
+                  input_id: undefined,
+                  input_hash: undefined,
+                  snapshot_stale: undefined,
+                  index_fresh: undefined,
+                  snapshot_verified: undefined,
+                  sync_authorized: undefined,
+                }
+              : {}),
+            ...(typeof extra.input_id === "string" && extra.input_id ? { input_id: extra.input_id } : {}),
+            ...(typeof extra.input_hash === "string" && extra.input_hash ? { input_hash: extra.input_hash } : {}),
+            ...(typeof extra.snapshot_stale === "boolean" ? { snapshot_stale: extra.snapshot_stale } : {}),
+            ...(typeof extra.index_fresh === "boolean" ? { index_fresh: extra.index_fresh } : {}),
+            ...(typeof extra.snapshot_verified === "boolean" ? { snapshot_verified: extra.snapshot_verified } : {}),
+            ...(typeof extra.sync_authorized === "boolean" ? { sync_authorized: extra.sync_authorized } : {}),
           },
         };
       });
@@ -1254,7 +1294,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           id: a.record_id,
           timestamp: a.timestamp,
           statusKey:
-            a.outcome === "passed"
+            a.outcome === "passed" || a.outcome === "executed"
               ? "journal.passed"
               : a.outcome === "staged_audit_pending"
                 ? "journal.auditPending"
@@ -1357,6 +1397,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         stop_reason: "",
         review_state: "awaiting_review",
         error: null,
+        classification_type: "",
+        confidence_level: "" as CurrentRunView["confidence_level"],
+        confidence_score: undefined,
+        confidence_score_band: "",
+        input_id: undefined,
+        input_hash: undefined,
+        snapshot_stale: undefined,
+        index_fresh: undefined,
+        snapshot_verified: undefined,
+        sync_authorized: undefined,
       },
     }));
     try {
@@ -1369,6 +1419,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         audit_language: state.auditLanguage,
         source_type: "chat_input",
       });
+      if (res.run_id) {
+        if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
+          retireRunId(currentRunIdRef.current);
+        }
+        currentRunIdRef.current = res.run_id;
+        isStoppedRef.current = false;
+      }
       setState((s) => {
         const matchingEvents = s.runEvents.filter((ev) => !ev.run_id || ev.run_id === res.run_id);
         const alreadyAdvanced = s.run.run_id === res.run_id && s.run.current_stage !== "input";
@@ -1378,6 +1435,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           run: {
             ...s.run,
             run_id: res.run_id,
+            ...(res.input_id ? { input_id: res.input_id } : {}),
             current_stage: alreadyAdvanced ? s.run.current_stage : "input",
             status: alreadyAdvanced
               ? s.run.status
@@ -1394,18 +1452,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         };
       });
     } catch (e) {
-      const errMsg = (e as Error)?.message ?? "backend_error";
-      setLiveError(errMsg);
+      const rawMsg = (e as Error)?.message ?? "backend_error";
+      const apiKind = (e as { kind?: string })?.kind ?? rawMsg;
+      const apiCode = (e as { errorCode?: string })?.errorCode;
+      const apiDetail = (e as { detail?: string })?.detail;
+      const displayMsg = apiDetail || rawMsg;
+      const isValidation = apiKind === "validation_error";
+      setLiveError(displayMsg);
       setState((s) => ({
         ...s,
-        inputOutcome: "REJECTED",
-        inputErrorCode: "validation_error",
-        inputRecoveryOptions: ["fix_input", "stop"],
+        inputOutcome: isValidation ? "REJECTED" : "ERROR",
+        inputErrorCode: apiCode || apiKind || "backend_error",
+        inputRecoveryOptions: isValidation ? ["fix_input", "stop"] : ["retry", "stop"],
         run: {
           ...s.run,
           stopped: true,
-          stop_reason: errMsg,
-          status: errMsg,
+          stop_reason: displayMsg,
+          status: displayMsg,
         },
       }));
     }
@@ -1754,6 +1817,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // The backend returns the authoritative edited proposal with a
           // recomputed hash; the UI reflects it and stays in review state,
           // requiring a fresh explicit approval before any execution.
+          const baseProv = Array.isArray(liveApproval.provenance) ? [...liveApproval.provenance] : [];
+          if (res.supersedes) {
+            const supTag = `supersedes:${res.supersedes}`;
+            if (!baseProv.includes(supTag)) {
+              baseProv.push(supTag);
+            }
+          }
           setLiveApproval({
             proposal_hash: res.proposal_hash,
             query_unit_id: res.query_unit_id,
@@ -1767,7 +1837,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             destination: liveApproval.destination,
             reason: reason || liveApproval.reason,
             evidence: liveApproval.evidence,
-            provenance: liveApproval.provenance,
+            provenance: baseProv,
             uncertainties: liveApproval.uncertainties,
             is_executable: res.proposal_action === "CREATE",
           });
@@ -1780,6 +1850,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               proposal_body: res.body,
               edited_body: res.body,
               proposal_hash: res.proposal_hash,
+              provenance: baseProv,
               review_state: "live_awaiting_review",
               is_executable: res.proposal_action === "CREATE",
               status: res.proposal_action === "CREATE"
@@ -1839,13 +1910,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             source_mode: state.sourceMode === "vault" ? "personal_vault" : "examples",
             retrieval_mode: state.retrievalType,
           });
+          if (res && res.run_id) {
+            if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
+              retireRunId(currentRunIdRef.current);
+            }
+            currentRunIdRef.current = res.run_id;
+            isStoppedRef.current = false;
+          }
           setState((s) => ({
             ...s,
             runEvents: [],
+            inputOutcome: null,
+            inputErrorCode: null,
             run: {
               ...s.run,
               run_id: res.run_id,
-              current_stage: "ingestion",
+              current_stage: "input",
               status: "resumed with corrected parameters",
               stopped: false,
               stop_reason: "",

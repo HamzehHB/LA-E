@@ -1,9 +1,9 @@
 """Deterministic bidi strategy: RTL prose, LTR machine values."""
 import re
 
-_RLI_CODE = 0x2066
-_LRI_CODE = 0x2068
-_PDI_CODE = 0x206C
+_LRI_CODE = 0x2066
+_RLI_CODE = 0x2067
+_PDI_CODE = 0x2069
 RLI = chr(_RLI_CODE)
 LRI = chr(_LRI_CODE)
 PDI = chr(_PDI_CODE)
@@ -47,10 +47,10 @@ _MACHINE_RE = re.compile(
     r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
     r"|(?:[0-9a-fA-F]{8,})"
     r"|(?:[\w.\-]+\.(?:md|txt|yaml|yml|json|jsonl))"
-    r"|(?:rec-[0-9a-zA-Z]+|run-[0-9a-zA-Z\-]+)"
+    r"|(?:rec-[0-9a-zA-Z\-]+|run-[0-9a-zA-Z\-]+)"
     r"|(?:[A-Z][A-Z0-9_]{2,})"
     r"|(?:https?://[^\s]+)"
-    r"|(?:\d[\d:/\-.,\s]*\d|\d)")
+    r"|(?:[0-9][0-9:/\-.,\s]*[0-9]|[0-9])")
 
 
 def isolate_machine_segments(text: str) -> str:

@@ -334,6 +334,7 @@ export type RunEventKind =
   | "run_rejected"
   | "stage_started"
   | "stage_completed"
+  | "stage_failed"
   | "status"
   | "warning"
   | "error"
@@ -424,6 +425,11 @@ export interface RunEvent {
   units_failed_operational?: number;
   recoverable_errors?: number;
   persisted?: boolean;
+  snapshot_stale?: boolean;
+  index_fresh?: boolean;
+  snapshot_verified?: boolean;
+  sync_authorized?: boolean;
+  snapshot_fallback?: boolean;
 }
 
 /** @category transport — GET /api/events SSE `event: error` transport eviction payload */

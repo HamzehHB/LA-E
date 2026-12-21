@@ -18,6 +18,10 @@ class Synthesis:
     def provider_name(self) -> str:
         return self._provider.name
 
+    @property
+    def model_name(self) -> str:
+        return str(getattr(self._provider, "model", "") or "")
+
     def prompt_hash(self, prompt: str) -> str:
         return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 

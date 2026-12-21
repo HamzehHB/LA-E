@@ -229,3 +229,106 @@ def test_audit_trace_distinguishes_unit_fallback_hash():
     assert trace_fallback["input_hash"] == expected_unit_hash
     assert len(trace_fallback["input_hash"]) == 64
     assert trace_fallback["input_hash_source"] == "unit_content_fallback"
+
+
+def test_live_run_emits_single_run_started_and_ordered_ingestion_before_retrieval(tmp_path):
+    """Phase 5 Task 3: Single run_started, single ingestion lifecycle pair, ingestion strictly before retrieval, and stage_failed run-scoped."""
+    from src.living_authenticity.adapter.events import RUN_SCOPED_EVENT_KINDS
+
+    assert "stage_failed" in RUN_SCOPED_EVENT_KINDS
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    valid_text = (
+        "Observation:\n"
+        "Authentic qualitative notes must progress sequentially through input and ingestion "
+        "before any retrieval validation or candidate search event is emitted to observers.\n"
+    )
+
+    run_id = "run-event-ordering-check"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=valid_text,
+        mode_value="examples",
+        retrieval_mode="lexical",
+    )
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    run_starts = [e for e in events if e.get("kind") == "run_started"]
+    assert len(run_starts) == 1
+
+    ing_starts = [e for e in events if e.get("kind") == "stage_started" and e.get("stage") == "ingestion"]
+    ing_completes = [e for e in events if e.get("kind") == "stage_completed" and e.get("stage") == "ingestion"]
+    assert len(ing_starts) == 1
+    assert len(ing_completes) == 1
+
+    ing_complete_idx = events.index(ing_completes[0])
+    retrieval_indices = [i for i, e in enumerate(events) if e.get("stage") == "retrieval"]
+    assert retrieval_indices, "Expected retrieval events in orchestrated run"
+    assert min(retrieval_indices) > ing_complete_idx
+
+
+def test_downstream_run_ingestion_exception_not_misattributed_to_ingestion(tmp_path):
+    """Downstream pipe.run_ingestion failures with pre-ingested input emit stage='analysis' and not stage='ingestion'."""
+    from src.living_authenticity.knowledge.integration.runner import run_bounded_integration
+    from src.living_authenticity.knowledge.ingestion.pipeline import IngestionResult
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+    from src.living_authenticity.knowledge.vault.core_validator import validate_and_load_core
+
+    staging_root = tmp_path / "staging"
+    audit_root = tmp_path / "audit"
+    staging_root.mkdir()
+    audit_root.mkdir()
+
+    val_core = validate_and_load_core("examples", pipeline=EvidenceFirstPipeline())
+    ing = EvidenceFirstPipeline().ingestion.ingest_text(
+        "Authentic researcher reflection containing well over fifty alphabetical letters for pipeline checks.",
+        source="<text-input>",
+        kind="chat_input",
+    )
+    assert isinstance(ing, IngestionResult)
+
+    class _FailingAnalysisPipe:
+        def __init__(self):
+            self.validated_core = val_core
+
+        def set_validated_core(self, c):
+            self.validated_core = c
+
+        def run_ingestion(self, ingestion_res, **kwargs):
+            raise RuntimeError("boom during downstream analysis")
+
+    emitted: list[dict] = []
+    report = run_bounded_integration(
+        "",
+        str(staging_root),
+        pipeline=_FailingAnalysisPipe(),
+        core_units=list(val_core.units),
+        validated_core=val_core,
+        ingestion=ing,
+        llm_config={"llm": {"provider": "disabled"}},
+        allow_test_output=True,
+        authorized_staging_root=str(staging_root),
+        audit_root=str(audit_root),
+        authorized_audit_root=str(audit_root),
+        run_id="run-downstream-err",
+        event_sink=emitted.append,
+        emit_run_started=False,
+    )
+    assert not any(e.get("kind") == "run_started" for e in emitted)
+    assert not any(e.get("stage") == "ingestion" for e in emitted)
+    failed_events = [e for e in emitted if e.get("kind") == "stage_failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0]["stage"] == "analysis"
+    assert report.accepted is False or getattr(report, "files_failed_operational", 0) >= 1

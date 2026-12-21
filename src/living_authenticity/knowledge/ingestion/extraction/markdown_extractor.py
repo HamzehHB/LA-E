@@ -12,7 +12,8 @@ _MIN_WORDS = 3
 
 
 def _norm(label: str) -> str:
-    return re.sub(r"\s+", " ", label.replace("​", " ").strip().lower())
+    cleaned = label.replace("\u200c", " ").replace("\u200b", " ").strip().lower()
+    return re.sub(r"\s+", " ", cleaned)
 
 
 def _independent(text: str) -> bool:
@@ -24,6 +25,10 @@ def _independent(text: str) -> bool:
 
 def _blocks(text: str) -> list[str]:
     return [b for b in re.split(r"\n\s*\n", text) if b.strip()]
+
+
+def _list_items(text: str) -> list[str]:
+    return [ln.strip().lstrip("-*• \t").strip() for ln in text.splitlines() if ln.strip()]
 
 
 def _orig_span(span_list, idx, length):
@@ -41,10 +46,10 @@ def _strip_label_line(body: str, label: str) -> str:
     already captured in the unit's ``context``. It must not be treated as
     content or as a list item.
     """
-    if not label:
+    if not label or not body:
         return body
     lines = body.splitlines()
-    if lines and lines[0].strip().rstrip(":").strip() == label.strip().rstrip(":").strip():
+    if lines and _norm(lines[0].strip().rstrip(":")) == _norm(label.rstrip(":")):
         return "\n".join(lines[1:]).strip()
     return body
 
@@ -85,7 +90,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
             if units:
                 return units
         return self._from_blocks(
-            source, cleaned_text, normalized_text,
+            source, original_text, cleaned_text, normalized_text,
             input_id=input_id, input_hash=input_hash,
         )
 
@@ -97,6 +102,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
         if not any(l for l, _, _ in cb):
             return None
         ob = parser.section_boundaries(original_text) if original_text else []
+        nb = parser.section_boundaries(normalized_text) if normalized_text else []
         units, pos = [], 0
         for i, (label, cs, ce) in enumerate(cb):
             key = _norm(label) if label else ""
@@ -105,61 +111,106 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
             body = cleaned_text[cs:ce].strip()
             if not body:
                 continue
-            oe = _orig_span(ob, i, len(original_text))
+            oe = _orig_span(ob, i, len(original_text)) if len(ob) == len(cb) else (0, len(original_text))
             orig = original_text[oe[0]:oe[1]].strip() if original_text else ""
+            ne = _orig_span(nb, i, len(normalized_text)) if len(nb) == len(cb) else None
+            norm_sec = normalized_text[ne[0]:ne[1]].strip() if (normalized_text and ne is not None) else body
             for u in self._split(
-                source, orig, normalized_text, cs, ce, body, label, pos,
+                source, orig, norm_sec, body, label, pos,
                 input_id=input_id, input_hash=input_hash,
             ):
                 units.append(u)
                 pos += 1
         return units or None
 
-    def _split(self, source, orig, norm_text, ns, ne, body, label, pos,
+    def _split(self, source, orig, norm_sec, body, label, pos,
                input_id="", input_hash=""):
         body = _strip_label_line(body, label)
+        orig_body = _strip_label_line(orig, label) if orig else body
+        norm_body = _strip_label_line(norm_sec, label) if norm_sec else body
         blks = _blocks(body)
         if len(blks) > 1:
-            return [self._unit(
-                source, orig, norm_text, ns, ne, b.strip(), label, pos + k, "section_sub_idea",
-                input_id=input_id, input_hash=input_hash,
-            ) for k, b in enumerate(blks)]
-        items = [ln.strip().lstrip("-*• \t").strip() for ln in body.splitlines() if ln.strip()]
+            orig_blks = _blocks(orig_body)
+            norm_blks = _blocks(norm_body)
+            return [
+                self._unit(
+                    source,
+                    orig_blks[k].strip() if len(orig_blks) == len(blks) else blks[k].strip(),
+                    norm_blks[k].strip() if len(norm_blks) == len(blks) else blks[k].strip(),
+                    b.strip(),
+                    label,
+                    pos + k,
+                    "section_sub_idea",
+                    input_id=input_id,
+                    input_hash=input_hash,
+                )
+                for k, b in enumerate(blks)
+            ]
+        items = _list_items(body)
         if len(items) > 1 and all(_independent(it) for it in items):
-            return [self._unit(
-                source, orig, norm_text, ns, ne, it, label, pos + k, "independent_list_items",
-                input_id=input_id, input_hash=input_hash,
-            ) for k, it in enumerate(items)]
+            orig_items = _list_items(orig_body)
+            norm_items = _list_items(norm_body)
+            return [
+                self._unit(
+                    source,
+                    orig_items[k] if len(orig_items) == len(items) else it,
+                    norm_items[k] if len(norm_items) == len(items) else it,
+                    it,
+                    label,
+                    pos + k,
+                    "independent_list_items",
+                    input_id=input_id,
+                    input_hash=input_hash,
+                )
+                for k, it in enumerate(items)
+            ]
         return [self._unit(
-            source, orig, norm_text, ns, ne, body, label, pos, "labeled_section",
+            source, orig_body, norm_body, body, label, pos, "labeled_section",
             input_id=input_id, input_hash=input_hash,
         )]
 
-    def _from_blocks(self, source, cleaned_text, normalized_text,
+    def _from_blocks(self, source, original_text, cleaned_text, normalized_text,
                      input_id="", input_hash=""):
         units = []
-        for i, block in enumerate(_blocks(cleaned_text)):
-            items = [ln.strip().lstrip("-*• \t").strip() for ln in block.splitlines() if ln.strip()]
+        c_blocks = _blocks(cleaned_text)
+        o_blocks = _blocks(original_text) if original_text else []
+        n_blocks = _blocks(normalized_text) if normalized_text else []
+        pos = 0
+        for i, block in enumerate(c_blocks):
+            c_block = block.strip()
+            o_block = o_blocks[i].strip() if len(o_blocks) == len(c_blocks) else c_block
+            n_block = n_blocks[i].strip() if len(n_blocks) == len(c_blocks) else c_block
+            items = _list_items(c_block)
             if len(items) > 1 and all(_independent(it) for it in items):
+                o_items = _list_items(o_block)
+                n_items = _list_items(n_block)
                 for k, it in enumerate(items):
                     units.append(self._unit(
-                        source, "", normalized_text, 0, 0, it, "", i + k, "independent_list_items",
-                        input_id=input_id, input_hash=input_hash,
+                        source,
+                        o_items[k] if len(o_items) == len(items) else it,
+                        n_items[k] if len(n_items) == len(items) else it,
+                        it,
+                        "",
+                        pos,
+                        "independent_list_items",
+                        input_id=input_id,
+                        input_hash=input_hash,
                     ))
+                    pos += 1
                 continue
             units.append(self._unit(
-                source, "", normalized_text, 0, 0, block.strip(), "", i, "paragraph_fallback",
+                source, o_block, n_block, c_block, "", pos, "paragraph_fallback",
                 input_id=input_id, input_hash=input_hash,
             ))
+            pos += 1
         return units
 
     @staticmethod
-    def _unit(source, orig, norm_text, ns, ne, body, label, pos, basis,
+    def _unit(source, orig, norm, body, label, pos, basis,
               input_id="", input_hash=""):
-        norm = norm_text[ns:ne].strip() if norm_text and ne else body
         return KnowledgeUnit(
             id=make_unit_id(source, pos, body), source=source,
             original_text=orig if orig else body, cleaned_text=body,
-            normalized_text=norm, meaning=body, context=label or "",
+            normalized_text=norm if norm else body, meaning=body, context=label or "",
             proposed_type="", position=pos, boundary_basis=basis,
             input_id=input_id, input_hash=input_hash)

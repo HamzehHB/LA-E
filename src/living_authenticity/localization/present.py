@@ -153,6 +153,9 @@ def present_staging_note(note, language: str,
     body = getattr(note, "body", "") or ""
     source_text = ("# " + title + "\n\n" + body).strip()
     source_id = getattr(note, "query_unit_id", "") or ""
+    detected_source = (
+        "fa" if (source_text and bidi.contains_persian(source_text)) else "en"
+    )
     banner = get_message("staging.review_banner", code)
     if code == "fa":
         banner = bidi.wrap_rtl(banner)
@@ -160,16 +163,16 @@ def present_staging_note(note, language: str,
     else:
         shown = source_text
     rendered = (banner + "\n\n" + shown).strip()
-    if code == "en":
+    if code == detected_source:
         return build_translation_record("staging", source_id, source_text,
-                                        "en", "en", rendered,
+                                        detected_source, code, rendered,
                                         "static-resources-v1")
     if callable(translator):
         return translate_journal_entry("staging", source_id, rendered,
-                                       "en", code, translator,
+                                       detected_source, code, translator,
                                        "custom-translator")
     return build_translation_record("staging", source_id, source_text,
-                                    "en", code, rendered,
+                                    detected_source, code, rendered,
                                     "static-resources-v1",
                                     TranslationStatus.UNAVAILABLE)
 

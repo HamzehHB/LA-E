@@ -1519,6 +1519,23 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
     await user.type(textarea, valid50);
     expect(screen.getByText(/50 \/ 50 letters.*ready to send/i)).toBeInTheDocument();
     expect(submitBtn).toBeEnabled();
+
+    // 4. Tatweel (U+0640), ZWNJ, digits, punctuation, and combining diacritics do NOT inflate letter count
+    await user.clear(textarea);
+    await user.type(
+      textarea,
+      "ب\u0640\u0640\u0640\u0640" + // 1 Persian letter + 4 tatweels
+        "e\u0301" + // 1 NFC letter
+        "a".repeat(47) + // 47 ASCII letters -> total 49 letters
+        "\u200c\u064e1234567890!@#  \n\t", // ZWNJ, diacritic, digits, symbols, whitespace
+    );
+    expect(screen.getByText(/49 \/ 50 letters.*more data needed/i)).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    // Adding 1 valid non-Tatweel modifier letter (e.g. Japanese choonpu U+30FC, category Lm) hits 50
+    await user.type(textarea, "\u30FC");
+    expect(screen.getByText(/50 \/ 50 letters.*ready to send/i)).toBeInTheDocument();
+    expect(submitBtn).toBeEnabled();
   });
 
   it("renders retrieval strategy selector with lexical active by default and hybrid strictly disabled", async () => {
@@ -6706,5 +6723,215 @@ describe("Phase 4 Hardening — Sequence-Domain Metadata", () => {
       maxDropped: 7005,
       minRetained: 7006,
     });
+  });
+});
+
+describe("Phase 5 Task 3 — Workflow Honesty & Live Store Fixes", () => {
+  it("renders real unassessed CLASS/CONFIDENCE when absent, tracks retrieval strategy, sets active run_id, and maps executed journals", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "p5-task3-token",
+      instanceId: "inst-p5-task3",
+      version: "0.1.0",
+    };
+    let rejectNextRun = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          if (rejectNextRun) {
+            return {
+              ok: false,
+              status: 409,
+              json: async () => ({
+                error: { kind: "conflict", error_code: "run_active", message: "Another run is already active" },
+              }),
+            } as Response;
+          }
+          return {
+            ok: true,
+            json: async () => ({ run_id: "r-p5-1", accepted: true, reason: "", retrieval_mode: "semantic" }),
+          } as Response;
+        }
+        if (url === "/api/journals") {
+          return {
+            ok: true,
+            json: async () => ({
+              audits: [
+                {
+                  record_id: "rec-exec-1",
+                  run_id: "r-p5-1",
+                  proposal_hash: "h-exec-1",
+                  timestamp: "2026-01-01T00:00:00Z",
+                  storage_category: "passed",
+                  outcome: "executed",
+                  artifact_reference: "note.md",
+                  staging_available: true,
+                },
+              ],
+              staging: [],
+            }),
+          } as Response;
+        }
+        return { ok: true, json: async () => ({ ok: true }) } as Response;
+      }),
+    );
+
+    try {
+      let storeApi!: ReturnType<typeof useStore>;
+      function Probe() {
+        storeApi = useStore();
+        return <ProcessingResult />;
+      }
+
+      render(
+        <StoreProvider>
+          <Probe />
+        </StoreProvider>,
+      );
+
+      await act(async () => {
+        await storeApi.startLiveRun("Observation: testing real unassessed display and active run correlation.");
+      });
+      expect(storeApi.state.run.run_id).toBe("r-p5-1");
+
+      act(() => {
+        storeApi.applyEvent({
+          seq: 1,
+          kind: "stage_completed",
+          run_id: "r-p5-1",
+          stage: "input",
+          input_id: "inp-honest-1",
+          input_hash: "abc123",
+          message: "input accepted",
+          timestamp: "2026-01-01T00:00:01Z",
+        });
+        storeApi.applyEvent({
+          seq: 2,
+          kind: "status",
+          run_id: "r-p5-1",
+          stage: "retrieval",
+          snapshot_stale: true,
+          index_fresh: false,
+          snapshot_verified: true,
+          sync_authorized: false,
+          message: "retrieval strategy: semantic (isolated vector similarity)",
+          timestamp: "2026-01-01T00:00:02Z",
+        });
+        storeApi.applyEvent({
+          seq: 3,
+          kind: "human_review_required",
+          run_id: "r-p5-1",
+          stage: "human_review",
+          proposal_hash: "prop-hash-unassessed",
+          query_unit_id: "qu-1",
+          proposal_action: "NEEDS_REVIEW",
+          title: "Unassessed Proposal",
+          body: "Needs human judgment",
+          confidence_level: "",
+          classification_type: "",
+          message: "review required",
+          timestamp: "2026-01-01T00:00:03Z",
+        });
+      });
+
+      expect(storeApi.state.retrievalType).toBe("semantic");
+      expect(storeApi.state.run.input_id).toBe("inp-honest-1");
+      expect(storeApi.state.run.input_hash).toBe("abc123");
+      expect(storeApi.state.run.snapshot_stale).toBe(true);
+      expect(storeApi.state.run.index_fresh).toBe(false);
+      expect(storeApi.state.run.classification_type).toBe("");
+      expect(storeApi.state.recentAudits[0]?.statusKey).toBe("journal.passed");
+
+      expect(screen.queryByText("0.89")).not.toBeInTheDocument();
+      expect(screen.queryByText(/\(high\)/)).not.toBeInTheDocument();
+      expect(screen.getByText(/\(unassessed\)/)).toBeInTheDocument();
+
+      // Non-validation errors surface as ERROR (not fake REJECTED / validation_error)
+      rejectNextRun = true;
+      await act(async () => {
+        await storeApi.startLiveRun("Observation: testing conflict error category preservation without validation mislabeling.");
+      });
+      expect(storeApi.state.inputOutcome).toBe("ERROR");
+      expect(storeApi.state.inputErrorCode).toBe("run_active");
+      expect(storeApi.state.run.stop_reason).toContain("Another run is already active");
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Phase 5 Task 6 — TranslateAction Empty Unavailable, Target Toggle & I.4 No stagingLanguage Binding", () => {
+  it("renders unavailable badge when translated_text is empty, supports target language toggle, and omits stagingLanguage sourceLang binding", async () => {
+    const calls: Array<{ text: string; target: string; sourceLang?: string }> = [];
+    const mockTranslate = vi.fn(async (text: string, target: "en" | "fa", sourceLang?: string) => {
+      calls.push({ text, target, sourceLang });
+      return {
+        translated_text: "",
+        target_lang: target,
+        target_language: target,
+        source_language: "en",
+        status: "unavailable",
+        source_hash: "abc123",
+        source_text: text,
+        source_kind: "proposal",
+        source_id: "prop-i4-1",
+        translator: "cloud-privacy-blocked",
+        persisted: false,
+      };
+    });
+    const mockCtx = {
+      state: {
+        appLanguage: "en" as const,
+        auditLanguage: "en" as const,
+        stagingLanguage: "fa" as const,
+        run: {
+          run_id: "run-i4",
+          current_stage: "human_review",
+          status: "awaiting review",
+          proposal_action: "CREATE" as const,
+          classification_type: "Observation",
+          proposal_title: "English Knowledge Note",
+          proposal_body: "Source English knowledge note body.",
+          confidence_level: "weak" as const,
+          filter_verdict: "pass_to_review" as const,
+          proposal_hash: "prop-i4-1",
+          review_state: "live_awaiting_review" as const,
+          edited_body: null,
+          error: null,
+          stopped: false,
+          stop_reason: "",
+        },
+        runEvents: [],
+      },
+      liveTranslate: mockTranslate,
+    };
+
+    const user = userEvent.setup();
+    render(
+      <StoreContext.Provider value={mockCtx as any}>
+        <TranslateAction text="English note text" sourceKind="proposal" recordId="prop-i4-1" />
+      </StoreContext.Provider>,
+    );
+
+    // Toggle target language independently from EN -> FA before translating
+    await user.click(screen.getByRole("button", { name: /Target language: EN/i }));
+    expect(screen.getByRole("button", { name: /Target language: FA/i })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Translate$/i }));
+    expect(calls[0]).toEqual({ text: "English note text", target: "fa", sourceLang: undefined });
+    expect(document.querySelector(".translate-badge.status-unavailable")).toBeInTheDocument();
+    expect(screen.getByText(/Translation is unavailable/i)).toBeInTheDocument();
   });
 });

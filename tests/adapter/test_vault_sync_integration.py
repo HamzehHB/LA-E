@@ -430,8 +430,9 @@ def test_unchanged_vault_does_not_trigger_unnecessary_approval_or_writes(tmp_pat
     launcher.close()
 
 
-def test_changed_vault_rejection_halts_safely_without_writes_or_stale_search(tmp_path: Path):
-    """When user rejects updating persistent index, run halts safely with outcome STOPPED, 0 writes occur, and no stale retrieval happens."""
+def test_changed_vault_rejection_uses_read_only_snapshot_fallback(tmp_path: Path):
+    """G.2: When user rejects updating persistent index on ordinary-note drift, 0 DB writes occur,
+    staleness is reported honestly (fresh=False/snapshot_stale=True), and read-only retrieval proceeds."""
     vault = tmp_path / "vault_reject"
     vault.mkdir()
     _create_vault_base_note(vault, "note1.md", "Note 1", "Initial content.")
@@ -462,14 +463,14 @@ def test_changed_vault_rejection_halts_safely_without_writes_or_stale_search(tmp
     initial_status = launcher.get_vault_sync_status()
     assert initial_status["fresh"] is True
     initial_vectors = initial_status["indexed_vectors"]
-    initial_query_calls = embedder.query_calls
+    initial_embed_calls = embedder.embed_calls
 
-    # Now add note2.md
+    # Now add ordinary note2.md (Core untouched)
     (vault / "note2.md").write_text("# Note 2\nNew unindexed content.", encoding="utf-8")
 
-    # Start run asynchronously (no programmatic bypass)
+    # Start run asynchronously
     res = launcher.start_run(
-        input_text="Synthetic input text with enough letters for testing rejected vault sync behavior.",
+        input_text="Synthetic input text with enough letters for testing rejected vault sync fallback behavior.",
         source_mode="personal_vault",
         retrieval_mode="semantic",
     )
@@ -487,10 +488,10 @@ def test_changed_vault_rejection_halts_safely_without_writes_or_stale_search(tmp
     # Explicit rejection via decide_vault_sync
     launcher.decide_vault_sync(run_id, pending_info["vault_id"], "reject", approval_id=pending_info["approval_id"])
 
-    # Wait for run to halt and active run to clear
+    # Wait for run to finish safely (note: LLM=disabled safely stops after retrieval, leaving report in _reports)
     for _ in range(150):
         st = launcher.run_status(run_id)
-        if st.get("outcome") and not launcher._active_run_id:
+        if not st.get("active") and not launcher._active_run_id:
             break
         time.sleep(0.1)
 
@@ -503,29 +504,30 @@ def test_changed_vault_rejection_halts_safely_without_writes_or_stale_search(tmp
     assert status_after["fresh"] is False
     assert status_after["status"] == "stale"
 
-    # 3. Stopped event emitted with sync_rejected_by_user and outcome STOPPED
-    stopped_events = [
+    # 3. Read-only Snapshot Fallback event emitted honestly and retrieval ran on prior snapshot
+    fb_events = [
         e for e in events
-        if e.get("kind") == "stopped" and e.get("terminal_outcome") == "sync_rejected_by_user"
+        if e.get("run_id") == run_id and e.get("snapshot_fallback") is True
     ]
-    assert len(stopped_events) == 1
-    assert stopped_events[0]["outcome"] == "STOPPED"
+    assert len(fb_events) == 1
+    assert fb_events[0]["snapshot_stale"] is True
+    assert fb_events[0]["index_fresh"] is False
+    assert fb_events[0]["snapshot_verified"] is True
 
-    # 4. Audit record recorded in failed partition
-    failed_log = audit / "failed" / "audit.jsonl"
-    assert failed_log.exists()
-    content = failed_log.read_text(encoding="utf-8")
-    assert "sync_rejected_by_user" in content
+    run_info = launcher.run_status(run_id).get("vault_sync", {})
+    assert run_info.get("decision") == "reject"
+    assert run_info.get("index_fresh") is False
+    assert run_info.get("snapshot_stale") is True
+    assert run_info.get("snapshot_verified") is True
 
-    # 5. Assert zero TemporaryEmbeddingCache events/allocations and zero retrieval queries
-    cache_events = [e for e in events if "temporary embedding cache" in e.get("message", "")]
-    assert len(cache_events) == 0, "No temporary embedding cache should be allocated on sync rejection"
-    assert embedder.query_calls == initial_query_calls, "No retrieval queries should be embedded on rejection"
+    # Read-only query retrieval proceeded against verified prior snapshot (no execution without approval)
+    assert embedder.embed_calls > initial_embed_calls
     assert launcher.run_status(run_id).get("executed", 0) == 0
 
-    # 6. Subsequent run with rejection also halts cleanly without writes
+    # 4. Subsequent run with rejection also works in read-only Snapshot Fallback without writes
+    prev_embeds = embedder.embed_calls
     res2 = launcher.start_run(
-        input_text="Second synthetic input text with enough letters for testing rejected vault sync behavior.",
+        input_text="Second synthetic input text with enough letters for testing rejected vault sync fallback.",
         source_mode="personal_vault",
         retrieval_mode="semantic",
     )
@@ -542,15 +544,184 @@ def test_changed_vault_rejection_halts_safely_without_writes_or_stale_search(tmp
 
     for _ in range(150):
         st2 = launcher.run_status(run_id2)
-        if st2.get("outcome") and not launcher._active_run_id:
+        if not st2.get("active") and not launcher._active_run_id:
             break
         time.sleep(0.1)
 
     status_after_2 = launcher.get_vault_sync_status()
     assert status_after_2["indexed_vectors"] == initial_vectors
     assert status_after_2["fresh"] is False
+    assert embedder.embed_calls > prev_embeds
 
     launcher.close()
+
+
+def test_g3_core_change_sync_rejection_fails_closed(tmp_path: Path):
+    """G.3: If Core itself changed and user rejects sync, run must FAIL CLOSED without snapshot fallback."""
+    import time
+    vault = tmp_path / "vault_core_reject"
+    vault.mkdir()
+    core_note = _create_vault_base_note(vault, "note1.md", "Core Anchor", "Original authentic core principle.")
+    vdb = tmp_path / "vdb_core_reject"
+    vdb.mkdir()
+    staging = tmp_path / "staging_core_reject"
+    staging.mkdir()
+    audit = tmp_path / "audit_core_reject"
+    audit.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "vault": {"root": str(vault)},
+            "vector_db": {"root": str(vdb)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    embedder = DummyEmbedder()
+    launcher._embedder = embedder
+    launcher.authorize_vault_sync(str(vault))
+    initial_embed_calls = embedder.embed_calls
+
+    # Mutate Core note after authorization
+    core_note.write_text(
+        "---\nid: authentic_core\ntitle: Core Anchor\ncanonical_type: Core\ndraft: false\n---\n# Core Anchor\nMutated core principle.\n",
+        encoding="utf-8",
+    )
+
+    res = launcher.start_run(
+        input_text="Synthetic input text with enough letters for testing Core change rejection fail closed.",
+        source_mode="personal_vault",
+        retrieval_mode="semantic",
+    )
+    run_id = res["run_id"]
+
+    for _ in range(150):
+        if launcher.state().get("pending_sync_approval"):
+            break
+        time.sleep(0.1)
+
+    pending_info = launcher.state()["pending_sync_approval"]
+    launcher.decide_vault_sync(run_id, pending_info["vault_id"], "reject", approval_id=pending_info["approval_id"])
+
+    for _ in range(150):
+        st = launcher.run_status(run_id)
+        if st.get("terminal_outcome") and not launcher._active_run_id:
+            break
+        time.sleep(0.1)
+
+    st = launcher.run_status(run_id)
+    assert st.get("outcome") == "FAILED"
+    assert st.get("error_code") == "core_hash_mismatch"
+    assert embedder.embed_calls == initial_embed_calls
+    launcher.close()
+
+
+def test_i2_post_restart_read_only_snapshot_and_fail_closed_states(tmp_path: Path):
+    """I.2 / G.3: After restart, valid zero-drift snapshot succeeds read-only; drift/tamper/manifest errors fail closed."""
+    from src.living_authenticity.knowledge.vault.sync import inspect_vault_index_drift
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+    from src.living_authenticity.knowledge.vault.core_validator import validate_and_load_core
+
+    vault = tmp_path / "vault_restart"
+    vault.mkdir()
+    _create_vault_base_note(vault, "note1.md", "Core Anchor", "Core content for restart verification.")
+    note2 = vault / "note2.md"
+    note2.write_text("# Note 2\nOrdinary content anchored before restart.", encoding="utf-8")
+    vdb = tmp_path / "vdb_restart"
+    vdb.mkdir()
+    staging = tmp_path / "staging_restart"
+    staging.mkdir()
+    audit = tmp_path / "audit_restart"
+    audit.mkdir()
+
+    paths = {
+        "vault": {"root": str(vault)},
+        "vector_db": {"root": str(vdb)},
+        "staging": {"root": str(staging)},
+        "audit": {"root": str(audit)},
+    }
+    l1 = Launcher(paths=paths, llm_config={"llm": {"provider": "disabled"}})
+    l1._embedder = DummyEmbedder()
+    auth = l1.authorize_vault_sync(str(vault))
+    assert auth["indexed"] is True
+    v_id = auth["vault_id"]
+    l1.close()
+
+    # Restart simulation: fresh Launcher (unauthorized sync session)
+    l2 = Launcher(paths=paths, llm_config={"llm": {"provider": "disabled"}})
+    l2._embedder = DummyEmbedder()
+    assert not l2._vault_sync_session.is_authorized
+
+    # All 5 I.2 checks succeed -> read-only retrieval succeeds cleanly
+    report = l2._execute_run(
+        run_id="run-post-restart-ok",
+        input_text="Synthetic input text with enough letters for post-restart read-only retrieval check.",
+        mode_value="personal_vault",
+        retrieval_mode="semantic",
+    )
+    assert report is not None
+    run_info = l2._vault_sync_run_info["run-post-restart-ok"]
+    assert run_info["sync_authorized"] is False
+    assert run_info["snapshot_verified"] is True
+    assert run_info["snapshot_stale"] is False
+    assert run_info["index_fresh"] is True
+
+    # Ordinary note drift after restart MUST fail closed with snapshot_drift_detected
+    note2.write_text("# Note 2\nModified on disk while offline after restart.", encoding="utf-8")
+    with pytest.raises(AdapterError) as exc_drift:
+        l2._execute_run(
+            run_id="run-post-restart-drift",
+            input_text="Synthetic input text with enough letters for post-restart drift rejection.",
+            mode_value="personal_vault",
+            retrieval_mode="semantic",
+        )
+    assert exc_drift.value.error_code == "snapshot_drift_detected"
+
+    # Restore note2, then tamper Core hash in store metadata -> fails with core_hash_mismatch
+    note2.write_text("# Note 2\nOrdinary content anchored before restart.", encoding="utf-8")
+    index_dir = resolve_vault_index_dir(str(vdb), str(vault))
+    mgr = LanceDBManager(db_path=str(index_dir))
+    orig_meta = mgr.get_metadata()
+
+    def _overwrite_meta_raw(payload_dict: dict) -> None:
+        tbl = mgr.db.open_table("index_metadata")
+        tbl.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
+            [{"id": "meta", "payload": json.dumps(payload_dict, ensure_ascii=False)}]
+        )
+
+    bad_hash_meta = dict(orig_meta)
+    bad_hash_meta["core_hash"] = "0" * 64
+    _overwrite_meta_raw(bad_hash_meta)
+
+    with pytest.raises(AdapterError) as exc_core:
+        l2._execute_run(
+            run_id="run-post-restart-core-hash",
+            input_text="Synthetic input text with enough letters for core hash mismatch check.",
+            mode_value="personal_vault",
+            retrieval_mode="semantic",
+        )
+    assert exc_core.value.error_code == "core_hash_mismatch"
+
+    # Tamper manifest -> manifest_missing_or_incomplete
+    no_manifest_meta = dict(orig_meta)
+    no_manifest_meta["manifest"] = {}
+    _overwrite_meta_raw(no_manifest_meta)
+    val_core = validate_and_load_core("personal_vault", vault_root=str(vault), pipeline=EvidenceFirstPipeline())
+    res_manifest = inspect_vault_index_drift(str(vault), str(vdb), validated_core=val_core, pipeline=EvidenceFirstPipeline())
+    assert res_manifest["usable"] is False
+    assert res_manifest["error_code"] == "manifest_missing_or_incomplete"
+
+    # Tamper core_vector_digest -> snapshot_integrity_failure
+    bad_digest_meta = dict(orig_meta)
+    bad_digest_meta["core_vector_digest"] = "f" * 64
+    _overwrite_meta_raw(bad_digest_meta)
+    res_digest = inspect_vault_index_drift(str(vault), str(vdb), validated_core=val_core, pipeline=EvidenceFirstPipeline())
+    assert res_digest["usable"] is False
+    assert res_digest["error_code"] == "snapshot_integrity_failure"
+
+    l2.close()
+
 
 
 def test_changed_vault_approval_performs_explicit_sync(tmp_path: Path):

@@ -222,3 +222,32 @@ def test_translation_status_failed_and_unverifiable():
         status=TranslationStatus.UNVERIFIABLE,
     )
     assert rec_unv.status == "unverifiable"
+
+
+def test_bidi_isolate_codepoints_and_persian_digit_handling():
+    """Phase 5 Task 6: Exact Unicode LRI/RLI/PDI codepoints and ASCII-only numeric isolation."""
+    assert ord(bidi.LRI) == 0x2066
+    assert ord(bidi.RLI) == 0x2067
+    assert ord(bidi.PDI) == 0x2069
+    # Persian digits remain RTL without LRI wrapper; ASCII IDs get LRI..PDI
+    sample = "مرحله ۱ شناسه rec-12"
+    isolated = bidi.isolate_machine_segments(sample)
+    assert "مرحله ۱ شناسه" in isolated
+    assert f"{bidi.LRI}rec-12{bidi.PDI}" in isolated
+
+
+def test_present_staging_note_detects_persian_source_language():
+    """I.4 / Task 6: Persian staging note detects source_language='fa' cleanly instead of hardcoding 'en'."""
+    class _FaNote:
+        title = "یادداشت دانش"
+        body = "محتوای اصیل به زبان فارسی برای ثبت در پیش‌نویس."
+        query_unit_id = "ku-fa-1"
+
+    rec_fa = present_staging_note(_FaNote(), "fa")
+    assert rec_fa.source_language == "fa"
+    assert rec_fa.target_language == "fa"
+    assert rec_fa.status == TranslationStatus.CURRENT
+    rec_en = present_staging_note(_FaNote(), "en")
+    assert rec_en.source_language == "fa"
+    assert rec_en.target_language == "en"
+    assert rec_en.status == TranslationStatus.UNAVAILABLE

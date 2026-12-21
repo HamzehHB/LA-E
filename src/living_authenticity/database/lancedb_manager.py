@@ -10,6 +10,11 @@ import pyarrow as pa
 
 from Config.settings import PATHS
 from src.living_authenticity.database.schema import KNOWLEDGE_VECTOR_SCHEMA
+from src.living_authenticity.security.path_boundary import (
+    PathOutsideBoundaryError,
+    PathSymlinkError,
+    validate_no_symlink_path,
+)
 
 
 class DatabaseError(Exception):
@@ -39,8 +44,21 @@ class VaultMetadataCorruptionError(VaultMetadataError):
 class LanceDBManager:
     def __init__(self, db_path=None):
         target = db_path if db_path is not None else PATHS["vector_db"]["lancedb"]
+        try:
+            validated_target = validate_no_symlink_path(
+                target,
+                must_exist=False,
+                must_be_dir=True,
+                check_children=True,
+            )
+        except (PathSymlinkError, PathOutsideBoundaryError) as exc:
+            err = DatabaseOperationError(
+                f"Vector database path rejected by symlink/boundary security policy: {exc}"
+            )
+            setattr(err, "error_code", "snapshot_integrity_failure")
+            raise err from exc
         self.db_path = str(target)
-        self.db = lancedb.connect(target)
+        self.db = lancedb.connect(str(validated_target))
 
     def create_knowledge_vector_table(self):
         return self.db.create_table(

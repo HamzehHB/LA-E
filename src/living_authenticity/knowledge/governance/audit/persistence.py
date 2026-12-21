@@ -122,7 +122,9 @@ def audit_storage_category(record) -> str:
 
 _FORBIDDEN_RECORD_KEYS = frozenset({
     "credential", "credentials", "secret", "secrets", "token",
-    "api_key", "apikey", "password", "credential_env_value",
+    "api_key", "apikey", "password", "passwd", "credential_env_value",
+    "authorization", "bearer", "private_key", "access_token",
+    "refresh_token", "secret_key", "client_secret",
 })
 
 

@@ -484,3 +484,63 @@ def test_lancedb_manager_store_anti_bypass_eight_cases(
         assert row["core_hash"] == ""
         # Caller CANNOT forge core_vec_ IDs
         assert not str(row["id"]).startswith("core_vec_")
+
+
+def test_nan_inf_vector_rejected_and_vcount_zero_with_core_fails_closed(tmp_path):
+    """NaN/Inf vectors are rejected and v_count == 0 with validated_core fails closed with error_code='core_missing'."""
+    from src.living_authenticity.database.lancedb_manager import DatabaseOperationError
+    from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
+        _validate_vector_output,
+    )
+    from tests._test_core_helpers import build_test_validated_core
+
+    with pytest.raises(ValueError, match="non-finite"):
+        _validate_vector_output([0.1, float("nan"), 0.3], expected_dim=3)
+    with pytest.raises(ValueError, match="non-finite"):
+        _validate_vector_output([0.1, float("inf"), 0.3], expected_dim=3)
+
+    db_dir = tmp_path / "empty_core_fail_closed"
+    store = LanceDBManager(str(db_dir))
+    store.create_knowledge_vector_table()
+    embedder = DeterministicEmbedder(dimension=VECTOR_DIMENSION)
+    core_u = KnowledgeUnit(
+        id="c1",
+        source="01 Core/core.md",
+        original_text="Core thesis.",
+        meaning="Core thesis.",
+        cleaned_text="Core thesis.",
+        normalized_text="core thesis.",
+        position=0,
+    )
+    val_core = build_test_validated_core(units=[core_u], source_path="01 Core/core.md", core_hash="abc123")
+    retriever = LanceDBVectorRetriever(
+        embedding_service=embedder,
+        db_manager=store,
+        validated_core=val_core,
+        raise_on_integrity_error=True,
+    )
+    q = KnowledgeUnit(id="q-core-missing", source="q.md", original_text="Query text.", meaning="Query text.")
+    with pytest.raises(DatabaseOperationError) as exc_info:
+        retriever.retrieve(q, corpus=[])
+    assert getattr(exc_info.value, "error_code", "") == "core_missing"
+
+
+def test_retriever_overfetch_handles_self_exclusion_and_trims_to_k(tmp_path):
+    """Over-fetching excludes query self-hit and trims results cleanly to max_candidates=k."""
+    db_dir = tmp_path / "overfetch_db"
+    store = LanceDBManager(str(db_dir))
+    store.create_knowledge_vector_table()
+    embedder = DeterministicEmbedder(dimension=VECTOR_DIMENSION)
+
+    q_text = "Exact query text that is also stored in the index."
+    store.store(q_text, embedder.embed(q_text), {"source": "q.md", "position": 0}, record_id="q-self")
+    for idx in range(5):
+        txt = f"Distinct candidate knowledge unit number {idx} about authenticity."
+        store.store(txt, embedder.embed(txt), {"source": f"doc_{idx}.md", "position": idx}, record_id=f"doc-{idx}")
+    store.save_metadata({"status": "fresh", "indexed_vectors": 6})
+
+    retriever = LanceDBVectorRetriever(embedding_service=embedder, db_manager=store, max_candidates=2)
+    query = KnowledgeUnit(id="q-self", source="q.md", original_text=q_text, meaning=q_text)
+    res = retriever.retrieve(query, corpus=[])
+    assert len(res.candidates) == 2
+    assert all(c.unit_id != "q-self" for c in res.candidates)

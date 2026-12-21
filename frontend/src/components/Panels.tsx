@@ -23,21 +23,34 @@ export function TranslateAction({
   const [loading, setLoading] = useState(false);
   const [record, setRecord] = useState<TranslateResponse | null>(null);
   const [open, setOpen] = useState(false);
+  const [targetOverride, setTargetOverride] = useState<"en" | "fa" | null>(null);
 
-  const handleTranslate = async () => {
+  const currentTarget: "en" | "fa" = targetOverride ?? (state.appLanguage === "fa" ? "fa" : "en");
+
+  const runTranslate = async (target: "en" | "fa") => {
     if (!text) {
       setOpen((v) => !v);
       return;
     }
     setLoading(true);
-    const target = state.appLanguage === "fa" ? "fa" : "en";
     const res = await liveTranslate(text, target, sourceLang, sourceKind, recordId);
     setLoading(false);
     setRecord(res);
     setOpen(true);
   };
 
-  const currentTarget = state.appLanguage === "fa" ? "fa" : "en";
+  const handleTranslate = async () => {
+    await runTranslate(currentTarget);
+  };
+
+  const handleToggleTarget = async () => {
+    const nextTarget: "en" | "fa" = currentTarget === "fa" ? "en" : "fa";
+    setTargetOverride(nextTarget);
+    if (open && text) {
+      await runTranslate(nextTarget);
+    }
+  };
+
   const expectedHash = text ? computeSha256(text) : "";
 
   // 1. Unavailable: status is unavailable/failed or no translated text exists
@@ -109,10 +122,19 @@ export function TranslateAction({
       >
         {loading ? t("ui.translate.translating") : t("ui.translate.action")}
       </button>
-      {open && record && record.translated_text && (
+      <button
+        type="button"
+        className="translate-target-btn"
+        aria-label={`Target language: ${currentTarget.toUpperCase()}`}
+        disabled={loading}
+        onClick={() => void handleToggleTarget()}
+      >
+        {currentTarget.toUpperCase()}
+      </button>
+      {open && record && (record.translated_text || isUnavailable) && (
         <div role="note" className="translate-result">
           <div className="translate-meta">
-            {isUnavailable && <span className="translate-badge status-unavailable">{record.status || "unavailable"}</span>}
+            {isUnavailable && <span className="translate-badge status-unavailable">{record.status || t("ui.status.unavailable")}</span>}
             {isUnverifiable && <span className="translate-badge translate-unverifiable">{t("ui.status.unverifiable")}</span>}
             {isStale && <span className="translate-badge translate-stale">{t("ui.status.stale")}</span>}
             {isCurrent && <span className="translate-badge status-current">{t("ui.status.current")}</span>}
@@ -127,7 +149,7 @@ export function TranslateAction({
               <span className="translate-badge on-demand">{t("ui.status.onDemand")}</span>
             )}
           </div>
-          <p>{record.translated_text}</p>
+          <p>{record.translated_text && record.translated_text.trim() ? record.translated_text : t("ui.translate.unavailable")}</p>
         </div>
       )}
     </div>
@@ -255,8 +277,8 @@ export function ProcessingResult() {
 
   const confScore = state.run.confidence_score !== undefined
     ? state.run.confidence_score.toFixed(2)
-    : "0.89";
-  const confBand = state.run.confidence_score_band || state.run.confidence_level || "high";
+    : "—";
+  const confBand = state.run.confidence_score_band || state.run.confidence_level || "unassessed";
 
   return (
     <section aria-label={t("ui.result.title")} className="panel result-panel">
@@ -270,10 +292,10 @@ export function ProcessingResult() {
         {showProposal && (
           <div className="badges-cluster">
             <span className="badge-chip class-chip">
-              CLASS: <strong>{state.run.classification_type || "Observation"}</strong>
+              CLASS: <strong>{state.run.classification_type || "—"}</strong>
             </span>
             <span className="badge-chip action-chip">
-              PROPOSAL TYPE: <strong>{state.run.proposal_action || "CREATE"}</strong>
+              PROPOSAL TYPE: <strong>{state.run.proposal_action || "—"}</strong>
             </span>
             <span className="badge-chip conf-chip">
               CONFIDENCE: <strong>{confScore}</strong> ({confBand})
@@ -362,8 +384,8 @@ export function ProcessingResult() {
                 </div>
                 <p className="err-desc">
                   {state.appLanguage === "fa"
-                    ? "تغییراتی در یادداشت‌های Vault شناسایی شد. قبل از بازیابی، همگام‌سازی با ایندکس برداری نیاز به تأیید صریح شما دارد. در صورت رد، اجرای فعلی بدون تغییر و بدون استفاده از داده‌های قدیمی متوقف می‌شود."
-                    : "Changes were detected in the Obsidian Vault. Synchronization updates the persistent vector/lexical index before candidate retrieval proceeds. If rejected, the active run terminates safely without writing to the index and without querying stale data."}
+                    ? "تغییراتی در یادداشت‌های Vault شناسایی شد. با تأیید، ایندکس برداری پایدار پیش از بازیابی به‌روزرسانی می‌شود. در صورت رد، اگر تغییر فقط در یادداشت‌های عادی باشد بازیابی به صورت فقط‌خواندنی روی تصویر قبلی تأییدشده ادامه می‌یابد (بدون نوشتن در پایگاه داده)، اما خطای هسته یا یکپارچگی متوقف می‌شود."
+                    : "Changes were detected in the Obsidian Vault. Approving updates the persistent vector index before candidate retrieval proceeds. If rejected, ordinary-note drift falls back to strictly read-only retrieval on the verified prior snapshot (no DB writes), while Core or integrity failures fail closed."}
                 </p>
               </div>
             </div>
@@ -407,7 +429,7 @@ export function ProcessingResult() {
                 className="btn reject"
                 onClick={() => void liveDecideVaultSync("reject")}
               >
-                {state.appLanguage === "fa" ? "رد و توقف امن" : "Reject & Stop Run"}
+                {state.appLanguage === "fa" ? "رد و استفاده از تصویر قبلی" : "Reject & Use Prior Snapshot"}
               </button>
               <button
                 type="button"
@@ -577,7 +599,6 @@ export function ProcessingResult() {
               text={state.run.edited_body ?? state.run.proposal_body}
               sourceKind="proposal"
               recordId={state.run.proposal_hash}
-              sourceLang={state.stagingLanguage}
             />
             <div className="identity-labels" style={{ fontSize: "0.75rem", fontFamily: "var(--font-mono, monospace)" }}>
               {state.run.run_id && (
@@ -945,7 +966,6 @@ export function Journals() {
                 text={currentStaging.excerpt || currentStaging.title}
                 sourceKind="staging_note"
                 recordId={currentStaging.id || currentStaging.proposalHash || currentStaging.record_id || currentStaging.proposal_hash}
-                sourceLang={state.stagingLanguage}
               />
             </div>
           ) : (
@@ -1173,10 +1193,14 @@ export function Composer() {
 
   const MIN_LETTERS = 50;
   const { letterCount, tokenCount } = useMemo(() => {
-    const letters = text.match(/\p{L}/gu);
-    const tokens = text.match(/[\p{L}\p{N}_\u200c]+/gu);
+    const normalized = text.normalize("NFC");
+    const letters = normalized.match(/\p{L}/gu);
+    const filteredLetters = letters
+      ? letters.filter((ch) => ch !== "\u0640").length
+      : 0;
+    const tokens = normalized.match(/[\p{L}\p{N}_\u200c]+/gu);
     return {
-      letterCount: letters ? letters.length : 0,
+      letterCount: filteredLetters,
       tokenCount: tokens ? tokens.length : 0,
     };
   }, [text]);

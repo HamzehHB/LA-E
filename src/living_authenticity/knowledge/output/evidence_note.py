@@ -115,9 +115,9 @@ def _render_body(query, proposal, classification, confidence,
     lines.append("Core relevance: "
                  + (proposal.core_relevance or "(none recorded)"))
     if filter_outcome is not None:
-        lines.append("Filter verdict: " + str(filter_outcome.verdict))
+        lines.append("Filter verdict: " + str(getattr(filter_outcome, "verdict", "") or ""))
         lines.append("Filter basis: "
-                     + (filter_outcome.basis or "(none recorded)"))
+                     + (str(getattr(filter_outcome, "basis", "") or "") or "(none recorded)"))
     lines.append("")
     lines.append("## Retrieved Context")
     lines.append("")
@@ -147,7 +147,9 @@ def _render_body(query, proposal, classification, confidence,
     if confidence is not None:
         gaps.extend(confidence.uncertainties)
     if filter_outcome is not None:
-        gaps.extend(list(filter_outcome.uncertainties))
+        filter_uncerts = getattr(filter_outcome, "uncertainties", None)
+        if filter_uncerts:
+            gaps.extend(list(filter_uncerts))
     if gaps:
         for item in sorted(set(gaps)):
             lines.append("- " + item)
@@ -175,7 +177,9 @@ class DeterministicObsidianGenerator(ObsidianNoteGenerator):
         return self._strategy
 
     def generate(self, query, proposal=None, classification=None,
-                 confidence=None) -> GeneratedNote:
+                 confidence=None, retrieval=None, comparisons=(),
+                 relation=None, core=None,
+                 filter_outcome=None) -> GeneratedNote:
         """Render ``proposal`` plus supporting context as one note."""
         if not isinstance(query, KnowledgeUnit):
             raise TypeError("query must be a KnowledgeUnit")
@@ -206,11 +210,23 @@ class DeterministicObsidianGenerator(ObsidianNoteGenerator):
             raise ValueError("unsupported confidence level")
         pairs = _frontmatter_pairs(proposal, classification, confidence)
         front = _render_frontmatter(pairs)
-        body = _render_body(query, proposal, classification, confidence)
+        body = _render_body(
+            query,
+            proposal,
+            classification,
+            confidence,
+            retrieval=retrieval,
+            comparisons=comparisons or (),
+            relation=relation,
+            core=core,
+            filter_outcome=filter_outcome,
+        )
         markdown = front + "\n\n" + body + "\n"
         gaps = list(proposal.uncertainties)
         if confidence is not None:
             gaps.extend(confidence.uncertainties)
+        if filter_outcome is not None and getattr(filter_outcome, "uncertainties", None):
+            gaps.extend(list(filter_outcome.uncertainties))
         return GeneratedNote(
             query_unit_id=query.id,
             query_source=query.source,

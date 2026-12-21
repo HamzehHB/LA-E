@@ -221,11 +221,6 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         return ()
 
     retrieval_candidates = _tuple("retrieval_candidates")
-    if not retrieval_candidates and proposal is not None:
-        evidence = tuple(getattr(proposal, "evidence", ()) or ())
-        retrieval_candidates = tuple(
-            {"unit_id": str(item)} for item in evidence
-            if isinstance(item, str) and item)
     default_errors = _str_tuple("errors")
     if not default_errors:
         # Preserve failure/stopping reasons as the error channel where

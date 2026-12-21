@@ -191,3 +191,13 @@ class TestAuditNarrative:
         assert trans_rec.translator == "template-fallback"
         assert trans_rec.status == "current"
         assert "گزارش حسابرسی" in trans_rec.translated_text
+
+    def test_persian_narrative_isolates_unbackticked_tokens_outside_backticks(self):
+        from src.living_authenticity.localization.bidi_core import LRI, PDI
+
+        rec = _sample_record()
+        narrative_fa = generate_lifecycle_narrative(rec, language="fa")
+        assert f"{LRI}rec-test-1234{PDI}" in narrative_fa
+        assert "`hash-abc-123`" in narrative_fa
+        assert f"{LRI}`hash-abc-123`{PDI}" not in narrative_fa
+        assert "`ku-narrative-test`" in narrative_fa

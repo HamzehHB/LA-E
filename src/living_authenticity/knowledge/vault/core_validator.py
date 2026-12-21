@@ -25,7 +25,11 @@ import yaml
 
 from Config.settings import ROOT as REPOSITORY_ROOT
 from src.living_authenticity.knowledge.ingestion.extraction.knowledge_unit import KnowledgeUnit
-from src.living_authenticity.security.path_boundary import PathBoundary
+from src.living_authenticity.security.path_boundary import (
+    PathBoundary,
+    find_symlink_component,
+    is_symlink_or_junction,
+)
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[4] / "Knowledge-Schema.yaml"
 _ALLOWED_SUFFIXES = frozenset({".md"})
@@ -813,7 +817,8 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
         )
 
     root = Path(vault_root)
-    if root.is_symlink() or not root.is_dir():
+    symlink_part = find_symlink_component(vault_root)
+    if symlink_part is not None or is_symlink_or_junction(root) or not root.is_dir():
         raise CoreResolutionError(
             CoreFailureCategory.CONFIG_UNAVAILABLE,
             f"Vault root is not an existing directory or is a symlink: {vault_root}",
@@ -833,6 +838,13 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
     core_folder_name = resolve_schema_core_folder()
     core_dir = root / core_folder_name
 
+    if find_symlink_component(core_dir) is not None or is_symlink_or_junction(core_dir):
+        raise CoreResolutionError(
+            CoreFailureCategory.SECURITY_VIOLATION,
+            f"Core directory is a symlink or junction, which is prohibited: {core_dir}",
+            path=str(core_dir),
+        )
+
     try:
         boundary.validate(str(core_dir))
     except Exception as exc:
@@ -842,13 +854,6 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
             path=str(core_dir),
             cause=exc,
         ) from exc
-
-    if core_dir.is_symlink():
-        raise CoreResolutionError(
-            CoreFailureCategory.SECURITY_VIOLATION,
-            f"Core directory is a symlink, which is prohibited: {core_dir}",
-            path=str(core_dir),
-        )
 
     if not core_dir.exists():
         raise CoreResolutionError(
@@ -878,6 +883,13 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
     unexpected_entries: list[Path] = []
 
     for entry in entries:
+        if find_symlink_component(entry) is not None or is_symlink_or_junction(entry):
+            raise CoreResolutionError(
+                CoreFailureCategory.SECURITY_VIOLATION,
+                f"Entry inside Core directory is a symlink or junction: {entry.name}",
+                path=str(entry),
+            )
+
         try:
             boundary.validate(str(entry))
         except Exception as exc:
@@ -887,13 +899,6 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
                 path=str(entry),
                 cause=exc,
             ) from exc
-
-        if entry.is_symlink():
-            raise CoreResolutionError(
-                CoreFailureCategory.SECURITY_VIOLATION,
-                f"Entry inside Core directory is a symlink: {entry.name}",
-                path=str(entry),
-            )
 
         if entry.is_dir():
             unexpected_entries.append(entry)
@@ -949,6 +954,13 @@ def _validate_examples_mode_core(
         else repo_root / "examples" / "bounded_local_integration"
     )
 
+    if find_symlink_component(root) is not None or is_symlink_or_junction(root):
+        raise CoreResolutionError(
+            CoreFailureCategory.SECURITY_VIOLATION,
+            f"Test Mode root is or traverses a symlink or junction: {root}",
+            path=str(root),
+        )
+
     try:
         boundary = PathBoundary(str(root))
     except Exception as exc:
@@ -961,6 +973,13 @@ def _validate_examples_mode_core(
 
     core_dir = root / "core"
 
+    if find_symlink_component(core_dir) is not None or is_symlink_or_junction(core_dir):
+        raise CoreResolutionError(
+            CoreFailureCategory.SECURITY_VIOLATION,
+            f"Test Mode Core directory is a symlink or junction: {core_dir}",
+            path=str(core_dir),
+        )
+
     try:
         boundary.validate(str(core_dir))
     except Exception as exc:
@@ -970,13 +989,6 @@ def _validate_examples_mode_core(
             path=str(core_dir),
             cause=exc,
         ) from exc
-
-    if core_dir.is_symlink():
-        raise CoreResolutionError(
-            CoreFailureCategory.SECURITY_VIOLATION,
-            f"Test Mode Core directory is a symlink: {core_dir}",
-            path=str(core_dir),
-        )
 
     if not core_dir.exists():
         raise CoreResolutionError(
@@ -1012,6 +1024,13 @@ def _validate_examples_mode_core(
     unexpected: list[str] = []
     md_files: list[Path] = []
     for entry in entries:
+        if find_symlink_component(entry) is not None or is_symlink_or_junction(entry):
+            raise CoreResolutionError(
+                CoreFailureCategory.SECURITY_VIOLATION,
+                f"Entry inside Test Mode Core directory is a symlink or junction: {entry.name}",
+                path=str(entry),
+            )
+
         try:
             boundary.validate(str(entry))
         except Exception as exc:
@@ -1021,13 +1040,6 @@ def _validate_examples_mode_core(
                 path=str(entry),
                 cause=exc,
             ) from exc
-
-        if entry.is_symlink():
-            raise CoreResolutionError(
-                CoreFailureCategory.SECURITY_VIOLATION,
-                f"Entry inside Test Mode Core directory is a symlink: {entry.name}",
-                path=str(entry),
-            )
 
         if entry.is_dir():
             unexpected.append(f"{entry.name}/")
@@ -1073,6 +1085,12 @@ def _validate_core_note_file(
     pipeline: Any = None,
 ) -> ValidatedCore:
     """Validate frontmatter, content, and units for a single active Core note."""
+    if find_symlink_component(file_path) is not None or is_symlink_or_junction(file_path):
+        raise CoreResolutionError(
+            CoreFailureCategory.SECURITY_VIOLATION,
+            f"Core note path contains a symlink or junction, which is prohibited: {file_path}",
+            path=str(file_path),
+        )
     try:
         stat_before = file_path.stat()
         raw_bytes = file_path.read_bytes()

@@ -88,7 +88,8 @@ def tkinter_pick(purpose: str):
 
 
 def validate_purpose(purpose: str, path: str,
-                     paths=None, allow_test_output: bool = False) -> tuple:
+                     paths=None, allow_test_output: bool = False,
+                     source_mode: str = "") -> tuple:
     """Backend-authoritative validation of one selected path.
 
     Returns ``(status, display, reason)``. Reuses the existing guards:
@@ -106,11 +107,17 @@ def validate_purpose(purpose: str, path: str,
         resolve_authorized_staging_root,
         resolve_guarded_roots,
     )
-    from src.living_authenticity.security.path_boundary import PathBoundary
+    from src.living_authenticity.security.path_boundary import (
+        PathBoundary,
+        find_symlink_component,
+    )
 
     if not isinstance(path, str) or not path.strip():
         return (STATUS_INVALID, "", "empty path")
-    candidate = Path(path)
+    symlink_part = find_symlink_component(path)
+    if symlink_part is not None:
+        return (STATUS_INVALID, "", f"selected path is a symlink or junction: {symlink_part}")
+    candidate = Path(path.strip()).expanduser()
     if candidate.is_symlink():
         return (STATUS_INVALID, "", "selected path is a symlink")
     if not candidate.is_dir():
@@ -153,9 +160,14 @@ def validate_purpose(purpose: str, path: str,
         data = paths if isinstance(paths, dict) else {}
         vault_value = data.get("obsidian", {}).get("vault", "")
         vault = vault_value if isinstance(vault_value, str) else ""
+        prod_vdb = (
+            resolve_production_vector_db(data)
+            if (allow_test_output or source_mode == "examples")
+            else ""
+        )
         eligible, reason, _check = check_vector_store_eligible(
             path,
-            resolve_production_vector_db(data),
+            prod_vdb,
             vault,
             resolve_authorized_audit_root(data),
             resolve_authorized_staging_root(data),
@@ -168,14 +180,15 @@ def validate_purpose(purpose: str, path: str,
 
 
 def pick_and_validate(purpose: str, picker=None,
-                      paths=None, allow_test_output: bool = False) -> tuple:
+                      paths=None, allow_test_output: bool = False,
+                      source_mode: str = "") -> tuple:
     """Run the native picker, then validate the result authoritatively."""
     purpose = normalize_purpose(purpose)
     choose = picker if picker is not None else tkinter_pick
     status, path, reason = choose(purpose)
     if status != STATUS_CONFIGURED:
         return (status, "", reason)
-    return validate_purpose(purpose, path, paths, allow_test_output=allow_test_output)
+    return validate_purpose(purpose, path, paths, allow_test_output=allow_test_output, source_mode=source_mode)
 
 
 __all__ = [
