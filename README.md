@@ -147,7 +147,8 @@ Implemented foundations include:
 - Canonical bilingual lifecycle narrative generation (English and Persian)
   and traceable translation records (`build_narrative_translation_record`),
   coordinated with the independent `Knowledge Language` domains (`app`, `staging`, `audit` in `en`/`fa`)
-  so `Audit` and `Staging` outputs honor their selected domain language alongside universal on-demand `Translate`:
+  so `Audit` narratives honor `language.audit` while `Staging` preserves the original source knowledge language
+  without automatic translation (`language.staging` is recorded as preference metadata), alongside universal on-demand `Translate`:
   strict fallback provenance attribution (`"template-fallback"` on custom
   translator failures, never falsely claiming `"custom-translator"`),
   custom notes preservation, stale detection (`is_narrative_translation_stale`),

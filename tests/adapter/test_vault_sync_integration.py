@@ -1812,3 +1812,318 @@ def test_pending_sync_approval_state_transition_boundary_invariants():
     assert pending_canc.resolve("cancelled")
     assert pending_canc.state == ApprovalState.CANCELLED
     assert pending_canc.ticket is None
+
+
+def test_sync_error_audit_single_record_preserves_vault_id_and_validates_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """F-5: Sync error audit persists exactly 1 errors/ record preserving vault_id on success,
+    and fails closed when persistence receipt validation fails (no duplicate or false success)."""
+    import time
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+
+    # --- Case 1: Successful sync-error audit via _run_thread writes exactly 1 record with vault_id ---
+    vault = tmp_path / "vault_f5_ok"
+    vault.mkdir()
+    _create_vault_base_note(vault, "note1.md", "Note 1", "Initial core content.")
+    vdb = tmp_path / "vdb_f5_ok"
+    vdb.mkdir()
+    staging = tmp_path / "staging_f5_ok"
+    staging.mkdir()
+    audit = tmp_path / "audit_f5_ok"
+    audit.mkdir()
+
+    events_ok = []
+    launcher_ok = Launcher(
+        paths={
+            "vault": {"root": str(vault)},
+            "vector_db": {"root": str(vdb)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher_ok._sink = lambda payload: events_ok.append(payload)
+    launcher_ok._embedder = DummyEmbedder()
+
+    auth_res = launcher_ok.authorize_vault_sync(str(vault))
+    expected_vault_id = auth_res["vault_id"]
+    (vault / "note2.md").write_text("# Note 2\nDrift triggers approval.", encoding="utf-8")
+    launcher_ok._vault_sync_session.reconcile = lambda ticket=None: {
+        "authorized": True,
+        "vault_id": expected_vault_id,
+        "status": "error",
+        "fresh": False,
+        "error": "Simulated reconciliation failure for F-5",
+    }
+
+    res = launcher_ok.start_run(
+        input_text="Synthetic input text with enough letters for testing F-5 sync error audit contract.",
+        source_mode="personal_vault",
+        retrieval_mode="semantic",
+    )
+    run_id = res["run_id"]
+    for _ in range(450):
+        if launcher_ok.state().get("pending_sync_approval"):
+            break
+        time.sleep(0.1)
+    pending_info = launcher_ok.state()["pending_sync_approval"]
+    assert pending_info is not None, f"pending_sync_approval missing; status={launcher_ok.run_status(run_id)}"
+    launcher_ok.decide_vault_sync(
+        run_id, pending_info["vault_id"], "approve", approval_id=pending_info["approval_id"]
+    )
+    for _ in range(150):
+        st = launcher_ok.run_status(run_id)
+        if not st.get("active") and not launcher_ok._active_run_id:
+            break
+        time.sleep(0.1)
+
+    st_ok = launcher_ok.run_status(run_id)
+    assert st_ok.get("outcome") == "FAILED"
+    assert st_ok.get("audit_persisted") is True
+
+    error_log = audit / "errors" / "audit.jsonl"
+    assert error_log.is_file()
+    run_records = [
+        json.loads(line)
+        for line in error_log.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("run_id") == run_id
+    ]
+    assert len(run_records) == 1, f"Expected exactly 1 errors/ audit record, got {len(run_records)}"
+    assert run_records[0]["vault_id"] == expected_vault_id
+    assert launcher_ok._paused_run is not None
+    assert launcher_ok._paused_run.get("error_record_id") == run_records[0]["record_id"]
+    persisted_evts = [
+        e for e in events_ok if e.get("run_id") == run_id and e.get("kind") == "audit_persisted"
+    ]
+    assert len(persisted_evts) == 1
+    launcher_ok.close()
+
+    # --- Case 2: Invalid persistence receipt fails closed in both direct _execute_run and _run_thread ---
+    audit_bad = tmp_path / "audit_f5_bad"
+    audit_bad.mkdir()
+    events_bad = []
+    launcher_bad = Launcher(
+        paths={
+            "vault": {"root": str(vault)},
+            "vector_db": {"root": str(vdb)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit_bad)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher_bad._sink = lambda payload: events_bad.append(payload)
+    launcher_bad._embedder = DummyEmbedder()
+    launcher_bad.authorize_vault_sync(str(vault))
+    (vault / "note3.md").write_text("# Note 3\nMore drift.", encoding="utf-8")
+    launcher_bad._vault_sync_session.reconcile = lambda ticket=None: {
+        "authorized": True,
+        "vault_id": expected_vault_id,
+        "status": "error",
+        "fresh": False,
+        "error": "Simulated reconciliation failure with invalid receipt",
+    }
+
+    append_calls = []
+
+    def _invalid_receipt_append(self, record):
+        append_calls.append(record)
+        return {
+            "persisted": False,
+            "durability": "failed",
+            "audit_path": str(audit_bad / "errors" / "audit.jsonl"),
+            "record_id": "",
+        }
+
+    monkeypatch.setattr(AuditWriter, "append", _invalid_receipt_append)
+
+    # Direct _persist_sync_error_audit call must record audit_persisted=False and emit audit_failed
+    with pytest.raises(AdapterError) as exc_direct:
+        launcher_bad._persist_sync_error_audit(
+            paths=launcher_bad.paths(),
+            run_id="run-f5-direct",
+            mode_value="personal_vault",
+            active_vault_id=expected_vault_id,
+            raw_error="Direct sync error",
+            report_prefix="Vault vector index reconciliation failed",
+            error_code="snapshot_stale",
+        )
+    assert getattr(exc_direct.value, "_sync_audit_handled", False) is True
+    assert getattr(exc_direct.value, "_sync_audit_persisted", True) is False
+    assert launcher_bad.run_status("run-f5-direct").get("audit_persisted") is False
+    assert any(
+        e.get("run_id") == "run-f5-direct" and e.get("kind") == "audit_failed"
+        for e in events_bad
+    )
+    assert not any(
+        e.get("run_id") == "run-f5-direct" and e.get("kind") == "audit_persisted"
+        for e in events_bad
+    )
+
+    # Via start_run/_run_thread: invalid receipt must stay audit_persisted=False with only 1 append attempt
+    append_calls.clear()
+    res_bad = launcher_bad.start_run(
+        input_text="Synthetic input text with enough letters for testing invalid persistence receipt handling.",
+        source_mode="personal_vault",
+        retrieval_mode="semantic",
+    )
+    run_id_bad = res_bad["run_id"]
+    for _ in range(150):
+        if launcher_bad.state().get("pending_sync_approval"):
+            break
+        time.sleep(0.1)
+    pending_bad = launcher_bad.state()["pending_sync_approval"]
+    assert pending_bad is not None, f"pending_sync_approval missing; status={launcher_bad.run_status(run_id_bad)}"
+    launcher_bad.decide_vault_sync(
+        run_id_bad, pending_bad["vault_id"], "approve", approval_id=pending_bad["approval_id"]
+    )
+    for _ in range(150):
+        st = launcher_bad.run_status(run_id_bad)
+        if not st.get("active") and not launcher_bad._active_run_id:
+            break
+        time.sleep(0.1)
+
+    st_bad = launcher_bad.run_status(run_id_bad)
+    assert st_bad.get("outcome") == "FAILED"
+    assert st_bad.get("audit_persisted") is False
+    assert len(append_calls) == 1, f"Expected single append attempt (no duplicate fallback write), got {len(append_calls)}"
+    failed_evts = [
+        e for e in events_bad if e.get("run_id") == run_id_bad and e.get("kind") == "audit_failed"
+    ]
+    assert len(failed_evts) == 1
+    assert not any(
+        e.get("run_id") == run_id_bad and e.get("kind") == "audit_persisted"
+        for e in events_bad
+    )
+    launcher_bad.close()
+
+
+def test_snapshot_fallback_persists_snapshot_metadata_and_isolates_live_vault_context(
+    tmp_path: Path,
+):
+    """F-3 & S-1: Persisted JSONL AuditRecords capture snapshot_stale/index_fresh/snapshot_verified,
+    and rejected-sync Snapshot Fallback suppresses live-disk vault_context while fresh semantic
+    and lexical runs retain normal vault_context."""
+    import time
+    from tests._synthetic_synthesis import SyntheticSynthesis
+
+    vault = tmp_path / "vault_f3_s1"
+    vault.mkdir()
+    _create_vault_base_note(vault, "note1.md", "Core Anchor", "Stable foundational anchor text.")
+    vdb = tmp_path / "vdb_f3_s1"
+    vdb.mkdir()
+    staging = tmp_path / "staging_f3_s1"
+    staging.mkdir()
+    audit = tmp_path / "audit_f3_s1"
+    audit.mkdir()
+
+    recorded_synths: list[SyntheticSynthesis] = []
+
+    def _make_synth(confirm=None, config=None):
+        s = SyntheticSynthesis(title="Synthetic Review Candidate", body="Review body content.")
+        recorded_synths.append(s)
+        return s
+
+    launcher = Launcher(
+        paths={
+            "vault": {"root": str(vault)},
+            "vector_db": {"root": str(vdb)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        synthesis_factory=_make_synth,
+    )
+    launcher._approval_reader = lambda *args, **kwargs: "n"
+    launcher._embedder = DummyEmbedder()
+
+    # 1. Authorize initial clean sync -> fresh semantic run retains vault_context & persists fresh flags
+    auth_res = launcher.authorize_vault_sync(str(vault))
+    assert auth_res["indexed"] is True
+
+    launcher._execute_run(
+        run_id="run-fresh-sem",
+        input_text="Synthetic input text with enough letters for fresh semantic snapshot metadata verification.",
+        mode_value="personal_vault",
+        retrieval_mode="semantic",
+    )
+    assert recorded_synths[-1].last_vault_context is not None
+    assert len(recorded_synths[-1].last_vault_context) >= 1
+
+    fresh_records = [
+        json.loads(line)
+        for af in audit.rglob("audit.jsonl")
+        for line in af.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("run_id") == "run-fresh-sem"
+    ]
+    assert len(fresh_records) >= 1
+    assert fresh_records[0]["snapshot_stale"] is False
+    assert fresh_records[0]["index_fresh"] is True
+    assert fresh_records[0]["snapshot_verified"] is True
+    launcher._active_run_id = ""
+
+    # 2. Add unindexed live-disk note -> reject sync -> Snapshot Fallback must NOT pass live vault_context
+    #    and persisted JSONL AuditRecord must record snapshot_stale=True, index_fresh=False, snapshot_verified=True
+    (vault / "unindexed_live_note.md").write_text(
+        "# Unindexed Live Note\nSecret live-disk drift content that was declined for sync.",
+        encoding="utf-8",
+    )
+    res_fb = launcher.start_run(
+        input_text="Synthetic input text with enough letters for testing Snapshot Fallback context isolation.",
+        source_mode="personal_vault",
+        retrieval_mode="semantic",
+    )
+    run_id_fb = res_fb["run_id"]
+    for _ in range(450):
+        if launcher.state().get("pending_sync_approval"):
+            break
+        time.sleep(0.1)
+    pending_fb = launcher.state()["pending_sync_approval"]
+    assert pending_fb is not None, f"pending_sync_approval missing; status={launcher.run_status(run_id_fb)}"
+    launcher.decide_vault_sync(
+        run_id_fb, pending_fb["vault_id"], "reject", approval_id=pending_fb["approval_id"]
+    )
+    for _ in range(150):
+        st_fb = launcher.run_status(run_id_fb)
+        if not st_fb.get("active") and not launcher._active_run_id:
+            break
+        time.sleep(0.1)
+
+    # S-1: synthesis must NOT have received live-disk vault_context during Snapshot Fallback
+    assert recorded_synths[-1].last_vault_context is None
+
+    # F-3: persisted JSONL AuditRecord must record exact Snapshot Fallback flags
+    fb_records = [
+        json.loads(line)
+        for af in audit.rglob("audit.jsonl")
+        for line in af.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("run_id") == run_id_fb
+    ]
+    assert len(fb_records) >= 1
+    assert fb_records[0]["snapshot_stale"] is True
+    assert fb_records[0]["index_fresh"] is False
+    assert fb_records[0]["snapshot_verified"] is True
+
+    # 3. Lexical Vault retrieval retains live vault_context and leaves snapshot metadata as None
+    launcher._execute_run(
+        run_id="run-lex-vault",
+        input_text="Synthetic input text with enough letters for lexical Vault mode vault_context check.",
+        mode_value="personal_vault",
+        retrieval_mode="lexical",
+    )
+    assert recorded_synths[-1].last_vault_context is not None
+    assert any(
+        "unindexed_live_note.md" in str(item.get("source", ""))
+        for item in recorded_synths[-1].last_vault_context
+    )
+    lex_records = [
+        json.loads(line)
+        for af in audit.rglob("audit.jsonl")
+        for line in af.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("run_id") == "run-lex-vault"
+    ]
+    assert len(lex_records) >= 1
+    assert lex_records[0]["snapshot_stale"] is None
+    assert lex_records[0]["index_fresh"] is None
+    assert lex_records[0]["snapshot_verified"] is None
+    launcher.close()

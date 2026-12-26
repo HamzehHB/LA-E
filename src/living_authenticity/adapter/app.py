@@ -765,10 +765,13 @@ class Launcher:
 
         Language fields are validated at the boundary and never silently
         ignored. ``app_language`` is the interface language (kept separate
-        from generated content). ``staging_language`` / ``audit_language`` are
-        the requested content languages; the pipeline records them but does
-        not translate generated content (no translation provider exists), so
-        the effective output language is reported honestly on the run.
+        from generated content). ``audit_language`` controls the language of
+        generated Audit lifecycle narratives (``en``/``fa``).
+        ``staging_language`` is recorded as preference metadata; source
+        knowledge and Staging drafts preserve their original source language
+        without automatic translation. On-demand translation (``/api/translate``)
+        uses a configured local LLM provider when available or deterministic
+        fallbacks, and localization status is reported honestly on each run.
         """
         if not isinstance(input_text, str):
             raise AdapterError(
@@ -1135,65 +1138,69 @@ class Launcher:
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
                 exc, stage="infrastructure", category="operational_error"
             )
-            session_audit = self._session_destinations.get("audit", "")
-            authorized_audit = (session_audit.strip()
-                                if isinstance(session_audit, str) else "")
-            if not authorized_audit:
-                authorized_audit = resolve_authorized_audit_root(self.paths())
-
-            audit_persisted = False
-            error_rec_id = ""
-            if authorized_audit and Path(authorized_audit).is_dir():
-                try:
-                    from src.living_authenticity.knowledge.governance.audit import AuditWriter
-                    from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
-                    from src.living_authenticity.knowledge.governance.audit.persistence import (
-                        validate_persistence_receipt,
-                    )
-                    writer = AuditWriter(authorized_audit)
-                    rec = AuditRecord(
-                        run_id=run_id,
-                        operating_mode=mode_value,
-                        terminal_outcome="infrastructure_error",
-                        validation_result="FAILED",
-                        stop_reason=safe_stop_reason,
-                        errors=safe_errors,
-                        resumed_from_run_id=resumed_from_run_id,
-                        resumed_from_record_id=resumed_from_record_id,
-                    )
-                    receipt = writer.append(rec)
-                    is_valid, _ = validate_persistence_receipt(
-                        receipt,
-                        expected_record_id=rec.record_id or None,
-                    )
-                    if is_valid and receipt.get("persisted") is True:
-                        error_rec_id = receipt.get("record_id", "")
-                        audit_persisted = True
-                    else:
-                        audit_persisted = False
-                except Exception:
-                    audit_persisted = False
-
-            if audit_persisted:
-                self._sink({
-                    "kind": "audit_persisted",
-                    "stage": "audit",
-                    "run_id": run_id,
-                    "persisted": True,
-                    "message": f"operational error audit persisted ({type(exc).__name__})",
-                    "audit_mode": "normal",
-                    "audit_partition": "errors",
-                    "audit_partitions": ["errors"],
-                })
+            if getattr(exc, "_sync_audit_handled", False):
+                audit_persisted = bool(getattr(exc, "_sync_audit_persisted", False))
+                error_rec_id = str(getattr(exc, "_sync_audit_record_id", "") or "")
             else:
-                self._sink({
-                    "kind": "audit_failed",
-                    "stage": "audit",
-                    "run_id": run_id,
-                    "message": "operational error audit persistence failed",
-                    "audit_mode": "unconfigured" if not authorized_audit else "failed",
-                    "audit_partition": "errors",
-                })
+                session_audit = self._session_destinations.get("audit", "")
+                authorized_audit = (session_audit.strip()
+                                    if isinstance(session_audit, str) else "")
+                if not authorized_audit:
+                    authorized_audit = resolve_authorized_audit_root(self.paths())
+
+                audit_persisted = False
+                error_rec_id = ""
+                if authorized_audit and Path(authorized_audit).is_dir():
+                    try:
+                        from src.living_authenticity.knowledge.governance.audit import AuditWriter
+                        from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+                        from src.living_authenticity.knowledge.governance.audit.persistence import (
+                            validate_persistence_receipt,
+                        )
+                        writer = AuditWriter(authorized_audit)
+                        rec = AuditRecord(
+                            run_id=run_id,
+                            operating_mode=mode_value,
+                            terminal_outcome="infrastructure_error",
+                            validation_result="FAILED",
+                            stop_reason=safe_stop_reason,
+                            errors=safe_errors,
+                            resumed_from_run_id=resumed_from_run_id,
+                            resumed_from_record_id=resumed_from_record_id,
+                        )
+                        receipt = writer.append(rec)
+                        is_valid, _ = validate_persistence_receipt(
+                            receipt,
+                            expected_record_id=rec.record_id or None,
+                        )
+                        if is_valid and receipt.get("persisted") is True:
+                            error_rec_id = receipt.get("record_id", "")
+                            audit_persisted = True
+                        else:
+                            audit_persisted = False
+                    except Exception:
+                        audit_persisted = False
+
+                if audit_persisted:
+                    self._sink({
+                        "kind": "audit_persisted",
+                        "stage": "audit",
+                        "run_id": run_id,
+                        "persisted": True,
+                        "message": f"operational error audit persisted ({type(exc).__name__})",
+                        "audit_mode": "normal",
+                        "audit_partition": "errors",
+                        "audit_partitions": ["errors"],
+                    })
+                else:
+                    self._sink({
+                        "kind": "audit_failed",
+                        "stage": "audit",
+                        "run_id": run_id,
+                        "message": "operational error audit persistence failed",
+                        "audit_mode": "unconfigured" if not authorized_audit else "failed",
+                        "audit_partition": "errors",
+                    })
 
             core_validator_mod = sys.modules.get(
                 "src.living_authenticity.knowledge.vault.core_validator"
@@ -1594,7 +1601,15 @@ class Launcher:
             summary["active"] = run_id == self._active_run_id
         return summary
 
-    def _load_knowledge_corpus(self, mode_value, pipeline, paths, run_id="", validated_core=None):
+    def _load_knowledge_corpus(
+        self,
+        mode_value,
+        pipeline,
+        paths,
+        run_id="",
+        validated_core=None,
+        include_vault_context: bool = True,
+    ):
         """Load corpus units, core units, and optional vault context according to mode.
 
         Test Mode ("examples"):
@@ -1731,12 +1746,13 @@ class Launcher:
             core_units = list(c_res.units)
 
         vault_context = None
-        try:
-            excerpts, _ = read_vault_context(vault_root)
-            if excerpts:
-                vault_context = excerpts
-        except Exception:
-            vault_context = None
+        if include_vault_context:
+            try:
+                excerpts, _ = read_vault_context(vault_root)
+                if excerpts:
+                    vault_context = excerpts
+            except Exception:
+                vault_context = None
 
         self._sink({
             "kind": "status",
@@ -1785,6 +1801,8 @@ class Launcher:
         auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
         if not auth_audit:
             auth_audit = resolve_authorized_audit_root(paths)
+        audit_persisted = False
+        error_rec_id = ""
         if auth_audit and Path(auth_audit).is_dir():
             try:
                 from src.living_authenticity.knowledge.governance.audit import AuditWriter
@@ -1806,9 +1824,38 @@ class Launcher:
                     resumed_from_record_id=resumed_from_record_id,
                 )
                 receipt = writer.append(rec)
-                validate_persistence_receipt(receipt, expected_record_id=rec.record_id or None)
+                is_valid, _ = validate_persistence_receipt(
+                    receipt, expected_record_id=rec.record_id or None
+                )
+                if is_valid and isinstance(receipt, dict) and receipt.get("persisted") is True:
+                    error_rec_id = str(receipt.get("record_id", "") or "")
+                    audit_persisted = True
+                else:
+                    audit_persisted = False
             except Exception:
-                pass
+                audit_persisted = False
+
+        if audit_persisted:
+            self._sink({
+                "kind": "audit_persisted",
+                "stage": "audit",
+                "run_id": run_id,
+                "persisted": True,
+                "message": "synchronization error audit persisted (errors partition)",
+                "audit_mode": "normal",
+                "audit_partition": "errors",
+                "audit_partitions": ["errors"],
+            })
+        else:
+            self._sink({
+                "kind": "audit_failed",
+                "stage": "audit",
+                "run_id": run_id,
+                "message": "synchronization error audit persistence failed",
+                "audit_mode": "unconfigured" if not auth_audit else "failed",
+                "audit_partition": "errors",
+            })
+
         with self._lock:
             rep = {
                 "run_id": run_id,
@@ -1819,15 +1866,94 @@ class Launcher:
                 "executed": 0,
                 "held": 0,
                 "terminal_outcome": "infrastructure_error",
+                "audit_persisted": audit_persisted,
             }
             if error_code:
                 rep["error_code"] = error_code
             self._reports[run_id] = rep
-        raise AdapterError(
+        err = AdapterError(
             "validation_error",
             f"{report_prefix}: {safe_reason}",
             error_code=error_code,
         )
+        setattr(err, "_sync_audit_handled", True)
+        setattr(err, "_sync_audit_persisted", audit_persisted)
+        setattr(err, "_sync_audit_record_id", error_rec_id)
+        raise err
+
+    def _build_localization_status_event(
+        self,
+        *,
+        run_id: str,
+        staging_language: str,
+        audit_language: str,
+    ) -> dict:
+        """Build an accurate localization status payload distinguishing domain settings,
+        source-language preservation, on-demand provider availability, and automatic execution.
+        """
+        cfg = self.llm_config()
+        section = (
+            cfg.get("llm")
+            if isinstance(cfg, dict) and isinstance(cfg.get("llm"), dict)
+            else (cfg if isinstance(cfg, dict) else {})
+        )
+        raw_provider = section.get("provider", "") if isinstance(section, dict) else ""
+        provider_name = (
+            raw_provider.strip().lower() if isinstance(raw_provider, str) else ""
+        ) or "disabled"
+        raw_model = section.get("model", "") if isinstance(section, dict) else ""
+        model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+
+        if provider_name == "ollama" and model_name:
+            provider_key = "ollama"
+            provider_available = True
+            provider_phrase = (
+                f"on-demand translation provider configured (ollama/{model_name}); "
+                "automatic translation of source knowledge is disabled"
+            )
+        elif provider_name == "ollama":
+            provider_key = "ollama_incomplete"
+            provider_available = False
+            provider_phrase = (
+                "ollama provider configured without a model "
+                "(on-demand LLM translation unavailable; deterministic audit narrative localization remains available); "
+                "automatic translation of source knowledge is disabled"
+            )
+        elif provider_name == "cloud":
+            provider_key = "cloud_privacy_blocked"
+            provider_available = False
+            provider_phrase = (
+                "cloud provider is privacy-blocked for on-demand translation "
+                "(deterministic audit narrative localization remains available); "
+                "automatic translation of source knowledge is disabled"
+            )
+        else:
+            provider_key = "none"
+            provider_available = False
+            provider_phrase = (
+                "no LLM translation provider is configured "
+                "(deterministic audit narrative localization remains available); "
+                "automatic translation of source knowledge is disabled"
+            )
+
+        return {
+            "kind": "status",
+            "stage": "localization",
+            "run_id": run_id,
+            "staging_language": staging_language,
+            "audit_language": audit_language,
+            "audit_narrative_language": audit_language,
+            "staging_preserves_source_language": True,
+            "auto_translation_executed": False,
+            "translation_provider": provider_key,
+            "translation_provider_available": provider_available,
+            "message": (
+                f"requested content languages: staging={staging_language} "
+                "(preference recorded; source knowledge language preserved without automatic translation), "
+                f"audit={audit_language} (audit narratives follow {audit_language}); "
+                f"{provider_phrase}"
+            ),
+        }
 
     def _execute_run(self, run_id, input_text, mode_value,
                      retrieval_mode="lexical", staging_language="en",
@@ -1889,23 +2015,16 @@ class Launcher:
             "core_sha256": validated_core.sha256,
         })
 
-        # Knowledge-language contract (honest). The requested content
-        # languages are recorded on the run, but the pipeline does not
-        # auto-translate generated Audit/Staging content or knowledge units.
-        # Existing records keep their stored source language.
+        # Knowledge-language contract (honest). Audit narratives follow
+        # audit_language (en/fa); staging_language is recorded as preference
+        # metadata while source knowledge and Staging drafts preserve their
+        # original source language without automatic translation.
         self._sink(
-            {
-                "kind": "status",
-                "stage": "localization",
-                "run_id": run_id,
-                "message": (
-                    "requested content languages: "
-                    f"staging={staging_language} "
-                    f"audit={audit_language}; no translation "
-                    "provider is configured, so generated "
-                    "content language is unchanged"
-                ),
-            }
+            self._build_localization_status_event(
+                run_id=run_id,
+                staging_language=staging_language,
+                audit_language=audit_language,
+            )
         )
 
         custom_pipe = (
@@ -2672,8 +2791,16 @@ class Launcher:
                     confirm=self._consent_confirm,
                     config=llm_config,
                 )
+            include_live_vault_context = not (
+                effective_retrieval == "semantic" and snapshot_stale
+            )
             corpus_units, core_units, vault_ctx = self._load_knowledge_corpus(
-                mode_value, pipe, paths, run_id=run_id, validated_core=validated_core
+                mode_value,
+                pipe,
+                paths,
+                run_id=run_id,
+                validated_core=validated_core,
+                include_vault_context=include_live_vault_context,
             )
             report = _integration.run_bounded_integration(
                 "",
@@ -2705,6 +2832,7 @@ class Launcher:
                 recoverable_errors=1 if bool(resumed_from_run_id) else 0,
                 validated_core=validated_core,
                 emit_run_started=False,
+                emit_localization_status=False,
             )
             with self._lock:
                 self._vault_sync_run_info[run_id] = {

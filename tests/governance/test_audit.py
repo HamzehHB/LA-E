@@ -508,3 +508,137 @@ def test_trace_for_audit_parses_cited_evidence_and_no_fabricated_candidates():
     request, outcome, _, _, _, revalidation = _chain()
     rec = build_audit_record(request, outcome, revalidation, None, prop, trace={"record_id": "rec-no-cands"})
     assert rec.retrieval_candidates == ()
+
+
+def test_audit_record_snapshot_metadata_serialization_and_legacy_compatibility(tmp_path):
+    """F-3: snapshot_stale, index_fresh, snapshot_verified persist in JSONL while preserving legacy compatibility."""
+    import json
+    from dataclasses import dataclass
+    from src.living_authenticity.knowledge.governance.audit import (
+        AuditRecord,
+        AuditWriter,
+        build_audit_record,
+    )
+    from src.living_authenticity.knowledge.governance.audit.persistence import (
+        _check_emergency_record_match,
+        compute_record_digest,
+    )
+    from src.living_authenticity.knowledge.ingestion.extraction.knowledge_unit import KnowledgeUnit
+    from src.living_authenticity.knowledge.integration.unit_loop import _trace_for_audit
+
+    # 1. Positional constructor stability & default None (no fabricated snapshot booleans)
+    pos_rec = AuditRecord("rec-pos", "run-pos", "examples", "a" * 64, "prop-pos")
+    assert pos_rec.proposal_hash == "prop-pos"
+    assert pos_rec.snapshot_stale is None
+    assert pos_rec.index_fresh is None
+    assert pos_rec.snapshot_verified is None
+
+    # 2. Invalid non-bool snapshot metadata fails closed
+    with pytest.raises(TypeError):
+        AuditRecord(record_id="rec-bad", snapshot_stale="false")  # type: ignore[arg-type]
+
+    # 3. _trace_for_audit propagates exact booleans from semantic RetrievalResult.metadata
+    @dataclass
+    class _Ret:
+        strategy: str
+        note: str
+        candidates: tuple
+        metadata: dict
+
+    @dataclass
+    class _UnitRes:
+        retrieval_result: object
+        proposal: object = None
+        core_analysis: object = None
+
+    query = KnowledgeUnit(id="q-snap", source="chat", original_text="Synthetic text", meaning="Synthetic text")
+    sem_trace = _trace_for_audit(
+        query=query,
+        unit_result=_UnitRes(
+            retrieval_result=_Ret(
+                strategy="lancedb_vector",
+                note="fallback",
+                candidates=(),
+                metadata={
+                    "snapshot_stale": True,
+                    "index_fresh": False,
+                    "snapshot_verified": True,
+                    "vault_id": "vault_deadbeef1234",
+                },
+            )
+        ),
+        run_id="run-snap-1",
+        record_id="rec-snap-1",
+    )
+    assert sem_trace["snapshot_stale"] is True
+    assert sem_trace["index_fresh"] is False
+    assert sem_trace["snapshot_verified"] is True
+
+    # Lexical retrieval without snapshot metadata keeps None (never fabricates booleans)
+    lex_trace = _trace_for_audit(
+        query=query,
+        unit_result=_UnitRes(
+            retrieval_result=_Ret(
+                strategy="token_overlap",
+                note="lexical",
+                candidates=(),
+                metadata={"query_terms_count": 2},
+            )
+        ),
+        run_id="run-lex-1",
+        record_id="rec-lex-1",
+    )
+    assert lex_trace["snapshot_stale"] is None
+    assert lex_trace["index_fresh"] is None
+    assert lex_trace["snapshot_verified"] is None
+
+    # 4. End-to-end JSONL persistence via build_audit_record + AuditWriter.append
+    from pathlib import Path
+    request, outcome, proposal, _, _, revalidation = _chain()
+    rec_sem = build_audit_record(request, outcome, revalidation, None, proposal, trace=sem_trace)
+    assert rec_sem.snapshot_stale is True
+    assert rec_sem.index_fresh is False
+    assert rec_sem.snapshot_verified is True
+
+    writer = AuditWriter(str(tmp_path))
+    receipt = writer.append(rec_sem)
+    assert receipt["persisted"] is True
+    stored_lines = [
+        json.loads(line)
+        for line in Path(receipt["audit_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(stored_lines) == 1
+    assert stored_lines[0]["snapshot_stale"] is True
+    assert stored_lines[0]["index_fresh"] is False
+    assert stored_lines[0]["snapshot_verified"] is True
+
+    # 5. Legacy JSONL dict omitting snapshot fields matches new AuditRecord with default None
+    legacy_stored = {
+        "record_id": "rec-legacy-match",
+        "run_id": "run-legacy-match",
+        "proposal_hash": "hash-legacy",
+        "terminal_outcome": "held",
+        "storage_category": "failed",
+    }
+    legacy_stored["record_digest"] = compute_record_digest(legacy_stored)
+    in_mem_default = AuditRecord(
+        record_id="rec-legacy-match",
+        run_id="run-legacy-match",
+        proposal_hash="hash-legacy",
+        terminal_outcome="held",
+    )
+    is_match, diffs = _check_emergency_record_match(in_mem_default, legacy_stored)
+    assert is_match is True, f"Legacy stored record must match default None fields: {diffs}"
+
+    # Non-default snapshot_stale=True must NOT silently match legacy record omitting it
+    in_mem_stale = AuditRecord(
+        record_id="rec-legacy-match",
+        run_id="run-legacy-match",
+        proposal_hash="hash-legacy",
+        terminal_outcome="held",
+        snapshot_stale=True,
+    )
+    is_match_stale, diffs_stale = _check_emergency_record_match(in_mem_stale, legacy_stored)
+    assert is_match_stale is False
+    assert any("snapshot_stale" in d for d in diffs_stale)

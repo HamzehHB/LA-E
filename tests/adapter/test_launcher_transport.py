@@ -511,9 +511,9 @@ def test_start_run_validates_language_fields():
 
 
 def test_execute_run_records_requested_languages_without_translation(tmp_path):
-    """_execute_run records the requested content languages on the run but
-    does NOT translate generated content (no translation provider exists);
-    the real content pipeline still runs unchanged."""
+    """_execute_run records requested languages accurately without auto-translating
+    source knowledge, distinguishes Audit narrative language from Staging preference,
+    and reports provider availability accurately."""
     import src.living_authenticity.knowledge.integration as integration
 
     launcher = _launcher(paths={"staging": {"root": ""}, "audit": {"root": ""}})
@@ -544,15 +544,130 @@ def test_execute_run_records_requested_languages_without_translation(tmp_path):
     finally:
         integration.run_bounded_integration = real
 
-    # The real content pipeline was still invoked (nothing short-circuited).
+    # The real content pipeline was still invoked (nothing short-circuited),
+    # and duplicate localization emission in run_bounded_integration is suppressed.
     assert called.get("kwargs") is not None
-    # An honest localization status event was recorded on the run.
+    assert called["kwargs"].get("emit_localization_status") is False
+    # Exactly one honest localization status event was recorded on the run.
     loc = [e for e in launcher.events.since(0)
            if e.get("stage") == "localization"]
-    assert loc, "requested content languages must be recorded on the run"
-    msg = loc[-1]["message"]
+    assert len(loc) == 1, f"expected 1 localization event, got {len(loc)}"
+    ev = loc[0]
+    msg = ev["message"]
     assert "staging=fa" in msg and "audit=en" in msg
-    assert "no translation provider" in msg
+    assert "no LLM translation provider" in msg
+    assert "automatic translation of source knowledge is disabled" in msg
+    assert ev["staging_language"] == "fa"
+    assert ev["audit_language"] == "en"
+    assert ev["audit_narrative_language"] == "en"
+    assert ev["staging_preserves_source_language"] is True
+    assert ev["auto_translation_executed"] is False
+    assert ev["translation_provider"] == "none"
+    assert ev["translation_provider_available"] is False
+
+
+def test_localization_status_reflects_configured_ollama_and_cloud_providers(tmp_path):
+    """D-3 / F-1: Configured Ollama and Cloud providers and Persian audit language are reported truthfully."""
+    import src.living_authenticity.knowledge.integration as integration
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    # 1. Configured local Ollama provider + Persian audit narrative
+    launcher_ollama = Launcher(
+        paths={"staging": {"root": ""}, "audit": {"root": ""}},
+        llm_config={"llm": {"provider": "ollama", "model": "qwen2.5:7b"}},
+        open_browser=False,
+    )
+
+    def _fake_run(source_root, staging_arg, **kwargs):
+        class _Report:
+            accepted = True
+            rejection_reason = ""
+            files_processed = 0
+            units = ()
+        return _Report()
+
+    real = integration.run_bounded_integration
+    integration.run_bounded_integration = _fake_run
+    try:
+        launcher_ollama._pipeline_factory = lambda sink: EvidenceFirstPipeline(stage_observer=sink)
+        launcher_ollama._execute_run(
+            "run-lang-ollama", "synthetic probe text", "examples",
+            staging_language="fa", audit_language="fa",
+        )
+        loc_ollama = [e for e in launcher_ollama.events.since(0) if e.get("stage") == "localization"]
+        assert len(loc_ollama) == 1
+        ev_o = loc_ollama[0]
+        assert ev_o["translation_provider"] == "ollama"
+        assert ev_o["translation_provider_available"] is True
+        assert ev_o["audit_narrative_language"] == "fa"
+        assert ev_o["staging_preserves_source_language"] is True
+        assert ev_o["auto_translation_executed"] is False
+        assert "no LLM translation provider" not in ev_o["message"]
+        assert "ollama/qwen2.5:7b" in ev_o["message"]
+        assert "audit narratives follow fa" in ev_o["message"]
+
+        # 2. Configured Cloud provider (privacy-blocked for on-demand /api/translate)
+        launcher_cloud = Launcher(
+            paths={"staging": {"root": ""}, "audit": {"root": ""}},
+            llm_config={"llm": {"provider": "cloud", "model": "gpt-test", "endpoint": "https://example.invalid"}},
+            open_browser=False,
+        )
+        launcher_cloud._pipeline_factory = lambda sink: EvidenceFirstPipeline(stage_observer=sink)
+        launcher_cloud._execute_run(
+            "run-lang-cloud", "synthetic probe text", "examples",
+            staging_language="en", audit_language="fa",
+        )
+        loc_cloud = [e for e in launcher_cloud.events.since(0) if e.get("stage") == "localization"]
+        assert len(loc_cloud) == 1
+        ev_c = loc_cloud[0]
+        assert ev_c["translation_provider"] == "cloud_privacy_blocked"
+        assert ev_c["translation_provider_available"] is False
+        assert ev_c["auto_translation_executed"] is False
+        assert "privacy-blocked" in ev_c["message"]
+    finally:
+        integration.run_bounded_integration = real
+
+
+def test_execute_run_emits_single_localization_event_with_real_runner_and_persian_audit(tmp_path):
+    """D-3 / F-1: Running through real run_bounded_integration emits exactly 1 localization event
+    (no duplicate from runner.py) and persists Persian audit narrative without translating source text."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    launcher = Launcher(
+        paths={"staging": {"root": str(staging)}, "audit": {"root": str(audit)}},
+        llm_config={"llm": {"provider": "disabled"}},
+        open_browser=False,
+    )
+    launcher._execute_run(
+        "run-lang-nodup",
+        "Synthetic English observation about longitudinal qualitative study protocols and evidence traceability.",
+        "examples",
+        staging_language="fa",
+        audit_language="fa",
+    )
+    loc_events = [
+        e for e in launcher.events.since(0)
+        if e.get("stage") == "localization" and e.get("run_id") == "run-lang-nodup"
+    ]
+    assert len(loc_events) == 1, f"Duplicate localization event detected: {loc_events}"
+    assert loc_events[0]["audit_narrative_language"] == "fa"
+    assert loc_events[0]["auto_translation_executed"] is False
+
+    # Verify persisted audit record honored audit_language='fa'
+    audit_files = list(audit.rglob("audit.jsonl"))
+    assert audit_files
+    records = [
+        json.loads(line)
+        for af in audit_files
+        for line in af.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    run_recs = [r for r in records if r.get("run_id") == "run-lang-nodup"]
+    assert run_recs
+    assert run_recs[0].get("narrative_language") == "fa"
+    assert "گزارش حسابرسی" in (run_recs[0].get("narrative") or "")
 
 
 def test_post_config_updates_localization_and_loads(tmp_path, monkeypatch):

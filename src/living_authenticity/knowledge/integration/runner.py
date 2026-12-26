@@ -478,7 +478,8 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
                             recoverable_errors: int = 0,
                             resumed_from_run_id: str = "", resumed_from_record_id: str = "",
                             validated_core: Any = None,
-                            emit_run_started: bool = True) -> IntegrationRunReport:
+                            emit_run_started: bool = True,
+                            emit_localization_status: bool = True) -> IntegrationRunReport:
     """Run one bounded local-integration pass; return an in-memory report.
 
     Three explicit input shapes, one governance path:
@@ -592,10 +593,21 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
     if emit_run_started:
         emit({"kind": "run_started", "stage": "",
               "message": "bounded integration run started"})
-    if staging_language != "en" or audit_language != "en":
-        emit({"kind": "status", "stage": "localization",
-              "message": f"requested languages: staging={staging_language} audit={audit_language}; "
-                         "content language follows source knowledge"})
+    if emit_localization_status and (staging_language != "en" or audit_language != "en"):
+        emit({
+            "kind": "status",
+            "stage": "localization",
+            "staging_language": staging_language,
+            "audit_language": audit_language,
+            "audit_narrative_language": audit_language,
+            "staging_preserves_source_language": True,
+            "auto_translation_executed": False,
+            "message": (
+                f"requested languages: staging={staging_language} "
+                "(preference recorded; source knowledge language preserved without automatic translation), "
+                f"audit={audit_language} (audit narratives follow {audit_language})"
+            ),
+        })
     mode_value = operating_mode if isinstance(operating_mode, str) else ""
     audit_receipts: list = []
     pipe = pipeline if pipeline is not None else EvidenceFirstPipeline(stage_observer=emit)

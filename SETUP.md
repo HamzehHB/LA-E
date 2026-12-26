@@ -6,6 +6,10 @@ This document describes the local development environment and the basic requirem
 
 * Python 3.13+
 
+## Node.js (Frontend)
+
+* Node.js `^20.19.0 || ^22.12.0 || >=24.0.0` (minimum `20.19.0`, matching `frontend/package.json` `engines.node` and the Vite 7 / Vitest 4 / jsdom 28 toolchain)
+
 ## External Software
 
 The following software should be installed before running the project:
@@ -360,6 +364,7 @@ This warning is purely a harmless Windows 8.3 path-string normalization artifact
 
 The frontend application is structured as an independent Node.js project located in the [frontend/](frontend/) subdirectory.
 
+* **Minimum Node.js Version**: `^20.19.0 || ^22.12.0 || >=24.0.0` (minimum `20.19.0`, declared in [frontend/package.json](frontend/package.json) `engines.node`; older Node 20 releases such as `20.12.0` are not supported by Vite 7, `@vitejs/plugin-react` 5, or `jsdom` 28).
 * **Project Root vs. Frontend Subdirectory**: The repository root is **not** an npm workspace and contains no `package.json` or `package-lock.json`. Running `npm audit` or `npm install` at the repository root will fail with `ENOLOCK`.
 * **Authoritative Lockfile**: [frontend/package-lock.json](frontend/package-lock.json) is the single source of truth for frontend dependencies and must be committed.
 

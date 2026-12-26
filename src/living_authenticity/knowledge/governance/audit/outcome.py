@@ -90,6 +90,9 @@ class AuditRecord:
     narrative_language: str = "en"
     resumed_from_run_id: str = ""
     resumed_from_record_id: str = ""
+    snapshot_stale: bool | None = None
+    index_fresh: bool | None = None
+    snapshot_verified: bool | None = None
 
     def __post_init__(self) -> None:
         from .clock import local_now_iso
@@ -114,6 +117,12 @@ class AuditRecord:
                                "post_execution") else "terminal")
         object.__setattr__(self, "is_authoritative", False)
         object.__setattr__(self, "requires_human_review", True)
+        for _snap_field in ("snapshot_stale", "index_fresh", "snapshot_verified"):
+            _snap_val = getattr(self, _snap_field)
+            if _snap_val is not None and not isinstance(_snap_val, bool):
+                raise TypeError(
+                    f"{_snap_field} must be a bool or None, got {type(_snap_val).__name__}"
+                )
 
     @property
     def identity_consistent(self) -> bool:
@@ -219,6 +228,10 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         if isinstance(value, (tuple, list)):
             return tuple(item for item in value if isinstance(item, str))
         return ()
+
+    def _opt_bool(key) -> bool | None:
+        value = info.get(key)
+        return value if isinstance(value, bool) else None
 
     retrieval_candidates = _tuple("retrieval_candidates")
     default_errors = _str_tuple("errors")
@@ -333,6 +346,9 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         resumed_from_record_id=_text("resumed_from_record_id"),
         narrative=narrative_text,
         narrative_language=narr_lang,
+        snapshot_stale=_opt_bool("snapshot_stale"),
+        index_fresh=_opt_bool("index_fresh"),
+        snapshot_verified=_opt_bool("snapshot_verified"),
     )
 
 

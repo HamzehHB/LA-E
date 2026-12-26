@@ -11,5 +11,9 @@ anyio==4.14.2
 urllib3>=2.8.0
 # PYSEC-2026-4320: force patched certifi (transitive via httpx/httpcore).
 certifi>=2026.10.19
-# CVE-2026-112940/112913/112907: force patched filelock (transitive via torch/huggingface-hub).
-filelock>=4.2.1
+# CVE-2026-112940/112913/112907 and CVE-2026-144333..144405: force patched filelock
+# (transitive via torch/huggingface-hub/cachecontrol).
+filelock>=4.3.0
+# CVE-2026-145808 (GHSA-p9cj-vqc4-6qf6): force patched transformers
+# (transitive via sentence-transformers, which requires transformers<6.0.0,>=4.41.0).
+transformers>=5.25.0,<6.0.0

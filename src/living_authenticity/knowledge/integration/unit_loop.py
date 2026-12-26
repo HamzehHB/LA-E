@@ -443,6 +443,11 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
     retrieval_meta = getattr(retrieval, "metadata", {}) if retrieval is not None else {}
     if not isinstance(retrieval_meta, dict):
         retrieval_meta = {}
+
+    def _meta_opt_bool(key: str) -> bool | None:
+        val = retrieval_meta.get(key)
+        return val if isinstance(val, bool) else None
+
     return {"record_id": record_id, "run_id": run_id,
             "operating_mode": operating_mode, "input_hash": input_hash,
             "input_hash_source": input_hash_source,
@@ -459,6 +464,9 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
             "embedding_dimension": retrieval_meta.get("dimension", 0),
             "retrieval_chunk_count": retrieval_meta.get("chunk_count", 0),
             "vault_id": retrieval_meta.get("vault_id", ""),
+            "snapshot_stale": _meta_opt_bool("snapshot_stale"),
+            "index_fresh": _meta_opt_bool("index_fresh"),
+            "snapshot_verified": _meta_opt_bool("snapshot_verified"),
             "llm_provider": provider_name, "llm_model": model_name,
             "llm_config_hash": llm_config_hash,
             "prompt_sha256": prompt_sha256 or "",

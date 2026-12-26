@@ -11,12 +11,9 @@ annotated-types==0.7.0
 anyio==4.14.2
     # via
     #   -r requirements.in
-    #   httpx
+    #   httpx2
 certifi==2026.10.23
-    # via
-    #   -r requirements.in
-    #   httpcore
-    #   httpx
+    # via -r requirements.in
 click==8.4.2
     # via
     #   huggingface-hub
@@ -27,7 +24,7 @@ colorama==0.4.6
     #   tqdm
 deprecation==2.1.0
     # via lancedb
-filelock==4.2.4
+filelock==4.3.0
     # via
     #   -r requirements.in
     #   huggingface-hub
@@ -37,26 +34,29 @@ fsspec==2026.6.0
     #   huggingface-hub
     #   torch
 h11==0.16.0
-    # via httpcore
-hf-xet==1.5.1
+    # via httpcore2
+hf-xet==1.6.0
     # via huggingface-hub
-httpcore==1.0.9
-    # via httpx
-httpx==0.28.1
+httpcore2==2.18.2
+    # via httpx2
+httpx2==2.18.2
     # via huggingface-hub
-huggingface-hub==1.21.0
+huggingface-hub==2.4.0
     # via
+    #   kernels
     #   sentence-transformers
     #   tokenizers
     #   transformers
 idna==3.18
     # via
     #   anyio
-    #   httpx
+    #   httpx2
 jinja2==3.1.6
     # via torch
 joblib==1.5.3
     # via scikit-learn
+kernels==0.19.3
+    # via transformers
 lance-namespace==0.9.0
     # via lancedb
 lance-namespace-urllib3-client==0.9.0
@@ -87,6 +87,7 @@ packaging==26.2
     # via
     #   deprecation
     #   huggingface-hub
+    #   kernels
     #   lancedb
     #   transformers
 pyarrow==24.0.0
@@ -107,6 +108,7 @@ pyyaml==6.0.3
     # via
     #   -r requirements.in
     #   huggingface-hub
+    #   kernels
     #   transformers
 regex==2026.5.9
     # via transformers
@@ -130,8 +132,10 @@ sympy==1.14.0
     # via torch
 threadpoolctl==3.6.0
     # via scikit-learn
-tokenizers==0.22.2
+tokenizers==0.23.3
     # via transformers
+tomlkit==0.15.3
+    # via kernels
 torch==2.14.0
     # via sentence-transformers
 tqdm==4.68.3
@@ -140,12 +144,16 @@ tqdm==4.68.3
     #   lancedb
     #   sentence-transformers
     #   transformers
-transformers==5.12.1
-    # via sentence-transformers
-typer==0.25.1
+transformers==5.25.0
     # via
-    #   huggingface-hub
-    #   transformers
+    #   -r requirements.in
+    #   sentence-transformers
+truststore==0.10.5
+    # via
+    #   httpcore2
+    #   httpx2
+typer==0.25.1
+    # via transformers
 typing-extensions==4.15.0
     # via
     #   huggingface-hub
