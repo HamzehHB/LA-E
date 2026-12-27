@@ -583,6 +583,9 @@ class IngestionPipeline:
         prov_source_type = (
             getattr(input_provenance, "source_type", "") if input_provenance else ""
         )
+        prov_input_type = (
+            getattr(input_provenance, "input_type", "") if input_provenance else ""
+        )
         input_id = getattr(input_provenance, "input_id", "") if input_provenance else ""
         prov_input_hash = (
             getattr(input_provenance, "input_hash", "") if input_provenance else ""
@@ -595,6 +598,8 @@ class IngestionPipeline:
         extra_meta: dict[str, Any] = {}
         if prov_source_type:
             extra_meta["source_type"] = prov_source_type
+        if isinstance(prov_input_type, str) and prov_input_type:
+            extra_meta["input_type"] = prov_input_type
         if input_hash_source:
             extra_meta["input_hash_source"] = input_hash_source
 

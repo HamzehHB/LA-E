@@ -204,6 +204,8 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
     ``source``, ``file_name``, ``extension``, ``reader``, or ``first_unit.source``.
     """
     from src.living_authenticity.knowledge.input.processor import (
+        is_input_type_allowed_for_source,
+        is_supported_input_type,
         is_supported_source_type,
         is_valid_input_id,
     )
@@ -221,6 +223,17 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
 
     raw_source_type = meta.get("source_type")
     source_type = raw_source_type if is_supported_source_type(raw_source_type) else ""
+
+    raw_input_type = meta.get("input_type")
+    input_type = (
+        raw_input_type
+        if (
+            source_type
+            and is_supported_input_type(raw_input_type)
+            and is_input_type_allowed_for_source(source_type, raw_input_type)
+        )
+        else ""
+    )
 
     raw_input_id = meta.get("input_id")
     if is_valid_input_id(raw_input_id):
@@ -260,9 +273,12 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
         prov_items.append(f"source_type:{source_type}")
     if input_id:
         prov_items.append(f"input_id:{input_id}")
+    if input_type:
+        prov_items.append(f"input_type:{input_type}")
 
     return {
         "source_type": source_type,
+        "input_type": input_type,
         "input_id": input_id,
         "input_hash": input_hash,
         "input_hash_source": input_hash_source,

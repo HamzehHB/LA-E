@@ -36,6 +36,7 @@ def _make_test_input_provenance(
         input_hash=digest,
         source_type="chat_input",
         resolved_type="text",
+        input_type="text",
         byte_length=len(encoded),
         char_length=len(text),
         timestamp="2026-12-27T00:00:00Z",

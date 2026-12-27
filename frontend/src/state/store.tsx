@@ -9,8 +9,10 @@ import type {
 } from "../contracts/ui";
 import {
   SUPPORTED_INPUT_SOURCES,
+  SUPPORTED_INPUT_TYPES,
   type FolderPurpose,
   type InputSourceType,
+  type InputType,
   type PendingSyncApprovalInfo,
   type RunEvent,
   type TranslateResponse,
@@ -22,11 +24,19 @@ import { FIXTURE_AUDITS, FIXTURE_RUN, FIXTURE_STAGING, IDLE_RUN } from "../fixtu
 import { createLiveClient, type LiveClient } from "../live/client";
 
 const ACTIVE_INPUT_SOURCE: InputSourceType = SUPPORTED_INPUT_SOURCES[0];
+const ACTIVE_INPUT_TYPE: InputType = SUPPORTED_INPUT_TYPES[0];
 
 function isSupportedInputSource(value: unknown): value is InputSourceType {
   return (
     typeof value === "string" &&
     (SUPPORTED_INPUT_SOURCES as readonly string[]).includes(value)
+  );
+}
+
+function isSupportedInputType(value: unknown): value is InputType {
+  return (
+    typeof value === "string" &&
+    (SUPPORTED_INPUT_TYPES as readonly string[]).includes(value)
   );
 }
 
@@ -1164,6 +1174,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 isSupportedInputSource(event.source_type)
               ? event.source_type
               : undefined;
+        const validEventInputType =
+          event.kind === "status" &&
+          stage === "input" &&
+          event.operation === "encoding_boundary" &&
+          event.phase === "completed" &&
+          isSupportedInputType(event.input_type)
+            ? event.input_type
+            : event.kind === "stage_completed" &&
+                stage === "input" &&
+                isSupportedInputType(event.input_type)
+              ? event.input_type
+              : undefined;
         return {
           ...s,
           run: {
@@ -1181,6 +1203,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   confidence_score: undefined,
                   confidence_score_band: "",
                   source_type: undefined,
+                  input_type: undefined,
                   input_id: undefined,
                   input_hash: undefined,
                   snapshot_stale: undefined,
@@ -1190,6 +1213,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 }
               : {}),
             ...(validEventSourceType ? { source_type: validEventSourceType } : {}),
+            ...(validEventInputType ? { input_type: validEventInputType } : {}),
             ...(typeof extra.input_id === "string" && extra.input_id ? { input_id: extra.input_id } : {}),
             ...(typeof extra.input_hash === "string" && extra.input_hash ? { input_hash: extra.input_hash } : {}),
             ...(typeof extra.snapshot_stale === "boolean" ? { snapshot_stale: extra.snapshot_stale } : {}),
@@ -1427,6 +1451,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         confidence_score: undefined,
         confidence_score_band: "",
         source_type: undefined,
+        input_type: undefined,
         input_id: undefined,
         input_hash: undefined,
         snapshot_stale: undefined,
@@ -1444,6 +1469,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         staging_language: state.stagingLanguage,
         audit_language: state.auditLanguage,
         source_type: ACTIVE_INPUT_SOURCE,
+        input_type: ACTIVE_INPUT_TYPE,
       });
       if (res.run_id) {
         if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
@@ -1462,6 +1488,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             ...s.run,
             run_id: res.run_id,
             ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
+            ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
             ...(res.input_id ? { input_id: res.input_id } : {}),
             current_stage: alreadyAdvanced ? s.run.current_stage : "input",
             status: alreadyAdvanced
@@ -1738,6 +1765,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             confidence_score: undefined,
             confidence_score_band: "",
             source_type: undefined,
+            input_type: undefined,
             input_id: undefined,
             input_hash: undefined,
             snapshot_stale: undefined,
@@ -1755,6 +1783,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             staging_language: state.stagingLanguage,
             audit_language: state.auditLanguage,
             source_type: ACTIVE_INPUT_SOURCE,
+            input_type: ACTIVE_INPUT_TYPE,
           });
           if (res.run_id) {
             if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
@@ -1775,6 +1804,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 ...s.run,
                 run_id: res.run_id,
                 ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
+                ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
                 ...(res.input_id ? { input_id: res.input_id } : {}),
                 current_stage: alreadyAdvanced ? s.run.current_stage : "input",
                 status: alreadyAdvanced ? s.run.status : "submitted retry — validating input",
@@ -2005,6 +2035,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             run: {
               ...s.run,
               run_id: res.run_id,
+              source_type: undefined,
+              input_type: undefined,
+              input_id: undefined,
+              input_hash: undefined,
+              ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
+              ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
               current_stage: "input",
               status: "resumed with corrected parameters",
               stopped: false,
@@ -2030,6 +2066,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               run: {
                 ...s.run,
                 run_id: res.run_id,
+                source_type: undefined,
+                input_type: undefined,
+                input_id: undefined,
+                input_hash: undefined,
+                ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
+                ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
                 current_stage: "core_preflight",
                 status: "retrying run after core resolution",
                 stopped: false,

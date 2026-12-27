@@ -933,6 +933,7 @@ def test_execute_run_fails_closed_on_invalid_input_provenance(tmp_path):
             timestamp="2026-12-27T00:00:00Z",
             operating_mode="examples",
             run_id="run-fc-2",
+            input_type="text",
         )
         with pytest.raises(AdapterError) as exc_src:
             launcher._execute_run("run-fc-2", "Valid note text.", "examples", input_provenance=bad_source_prov)
@@ -948,10 +949,44 @@ def test_execute_run_fails_closed_on_invalid_input_provenance(tmp_path):
             timestamp="2026-12-27T00:00:00Z",
             operating_mode="examples",
             run_id="run-fc-3",
+            input_type="text",
         )
         with pytest.raises(AdapterError) as exc_id:
             launcher._execute_run("run-fc-3", "Valid note text.", "examples", input_provenance=bad_id_prov)
         assert exc_id.value.error_code == "invalid_input_provenance"
+
+        # Approach B: empty input_type must fail closed even when resolved_type="text" (NO fallback)
+        missing_type_prov = InputProvenance(
+            input_id="inp-valid123",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=16,
+            char_length=16,
+            timestamp="2026-12-27T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-fc-4",
+            input_type="",
+        )
+        with pytest.raises(AdapterError) as exc_missing_type:
+            launcher._execute_run("run-fc-4", "Valid note text.", "examples", input_provenance=missing_type_prov)
+        assert exc_missing_type.value.error_code == "unsupported_input_type"
+
+        bad_type_prov = InputProvenance(
+            input_id="inp-valid123",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=16,
+            char_length=16,
+            timestamp="2026-12-27T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-fc-5",
+            input_type="pdf",
+        )
+        with pytest.raises(AdapterError) as exc_bad_type:
+            launcher._execute_run("run-fc-5", "Valid note text.", "examples", input_provenance=bad_type_prov)
+        assert exc_bad_type.value.error_code == "unsupported_input_type"
     finally:
         cv.validate_and_load_core = orig_val
 
@@ -1109,3 +1144,108 @@ def test_extract_ingestion_provenance_strict_query_unit_id_contract():
     assert res_no_fallback["input_id"] == "inp-valid1234"
     assert res_no_fallback["query_source"] == "chat_input:inp-valid1234"
     assert res_no_fallback["provenance"] == ("source_type:chat_input", "input_id:inp-valid1234")
+
+
+def test_input_type_detection_validation_and_audit_privacy(tmp_path):
+    """Stage 1 Input Type Detection enforces text-only, truthful content_type, and targeted private audits."""
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.input.processor import (
+        build_unsupported_source_result,
+    )
+
+    valid_text = (
+        "Observation: authentic reflective research entry validating Stage 1 "
+        "input type detection with explicit text provenance and privacy guarantees."
+    )
+
+    # 1. Valid explicit input_type="text" sets content_type, resolved_type, and independent input_type
+    res_ok = process_input(valid_text, source_type="chat_input", source_mode="examples", input_type="text")
+    assert res_ok.valid is True
+    assert res_ok.content_type == "text"
+    assert res_ok.provenance is not None
+    assert res_ok.provenance.resolved_type == "text"
+    assert res_ok.provenance.input_type == "text"
+
+    # 2. Unsupported/invalid explicit input_type values fail closed without coercion
+    for bad_type in (None, "", "   ", 123, "pdf", "yaml", "image", "audio", "X" * 100):
+        res_bad = process_input(valid_text, source_type="chat_input", source_mode="examples", input_type=bad_type)
+        assert res_bad.valid is False, f"expected rejection for {bad_type!r}"
+        assert res_bad.can_proceed is False
+        assert res_bad.provenance is None
+        assert res_bad.error_code == "unsupported_input_type"
+        assert res_bad.message_key == "input.error.unsupported_input_type"
+        assert res_bad.content_type != "text"
+        assert len(res_bad.content_type) <= 64
+
+    # 3. Non-string payload rejected with invalid_input_type and empty content_type
+    for bad_payload in (123, b"bytes", ["text"]):
+        res_ns = process_input(bad_payload, source_type="chat_input", source_mode="examples", input_type="text")
+        assert res_ns.valid is False
+        assert res_ns.error_code == "invalid_input_type"
+        assert res_ns.content_type == ""
+
+    # 4. build_unsupported_source_result carries truthful empty content_type
+    rej_src = build_unsupported_source_result("pdf_upload", input_text=valid_text)
+    assert rej_src.content_type == ""
+
+    # 5. Targeted audit provenance: input_type tag added ONLY for input-type failures, no raw text leak
+    writer = AuditWriter(str(tmp_path / "audit"))
+    secret = "SECRET_PRIVATE_INPUT_TEXT_" + ("confidential detail " * 5)
+    rej_type = process_input(secret, source_type="chat_input", source_mode="examples", input_type="pdf\n:injected")
+    record_input_failure_audit(writer, "run-t-1", rej_type, operating_mode="examples", input_text=secret)
+    rej_ns = process_input(12345, source_type="chat_input", source_mode="examples", input_type="text")
+    record_input_failure_audit(writer, "run-t-2", rej_ns, operating_mode="examples", input_text=12345)
+    rej_src_priv = process_input(secret, source_type="pdf_upload", source_mode="examples", input_type="text")
+    record_input_failure_audit(writer, "run-t-3", rej_src_priv, operating_mode="examples", input_text=secret)
+
+    raw_audit = (tmp_path / "audit" / "failed" / "audit.jsonl").read_text(encoding="utf-8")
+    assert secret not in raw_audit
+    recs = {r["run_id"]: r for r in (json.loads(line) for line in raw_audit.strip().splitlines())}
+    assert any(p.startswith("input_type:pdf") and "\n" not in p for p in recs["run-t-1"]["provenance"])
+    assert "input_type:invalid_payload" in recs["run-t-2"]["provenance"]
+    assert not any(p.startswith("input_type:") for p in recs["run-t-3"]["provenance"])
+
+
+def test_extract_ingestion_provenance_input_type_trust_boundary():
+    """Runner validates metadata['input_type'] strictly without inferring from other metadata."""
+    from types import SimpleNamespace
+    from src.living_authenticity.knowledge.integration.runner import _extract_ingestion_provenance
+
+    # Valid source_type + valid metadata['input_type'] == 'text'
+    ok = _extract_ingestion_provenance(
+        SimpleNamespace(
+            metadata={"source_type": "chat_input", "input_id": "inp-type1234", "input_type": "text"},
+            knowledge_units=[],
+        )
+    )
+    assert ok["input_type"] == "text"
+    assert "input_type:text" in ok["provenance"]
+
+    # Absent metadata['input_type'] is NOT inferred from file_path/extension/reader/resolved_type
+    absent = _extract_ingestion_provenance(
+        SimpleNamespace(
+            file_path="/tmp/note.txt",
+            metadata={
+                "source_type": "chat_input",
+                "resolved_type": "text",
+                "extension": ".txt",
+                "reader": "ChatInputReader",
+            },
+            knowledge_units=[],
+        )
+    )
+    assert absent["input_type"] == ""
+    assert not any(p.startswith("input_type:") for p in absent["provenance"])
+
+    # Invalid/unsupported metadata['input_type'] or missing/unsupported source_type -> ""
+    for meta in (
+        {"source_type": "chat_input", "input_type": "pdf"},
+        {"source_type": "chat_input", "input_type": "research_note"},
+        {"source_type": "chat_input", "input_type": None},
+        {"source_type": "chat_input", "input_type": 123},
+        {"source_type": "pdf_upload", "input_type": "text"},
+        {"input_type": "text"},
+    ):
+        res = _extract_ingestion_provenance(SimpleNamespace(metadata=meta, knowledge_units=[]))
+        assert res["input_type"] == "", f"expected empty input_type for {meta!r}"
+        assert not any(p.startswith("input_type:") for p in res["provenance"])

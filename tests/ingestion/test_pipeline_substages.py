@@ -198,10 +198,11 @@ class TestPipelineSubstages:
             input_provenance=prov,
         )
 
-        # Metadata records input provenance
+        # Metadata records input provenance; Stage 2 resolved_type="research_note" does NOT leak into input_type
         assert result.metadata["input_id"] == "inp-exact-prov-456"
         assert result.metadata["input_hash"] == "hash-exact-sha256-abcdef"
         assert result.metadata["source"] == "chat_input:inp-exact-prov-456"
+        assert "input_type" not in result.metadata
 
         # Every extracted KnowledgeUnit preserves the exact input_id and input_hash
         assert len(result.knowledge_units) == 2
@@ -380,6 +381,7 @@ class TestPipelineSubstages:
             timestamp="2026-12-27T00:00:00Z",
             operating_mode="examples",
             run_id="run-meta-1",
+            input_type="text",
         )
         res_prov = pipe.ingest_text(
             "Observation:\nProvenance propagation verification note.\n",
@@ -388,6 +390,7 @@ class TestPipelineSubstages:
             input_provenance=prov,
         )
         assert res_prov.metadata["source_type"] == "chat_input"
+        assert res_prov.metadata["input_type"] == "text"
         assert res_prov.metadata["input_id"] == "inp-exact-prov-456"
         assert res_prov.metadata["input_hash"] == "f" * 64
         assert res_prov.metadata["input_hash_source"] == "input_provenance"
@@ -399,6 +402,21 @@ class TestPipelineSubstages:
             input_provenance=None,
         )
         assert "source_type" not in res_unprov.metadata
+        assert "input_type" not in res_unprov.metadata
         assert "input_id" not in res_unprov.metadata
         assert "input_hash_source" not in res_unprov.metadata
         assert len(res_unprov.metadata["input_hash"]) == 64
+
+    def test_pipeline_has_zero_stage1_knowledge_input_imports(self):
+        """Approach B boundary: Stage 2 pipeline.py must never import from knowledge.input."""
+        import ast
+        from pathlib import Path
+
+        pipeline_path = Path("src/living_authenticity/knowledge/ingestion/pipeline.py")
+        tree = ast.parse(pipeline_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert "knowledge.input" not in node.module
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "knowledge.input" not in alias.name

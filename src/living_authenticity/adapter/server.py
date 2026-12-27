@@ -415,6 +415,7 @@ def _make_handler(launcher: Launcher):
                     audit_language=data.get("audit_language") or "en",
                     source_type=data.get("source_type", "chat_input"),
                     input_id=data.get("input_id"),
+                    input_type=data.get("input_type", "text"),
                 )
             except AdapterError as exc:
                 self._error(400, exc.kind, exc.message, error_code=exc.error_code)
@@ -661,6 +662,8 @@ def _make_handler(launcher: Launcher):
                 }
                 if "source_type" in data:
                     kwargs["source_type"] = data["source_type"]
+                if "input_type" in data:
+                    kwargs["input_type"] = data["input_type"]
                 result = launcher.fix_paused_run(**kwargs)
             except AdapterError as exc:
                 self._error(400, exc.kind, exc.message, error_code=exc.error_code)

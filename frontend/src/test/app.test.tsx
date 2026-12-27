@@ -7222,5 +7222,195 @@ describe("Stage 1 — Input Source Selection (composer indicator, source_type sy
     });
     expect(storeApi.state.inputRecoveryOptions).toEqual(["fix_input", "stop"]);
     expect(storeApi.state.run.source_type).toBeUndefined();
+    expect(storeApi.state.run.input_type).toBeUndefined();
+  });
+
+  it("renders read-only format indicator, sends input_type='text', syncs from RunResponse/SSE, ignores invalid failed events, and handles unsupported_input_type EN/FA", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "stage1-type-token",
+      instanceId: "inst-stage1-type",
+      version: "0.1.0",
+    };
+    const postedBodies: Array<Record<string, unknown>> = [];
+    let runCounter = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          runCounter += 1;
+          postedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          if (runCounter === 3) {
+            return {
+              ok: false,
+              status: 400,
+              json: async () => ({
+                error: {
+                  kind: "validation_error",
+                  error_code: "unsupported_input_type",
+                  message: "unsupported input_type 'pdf': only 'text' is currently accepted",
+                },
+              }),
+            } as Response;
+          }
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({
+              run_id: `r-t1-${runCounter}`,
+              accepted: true,
+              reason: "",
+              retrieval_mode: "lexical",
+              source_type: "chat_input",
+              input_type: "text",
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ audits: [], staging: [] }),
+        } as Response;
+      }),
+    );
+
+    const user = userEvent.setup();
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return (
+        <>
+          <Composer />
+          <ProcessingResult />
+        </>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    // Read-only source & format indicators both rendered; no selector/file upload added
+    expect(document.querySelector('.composer-source-indicator[data-input-source="chat_input"]')).toHaveTextContent(
+      "Source: Chat input (text only)",
+    );
+    expect(document.querySelector('.composer-type-indicator[data-input-type="text"]')).toHaveTextContent(
+      "Format: Text only",
+    );
+    expect(document.querySelector('input[type="file"]')).not.toBeInTheDocument();
+
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(document.querySelector('.composer-type-indicator[data-input-type="text"]')).toHaveTextContent(
+      "نوع ورودی: فقط متن",
+    );
+    act(() => {
+      storeApi.setAppLanguage("en");
+    });
+
+    // startLiveRun sends input_type="text" and syncs RunResponse.input_type
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: testing Stage 1 input_type sync across response and SSE.");
+    });
+    expect(postedBodies[0].source_type).toBe("chat_input");
+    expect(postedBodies[0].input_type).toBe("text");
+    expect(storeApi.state.run.input_type).toBe("text");
+
+    // run_started resets input_type
+    act(() => {
+      storeApi.applyEvent({
+        seq: 1,
+        kind: "run_started",
+        run_id: "r-t1-1",
+        stage: "input",
+        message: "run initiated",
+        timestamp: "2026-12-27T00:00:00Z",
+      });
+    });
+    expect(storeApi.state.run.input_type).toBeUndefined();
+
+    // Failed encoding_boundary event with unsupported input_type must NOT populate state
+    act(() => {
+      storeApi.applyEvent({
+        seq: 2,
+        kind: "status",
+        run_id: "r-t1-1",
+        stage: "input",
+        operation: "encoding_boundary",
+        phase: "failed",
+        input_type: "pdf",
+        error_code: "unsupported_input_type",
+        message: "unsupported input_type",
+        timestamp: "2026-12-27T00:00:01Z",
+      });
+    });
+    expect(storeApi.state.run.input_type).toBeUndefined();
+
+    // Completed encoding_boundary event populates state.run.input_type
+    act(() => {
+      storeApi.applyEvent({
+        seq: 3,
+        kind: "status",
+        run_id: "r-t1-1",
+        stage: "input",
+        operation: "encoding_boundary",
+        phase: "completed",
+        input_type: "text",
+        message: "input type verified (text)",
+        timestamp: "2026-12-27T00:00:02Z",
+      });
+    });
+    expect(storeApi.state.run.input_type).toBe("text");
+
+    // dismissRunOutcome resets input_type cleanly
+    act(() => {
+      storeApi.dismissRunOutcome();
+    });
+    expect(storeApi.state.run.input_type).toBeUndefined();
+
+    // retryLastInput also sends input_type="text"
+    await act(async () => {
+      await storeApi.retryLastInput();
+    });
+    expect(postedBodies[1].source_type).toBe("chat_input");
+    expect(postedBodies[1].input_type).toBe("text");
+    expect(storeApi.state.run.input_type).toBe("text");
+
+    // HTTP 400 unsupported_input_type shows localized EN/FA messages & Dismiss-only recovery
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: triggering mocked HTTP 400 unsupported_input_type error.");
+    });
+    expect(storeApi.state.inputOutcome).toBe("REJECTED");
+    expect(storeApi.state.inputErrorCode).toBe("unsupported_input_type");
+    expect(storeApi.state.run.input_type).toBeUndefined();
+    expect(
+      screen.getByText("Unsupported input type. Only plain text is currently accepted."),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".recovery-actions .dismiss-btn")).toBeInTheDocument();
+
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(
+      screen.getByText("نوع ورودی پشتیبانی نمی‌شود؛ در حال حاضر فقط متن ساده پذیرفته می‌شود."),
+    ).toBeInTheDocument();
+
+    await user.click(document.querySelector(".recovery-actions .dismiss-btn") as HTMLButtonElement);
+    expect(storeApi.state.inputOutcome).toBeNull();
+    expect(storeApi.state.inputErrorCode).toBeNull();
   });
 });

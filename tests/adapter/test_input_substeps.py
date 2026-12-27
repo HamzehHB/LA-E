@@ -357,6 +357,50 @@ def test_source_selection_emits_flat_top_level_source_type_events():
     assert sel_bad[0]["error_code"] == "unsupported_source_type"
 
 
+def test_encoding_boundary_emits_flat_input_type_and_preserves_five_ops():
+    """Input Type Detection lives inside encoding_boundary with flat input_type and 5 canonical ops."""
+    from src.living_authenticity.knowledge.input.processor import process_input
+
+    ok_events = []
+    valid_text = (
+        "Authentic qualitative observation describing lived meaning "
+        "and reflective autonomy in everyday research practice."
+    )
+    res_ok = process_input(
+        valid_text,
+        source_type="chat_input",
+        input_type="text",
+        observer=ok_events.append,
+    )
+    assert res_ok.valid is True
+    assert res_ok.provenance is not None
+    assert res_ok.provenance.input_type == "text"
+    ops_order = [e["operation"] for e in ok_events if e.get("phase") == "started"]
+    assert ops_order == [
+        "source_selection",
+        "encoding_boundary",
+        "provenance_id",
+        "letter_count_check",
+        "noise_defense",
+    ]
+    enc_ok = [e for e in ok_events if e.get("operation") == "encoding_boundary" and e.get("phase") == "completed"]
+    assert len(enc_ok) == 1
+    assert enc_ok[0]["input_type"] == "text"
+
+    bad_events = []
+    res_bad = process_input(
+        valid_text,
+        source_type="chat_input",
+        input_type="pdf",
+        observer=bad_events.append,
+    )
+    assert res_bad.valid is False
+    enc_bad = [e for e in bad_events if e.get("operation") == "encoding_boundary" and e.get("phase") == "failed"]
+    assert len(enc_bad) == 1
+    assert enc_bad[0]["input_type"] == "pdf"
+    assert enc_bad[0]["error_code"] == "unsupported_input_type"
+
+
 def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     """Verify all 5 paused-run historical provenance matrix cases, Path 4 removal, and no duplicate audits."""
     import json
@@ -382,15 +426,21 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
 
     def fake_dispatch(self, **kwargs):
         dispatched.append(kwargs)
-        return {"run_id": kwargs["run_id"], "accepted": True, "source_type": kwargs["source_type"]}
+        return {
+            "run_id": kwargs["run_id"],
+            "accepted": True,
+            "source_type": kwargs["source_type"],
+            "input_type": kwargs["input_type"],
+        }
 
     monkeypatch.setattr(Launcher, "_dispatch_run", fake_dispatch)
 
-    # Case 1a: Valid historical (source_type, input_id) -> retry preserves both
+    # Case 1a: Valid historical (source_type, input_type, input_id) -> retry preserves all
     launcher._paused_run = {
         "run_id": "run-m-1a",
         "input_text": "Original text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-orig1234",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -398,13 +448,15 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     }
     launcher.retry_paused_run(run_id="run-m-1a")
     assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_type"] == "text"
     assert dispatched[-1]["input_id"] == "inp-orig1234"
 
-    # Case 1b: fix with unchanged text preserves both
+    # Case 1b: fix with unchanged text preserves all
     launcher._paused_run = {
         "run_id": "run-m-1b",
         "input_text": "Original text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-orig1234",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -412,13 +464,15 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     }
     launcher.fix_paused_run(run_id="run-m-1b", input_text="Original text")
     assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_type"] == "text"
     assert dispatched[-1]["input_id"] == "inp-orig1234"
 
-    # Case 1c: fix with modified text preserves source_type and clears input_id (generates fresh ID)
+    # Case 1c: fix with modified text preserves source_type/input_type and clears input_id (generates fresh ID)
     launcher._paused_run = {
         "run_id": "run-m-1c",
         "input_text": "Original text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-orig1234",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -426,6 +480,7 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     }
     launcher.fix_paused_run(run_id="run-m-1c", input_text="Modified text")
     assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_type"] == "text"
     assert dispatched[-1]["input_id"] is None
 
     # Case 2: input_id=None allowed ONLY when input_provenance_stage == "pre_input_dispatch"
@@ -433,6 +488,7 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
         "run_id": "run-m-2",
         "input_text": "Pre-dispatch text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": None,
         "input_provenance_stage": "pre_input_dispatch",
         "source_mode": "examples",
@@ -440,17 +496,23 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     }
     launcher.retry_paused_run(run_id="run-m-2")
     assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_type"] == "text"
     assert dispatched[-1]["input_id"] is None
 
-    # Cases 3, 4, 5: invalid/missing historical provenance fails closed on BOTH retry and fix
+    # Cases 3, 4, 5, 6 (D4): invalid/missing historical provenance fails closed on BOTH retry and fix
     # (no orphan SSE, no failed/audit.jsonl record, recovering reset to False, Path 4 removed)
     invalid_cases = [
-        ("run-m-3", {"source_type": "chat_input", "input_id": None, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
-        ("run-m-4a", {"source_type": "chat_input", "input_id": "", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
-        ("run-m-4b", {"source_type": "chat_input", "input_id": "inp-invalid", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
-        ("run-m-4c", {"source_type": "chat_input", "input_id": "inp-" + "a" * 61, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
-        ("run-m-5a", {"source_type": "pdf_upload", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
-        ("run-m-5b", {"input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
+        ("run-m-3", {"source_type": "chat_input", "input_type": "text", "input_id": None, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4a", {"source_type": "chat_input", "input_type": "text", "input_id": "", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4b", {"source_type": "chat_input", "input_type": "text", "input_id": "inp-invalid", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4c", {"source_type": "chat_input", "input_type": "text", "input_id": "inp-" + "a" * 61, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-5a", {"source_type": "pdf_upload", "input_type": "text", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
+        ("run-m-5b", {"input_type": "text", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
+        ("run-m-6a", {"source_type": "chat_input", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_input_type"),
+        ("run-m-6b", {"source_type": "chat_input", "input_type": None, "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_input_type"),
+        ("run-m-6c", {"source_type": "chat_input", "input_type": "", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_input_type"),
+        ("run-m-6d", {"source_type": "chat_input", "input_type": 123, "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_input_type"),
+        ("run-m-6e", {"source_type": "chat_input", "input_type": "pdf", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_input_type"),
     ]
     before_events = len(launcher.events.since(0))
     for rid, prov_fields, expected_code in invalid_cases:
@@ -467,9 +529,14 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
         assert launcher._paused_run is not None
         assert launcher._paused_run.get("recovering") is False
 
-        # Path 4 removed: even supplying new input_text AND source_type="chat_input" fails closed
+        # Path 4 removed: even supplying new input_text, source_type="chat_input", and input_type="text" fails closed
         with pytest.raises(AdapterError) as exc_f:
-            launcher.fix_paused_run(run_id=rid, input_text="Brand new text", source_type="chat_input")
+            launcher.fix_paused_run(
+                run_id=rid,
+                input_text="Brand new text",
+                source_type="chat_input",
+                input_type="text",
+            )
         assert exc_f.value.error_code == expected_code
         assert launcher._paused_run is not None
         assert launcher._paused_run.get("recovering") is False
@@ -477,12 +544,12 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
     assert len(launcher.events.since(0)) == before_events
     assert not (audit_root / "failed" / "audit.jsonl").exists()
 
-    # stop_paused_run safely terminates malformed paused run
-    stop_res = launcher.stop_paused_run(run_id="run-m-5b")
+    # stop_paused_run safely terminates malformed paused run (missing input_type)
+    stop_res = launcher.stop_paused_run(run_id="run-m-6e")
     assert stop_res["stopped"] is True
     assert launcher._paused_run is None
 
-    # POST /api/run/fix rejects explicit unsupported source_type on valid paused run
+    # POST /api/run/fix rejects explicit unsupported source_type and input_type on valid paused run
     failed_log = audit_root / "failed" / "audit.jsonl"
     failed_lines_before = (
         failed_log.read_text(encoding="utf-8").splitlines()
@@ -493,6 +560,7 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
         "run_id": "run-m-http-fix",
         "input_text": "Original text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-orig9999",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -518,6 +586,26 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
         assert err_payload["error"]["error_code"] == "unsupported_source_type"
         assert launcher._paused_run is not None
         assert launcher._paused_run.get("recovering") is False
+
+        for bad_type in ("pdf", None):
+            req_t = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/api/run/fix",
+                data=json.dumps({
+                    "run_id": "run-m-http-fix",
+                    "input_text": "Updated text",
+                    "input_type": bad_type,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-LAE-Token": launcher.token},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as http_err_t:
+                urllib.request.urlopen(req_t, timeout=5)
+            assert http_err_t.value.code == 400
+            err_payload_t = json.loads(http_err_t.value.read().decode("utf-8"))
+            assert err_payload_t["error"]["error_code"] == "unsupported_input_type"
+            assert launcher._paused_run is not None
+            assert launcher._paused_run.get("recovering") is False
+
         failed_lines_after = (
             failed_log.read_text(encoding="utf-8").splitlines()
             if failed_log.exists()

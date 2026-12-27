@@ -205,6 +205,8 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     await expect(composerTextarea).toBeVisible();
     const sourceIndicator = page.locator('[data-input-source="chat_input"]');
     await expect(sourceIndicator).toBeVisible();
+    const typeIndicator = page.locator('.composer-type-indicator[data-input-type="text"]');
+    await expect(typeIndicator).toBeVisible();
     await expect(page.locator('.composer-form input[type="file"]')).toHaveCount(0);
 
     // Enter empirical observation designed to trigger CREATE proposal in dynamic E2E synthesis
@@ -265,6 +267,9 @@ test.describe("Human Review End-to-End Browser Suite", () => {
 
     const sourceSelectionPill = page.locator('[data-substep="source_selection"]');
     await expect(sourceSelectionPill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
+
+    const encodingBoundaryPill = page.locator('[data-substep="encoding_boundary"]');
+    await expect(encodingBoundaryPill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
 
     // Filesystem Invariant: Staged markdown note written to isolated staging directory
     const stagedFiles = fs.readdirSync(info.staging_dir).filter((f: string) => f.endsWith(".md"));

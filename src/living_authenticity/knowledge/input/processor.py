@@ -24,9 +24,14 @@ from src.living_authenticity.knowledge.governance.audit.clock import local_now_i
 from src.living_authenticity.knowledge.modes import OPERATING_MODES
 
 ACCEPTED_SOURCE_TYPES = frozenset({"chat_input"})
+ACCEPTED_INPUT_TYPES = frozenset({"text"})
+SOURCE_ALLOWED_INPUT_TYPES: dict[str, frozenset[str]] = {
+    "chat_input": frozenset({"text"}),
+}
 MAX_TEXT_BYTES = 1_000_000
 MAX_INPUT_ID_LENGTH = 64
 MAX_SOURCE_TYPE_LENGTH = 64
+MAX_INPUT_TYPE_LENGTH = 64
 DEFAULT_MIN_LETTERS = 50
 _INTERNAL_INPUT_ID_SENTINELS = frozenset({
     "inp-invalid",
@@ -91,6 +96,94 @@ def _sanitize_source_type(value: object, max_length: int = MAX_SOURCE_TYPE_LENGT
     return cleaned or "empty"
 
 
+def is_supported_input_type(value: object) -> TypeGuard[str]:
+    """Return True iff value is an explicitly supported Stage 1 input type."""
+    return isinstance(value, str) and value in ACCEPTED_INPUT_TYPES
+
+
+def is_input_type_allowed_for_source(source_type: object, input_type: object) -> bool:
+    """Return True iff input_type is explicitly permitted for source_type."""
+    return (
+        is_supported_source_type(source_type)
+        and is_supported_input_type(input_type)
+        and input_type in SOURCE_ALLOWED_INPUT_TYPES.get(source_type, frozenset())
+    )
+
+
+def _sanitize_input_type(value: object, max_length: int = MAX_INPUT_TYPE_LENGTH) -> str:
+    """Sanitize and length-bound an untrusted input_type value for logs, events, and audits."""
+    from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        return f"invalid_type_{type(value).__name__}"[:max_length]
+    cleaned = sanitize_diagnostic_text(value).strip()
+    if not cleaned:
+        return "empty"
+    cleaned = re.sub(r"[:\s]+", "_", cleaned)
+    cleaned = cleaned[:max_length]
+    return cleaned or "empty"
+
+
+def build_unsupported_input_type_result(
+    input_type: object,
+    source_type: object = "chat_input",
+    operating_mode: object = "personal_vault",
+    input_text: object = None,
+    input_id: object = None,
+    run_id: str = "",
+    max_bytes: int = MAX_TEXT_BYTES,
+) -> "InputEvaluationResult":
+    """Construct a fail-closed InputEvaluationResult for an unsupported input_type.
+
+    Never fabricates ``"inp-invalid"``, never leaks raw input text, and only hashes
+    bounded UTF-8 text when within ``max_bytes``.
+    """
+    safe_type = _sanitize_input_type(input_type)
+    safe_source = (
+        source_type
+        if is_supported_source_type(source_type)
+        else _sanitize_source_type(source_type)
+    )
+    content_hash = ""
+    if isinstance(input_text, str) and input_text:
+        try:
+            encoded = input_text.encode("utf-8")
+            if len(encoded) <= max_bytes:
+                content_hash = hashlib.sha256(encoded).hexdigest()
+        except UnicodeEncodeError:
+            content_hash = ""
+
+    cleaned_id = input_id.strip() if isinstance(input_id, str) else ""
+    if cleaned_id and is_valid_input_id(cleaned_id):
+        resolved_input_id = cleaned_id
+    elif content_hash:
+        resolved_input_id = f"inp-{content_hash[:12]}"
+    else:
+        resolved_input_id = ""
+
+    reason = f"unsupported input_type '{safe_type}': only 'text' is currently accepted"
+    return InputEvaluationResult(
+        outcome=InputOutcome.REJECTED,
+        valid=False,
+        can_proceed=False,
+        input_id=resolved_input_id,
+        run_id=run_id,
+        source_type=safe_source,
+        operating_mode=str(operating_mode),
+        content_type=safe_type,
+        validation_status="invalid",
+        classification_category="structural_invalidity",
+        reason=reason,
+        error_code="unsupported_input_type",
+        message_key="input.error.unsupported_input_type",
+        recovery_options=(),
+        suggested_action="",
+        content_hash=content_hash,
+    )
+
+
 def build_unsupported_source_result(
     source_type: object,
     operating_mode: object = "personal_vault",
@@ -131,6 +224,7 @@ def build_unsupported_source_result(
         run_id=run_id,
         source_type=safe_source,
         operating_mode=str(operating_mode),
+        content_type="",
         validation_status="invalid",
         classification_category="structural_invalidity",
         reason=reason,
@@ -182,6 +276,7 @@ class InputProvenance:
     timestamp: str
     operating_mode: str
     run_id: str = ""
+    input_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -287,6 +382,7 @@ def process_input(
     min_letters: int = DEFAULT_MIN_LETTERS,
     observer: Callable[[dict], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    input_type: object = "text",
 ) -> InputEvaluationResult:
     """Authoritatively evaluate and validate submitted input, enforcing safety boundaries.
 
@@ -335,6 +431,7 @@ def process_input(
             run_id=run_id,
             source_type=str(source_type),
             operating_mode=str(source_mode),
+            content_type="",
             validation_status="stopped",
             classification_category="cancellation",
             reason="run cancelled by user request",
@@ -377,6 +474,7 @@ def process_input(
             run_id=run_id,
             source_type=source_type,
             operating_mode=str(source_mode),
+            content_type="",
             validation_status="invalid",
             classification_category="structural_invalidity",
             reason=f"invalid source_mode '{source_mode}': must be one of {', '.join(sorted(OPERATING_MODES))}",
@@ -403,6 +501,7 @@ def process_input(
             run_id=run_id,
             source_type=source_type,
             operating_mode=source_mode,
+            content_type="",
             validation_status="stopped",
             classification_category="cancellation",
             reason="run cancelled by user request",
@@ -411,7 +510,25 @@ def process_input(
             recovery_options=("fix_input", "stop"),
         )
 
-    _emit("encoding_boundary", "started", "verifying encoding boundaries, character structure, and size limits")
+    _emit("encoding_boundary", "started", "verifying input type, encoding boundaries, character structure, and size limits")
+
+    if not is_supported_input_type(input_type) or not is_input_type_allowed_for_source(source_type, input_type):
+        rej = build_unsupported_input_type_result(
+            input_type=input_type,
+            source_type=source_type,
+            operating_mode=source_mode,
+            input_text=input_text,
+            input_id=input_id,
+            run_id=run_id,
+            max_bytes=max_bytes,
+        )
+        _emit(
+            "encoding_boundary",
+            "failed",
+            rej.reason,
+            extra={"error_code": rej.error_code, "input_type": rej.content_type},
+        )
+        return rej
 
     if not isinstance(input_text, str):
         _emit("encoding_boundary", "failed", f"input must be a text string, got {type(input_text).__name__}", extra={"error_code": "invalid_input_type"})
@@ -423,6 +540,7 @@ def process_input(
             run_id=run_id,
             source_type=source_type,
             operating_mode=source_mode,
+            content_type="",
             validation_status="invalid",
             classification_category="structural_invalidity",
             reason=f"input must be a text string, got {type(input_text).__name__}",
@@ -510,7 +628,12 @@ def process_input(
             suggested_action="",
         )
 
-    _emit("encoding_boundary", "completed", f"encoding verified: valid UTF-8, {len(encoded_bytes)} bytes")
+    _emit(
+        "encoding_boundary",
+        "completed",
+        f"input type verified ({input_type}); encoding verified: valid UTF-8, {len(encoded_bytes)} bytes",
+        extra={"input_type": input_type},
+    )
 
     # 3. Substage 3: provenance_id
     if _is_canc():
@@ -739,6 +862,7 @@ def process_input(
         timestamp=local_now_iso(),
         operating_mode=source_mode,
         run_id=run_id,
+        input_type=input_type,
     )
     return InputEvaluationResult(
         outcome=InputOutcome.ACCEPTED,
@@ -748,6 +872,7 @@ def process_input(
         run_id=run_id,
         source_type=source_type,
         operating_mode=source_mode,
+        content_type=input_type,
         content_hash=content_hash,
         validation_status="valid",
         classification_category="research_input",
@@ -790,11 +915,14 @@ def record_input_failure_audit(
         real_input_id = ""
 
     query_source = f"{safe_source}:{real_input_id}" if real_input_id else safe_source
-    provenance = (
-        (f"source_type:{safe_source}", f"input_id:{real_input_id}")
-        if real_input_id
-        else (f"source_type:{safe_source}",)
-    )
+    prov_items: list[str] = [f"source_type:{safe_source}"]
+    if validation_result.error_code == "unsupported_input_type":
+        prov_items.append(f"input_type:{_sanitize_input_type(validation_result.content_type)}")
+    elif validation_result.error_code == "invalid_input_type":
+        prov_items.append("input_type:invalid_payload")
+    if real_input_id:
+        prov_items.append(f"input_id:{real_input_id}")
+    provenance = tuple(prov_items)
 
     if validation_result.outcome == InputOutcome.NEEDS_CLARIFICATION:
         terminal_outcome = "input_clarification_required"

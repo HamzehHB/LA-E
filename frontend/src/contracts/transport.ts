@@ -51,6 +51,12 @@ export const SUPPORTED_INPUT_SOURCES = ["chat_input"] as const;
 /** @category transport */
 export type InputSourceType = (typeof SUPPORTED_INPUT_SOURCES)[number];
 
+/** @category transport — supported Stage 1 input types */
+export const SUPPORTED_INPUT_TYPES = ["text"] as const;
+
+/** @category transport */
+export type InputType = (typeof SUPPORTED_INPUT_TYPES)[number];
+
 /** @category transport — POST /api/run */
 export interface RunRequest {
   input_text: string;
@@ -61,6 +67,7 @@ export interface RunRequest {
   staging_language: "en" | "fa";
   audit_language: "en" | "fa";
   source_type?: InputSourceType;
+  input_type?: InputType;
   input_id?: string;
   resumed_from_run_id?: string;
 }
@@ -73,6 +80,7 @@ export interface RunResponse {
   /** Effective retrieval actually used for this run. */
   retrieval_mode?: "lexical" | "semantic" | "hybrid";
   source_type?: InputSourceType;
+  input_type?: InputType;
   input_id?: string;
   resumed_from_run_id?: string;
 }
@@ -401,6 +409,7 @@ export interface RunEvent {
   error_code?: string;
   recovery_options?: string[];
   source_type?: string;
+  input_type?: string;
   input_id?: string;
   resumed_from_run_id?: string;
   input_hash?: string;

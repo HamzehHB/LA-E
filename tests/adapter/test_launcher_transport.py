@@ -37,6 +37,7 @@ def _make_test_input_provenance(
         input_hash=digest,
         source_type="chat_input",
         resolved_type="text",
+        input_type="text",
         byte_length=len(encoded),
         char_length=len(text),
         timestamp="2026-12-27T00:00:00Z",
@@ -4129,6 +4130,7 @@ def test_fix_paused_run_prevalidates_and_preserves_paused_state_on_invalid_input
         "run_id": paused_id,
         "input_text": "Original broken text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-testfix1",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -4567,6 +4569,7 @@ def test_duplicate_recovery_attempts_fail_closed_without_duplicate_audits(tmp_pa
         "run_id": paused_id,
         "input_text": "Observation: testing duplicate recovery attempts guard.",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-testdup1",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5086,6 +5089,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_1,
         "input_text": "Sample text 1",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0001",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5136,6 +5140,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_2,
         "input_text": "Sample text 2",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0002",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5185,6 +5190,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_3,
         "input_text": "Sample text 3",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0003",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5234,6 +5240,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_4,
         "input_text": "Sample text 4",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0004",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5284,6 +5291,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_5,
         "input_text": "Sample text 5",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0005",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5381,6 +5389,7 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
         "run_id": run_id_7,
         "input_text": "Sample text 7",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-pair0007",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5450,6 +5459,7 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
         "run_id": prev_id,
         "input_text": "Initial text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-prev0001",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5534,6 +5544,7 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
         "run_id": retry_disp_prev,
         "input_text": "Retry dispatch fail text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-retdisp1",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -5583,6 +5594,7 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
         "run_id": fix_disp_prev,
         "input_text": "Fix dispatch fail text",
         "source_type": "chat_input",
+        "input_type": "text",
         "input_id": "inp-fixdisp1",
         "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
@@ -6528,3 +6540,115 @@ def test_g7_cloud_translation_blocked_ollama_plain_text_and_audit_narrative_fall
     )
     assert res_nav["status"] == "current"
     assert "گزارش حسابرسی" in res_nav["translated_text"]
+
+
+def test_http_run_input_type_contract_and_fail_closed_rejection(tmp_path):
+    """POST /api/run enforces input_type='text', defaults omitted key, and fails closed on invalid values."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher, server = _server(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    try:
+        # 1. Explicit invalid / unsupported input_type values fail closed (HTTP 400, no orphan SSE, audited safely)
+        secret_text = "PRIVATE_RESEARCH_NOTE_DO_NOT_AUDIT_" + ("authentic research content " * 4)
+        events_before = len(launcher.events.since(0))
+        invalid_values = [None, "", "   ", 123, "pdf", "docx", "image", "audio"]
+        for bad_type in invalid_values:
+            code, raw_body = _request(
+                server,
+                "POST",
+                "/api/run",
+                body={
+                    "input_text": secret_text,
+                    "source_mode": "examples",
+                    "source_type": "chat_input",
+                    "input_type": bad_type,
+                },
+                token=launcher.token,
+            )
+            payload = json.loads(raw_body)
+            assert code == 400, f"expected 400 for input_type={bad_type!r}, got {code}"
+            assert payload["error"]["error_code"] == "unsupported_input_type"
+            assert launcher._active_run_id == ""
+
+        # Zero orphan SSE events emitted for synchronous rejections
+        assert len(launcher.events.since(0)) == events_before
+
+        # Audit records exist in failed/audit.jsonl with zero raw input text leakage
+        failed_log = audit_root / "failed" / "audit.jsonl"
+        assert failed_log.exists()
+        raw_log = failed_log.read_text(encoding="utf-8")
+        assert secret_text not in raw_log
+        records = [json.loads(line) for line in raw_log.strip().splitlines() if line.strip()]
+        assert len(records) == len(invalid_values)
+        for rec in records:
+            assert rec["terminal_outcome"] == "input_validation_failed"
+            assert any(p.startswith("input_type:") for p in rec["provenance"])
+            assert "source_type:chat_input" in rec["provenance"]
+
+        # 2. Non-string input_text with valid input_type="text" fails closed
+        code_ns, raw_ns = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": ["not", "a", "string"],
+                "source_mode": "examples",
+                "source_type": "chat_input",
+                "input_type": "text",
+            },
+            token=launcher.token,
+        )
+        payload_ns = json.loads(raw_ns)
+        assert code_ns == 400
+        assert payload_ns["error"]["error_code"] == "invalid_input_type"
+
+        # 3. Omitted input_type defaults to "text" (backward compatibility)
+        valid_text = (
+            "Observation: valid research text verifying omitted input_type defaults safely "
+            "to text at the API boundary without altering Stage 1 behavior."
+        )
+        code_omit, raw_omit = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": valid_text,
+                "source_mode": "examples",
+                "source_type": "chat_input",
+            },
+            token=launcher.token,
+        )
+        payload_omit = json.loads(raw_omit)
+        assert code_omit == 202
+        assert payload_omit["accepted"] is True
+        assert payload_omit["input_type"] == "text"
+        # Wait for the run to settle so active_run_id clears cleanly
+        deadline = time.time() + 10
+        while launcher._active_run_id and time.time() < deadline:
+            time.sleep(0.05)
+
+        # 4. Explicit input_type="text" succeeds and echoes input_type="text"
+        code_ok, raw_ok = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": valid_text,
+                "source_mode": "examples",
+                "source_type": "chat_input",
+                "input_type": "text",
+            },
+            token=launcher.token,
+        )
+        payload_ok = json.loads(raw_ok)
+        assert code_ok == 202
+        assert payload_ok["accepted"] is True
+        assert payload_ok["input_type"] == "text"
+        deadline = time.time() + 10
+        while launcher._active_run_id and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        server.shutdown()

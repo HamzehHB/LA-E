@@ -714,13 +714,15 @@ class Launcher:
 
     # ---- run orchestration ----------------------------------------------
 
-    def _validate_paused_provenance(self, paused: dict) -> tuple[str, str | None]:
+    def _validate_paused_provenance(self, paused: dict) -> tuple[str, str, str | None]:
         """Strictly validate historical paused-run provenance (fail-closed, no mutation).
 
         ``input_id=None`` is accepted ONLY when ``input_provenance_stage == "pre_input_dispatch"``
         (thread dispatch failed before ``process_input()`` ran).
         """
         from src.living_authenticity.knowledge.input.processor import (
+            is_input_type_allowed_for_source,
+            is_supported_input_type,
             is_supported_source_type,
             is_valid_input_id,
         )
@@ -734,11 +736,24 @@ class Launcher:
                 error_code="unsupported_source_type",
             )
 
+        hist_input_type = paused.get("input_type")
+        if (
+            not isinstance(hist_input_type, str)
+            or not is_supported_input_type(hist_input_type)
+            or not is_input_type_allowed_for_source(hist_source, hist_input_type)
+        ):
+            raise AdapterError(
+                "validation_error",
+                "paused run has missing or unsupported historical input_type; "
+                "stop the paused run and start a new run",
+                error_code="unsupported_input_type",
+            )
+
         hist_input_id = paused.get("input_id")
         prov_stage = paused.get("input_provenance_stage")
         if hist_input_id is None:
             if prov_stage == "pre_input_dispatch":
-                return hist_source, None
+                return hist_source, hist_input_type, None
             raise AdapterError(
                 "validation_error",
                 "paused run is missing historical input_id provenance; "
@@ -754,7 +769,7 @@ class Launcher:
                 error_code="invalid_input_provenance",
             )
 
-        return hist_source, hist_input_id
+        return hist_source, hist_input_type, hist_input_id
 
     def _audit_synchronous_input_rejection(
         self,
@@ -808,13 +823,14 @@ class Launcher:
     def _dispatch_run(self, run_id, input_text, source_mode, retrieval_mode,
                       app_language, staging_language, audit_language,
                       source_type="chat_input", input_id=None,
-                      resumed_from_run_id="", resumed_from_record_id=""):
+                      resumed_from_run_id="", resumed_from_record_id="",
+                      input_type="text"):
         try:
             worker = threading.Thread(
                 target=self._run_thread,
                 args=(run_id, input_text, source_mode, retrieval_mode,
                       staging_language, audit_language, source_type, input_id,
-                      resumed_from_run_id, resumed_from_record_id),
+                      resumed_from_run_id, resumed_from_record_id, input_type),
                 daemon=True)
             worker.start()
         except Exception as exc:
@@ -826,6 +842,7 @@ class Launcher:
                     "run_id": run_id,
                     "input_text": input_text,
                     "source_type": source_type,
+                    "input_type": input_type,
                     "input_id": input_id,
                     "input_provenance_stage": "pre_input_dispatch",
                     "source_mode": source_mode,
@@ -844,7 +861,8 @@ class Launcher:
                        "app_language": app_language,
                        "staging_language": staging_language,
                        "audit_language": audit_language,
-                       "source_type": source_type}
+                       "source_type": source_type,
+                       "input_type": input_type}
         if resumed_from_run_id:
             res_payload["resumed_from_run_id"] = resumed_from_run_id
         if resumed_from_record_id:
@@ -855,7 +873,8 @@ class Launcher:
                   retrieval_mode="lexical", app_language="en",
                   staging_language="en", audit_language="en",
                   source_type="chat_input", input_id=None,
-                  resumed_from_run_id="", resumed_from_record_id=""):
+                  resumed_from_run_id="", resumed_from_record_id="",
+                  input_type="text"):
         """Begin one bounded text-input run; returns immediately.
 
         Language fields are validated at the boundary and never silently
@@ -869,14 +888,13 @@ class Launcher:
         fallbacks, and localization status is reported honestly on each run.
         """
         from src.living_authenticity.knowledge.input.processor import (
+            build_unsupported_input_type_result,
             build_unsupported_source_result,
+            is_input_type_allowed_for_source,
+            is_supported_input_type,
             is_supported_source_type,
         )
 
-        if not isinstance(input_text, str):
-            raise AdapterError(
-                "validation_error",
-                f"input_text must be a string, got {type(input_text).__name__}")
         if not is_supported_source_type(source_type):
             rej = build_unsupported_source_result(
                 source_type=source_type,
@@ -896,6 +914,33 @@ class Launcher:
                 "validation_error",
                 rej.reason,
                 error_code="unsupported_source_type",
+            )
+        if not is_supported_input_type(input_type) or not is_input_type_allowed_for_source(source_type, input_type):
+            rej = build_unsupported_input_type_result(
+                input_type=input_type,
+                source_type=source_type,
+                operating_mode=source_mode,
+                input_text=input_text,
+                input_id=input_id,
+                run_id="run-rej-" + uuid.uuid4().hex[:12],
+            )
+            self._audit_synchronous_input_rejection(
+                run_id=rej.run_id,
+                validation_result=rej,
+                mode_value=source_mode if isinstance(source_mode, str) else "",
+                input_text=input_text,
+                resumed_from_run_id=resumed_from_run_id,
+            )
+            raise AdapterError(
+                "validation_error",
+                rej.reason,
+                error_code="unsupported_input_type",
+            )
+        if not isinstance(input_text, str):
+            raise AdapterError(
+                "validation_error",
+                f"input_text must be a string, got {type(input_text).__name__}",
+                error_code="invalid_input_type",
             )
         if source_mode not in SOURCE_MODES:
             raise AdapterError(
@@ -940,6 +985,7 @@ class Launcher:
             input_id=input_id,
             resumed_from_run_id=resumed_from_run_id,
             resumed_from_record_id=resumed_from_record_id,
+            input_type=input_type,
         )
 
     def _persist_input_failure_audit(
@@ -1014,7 +1060,8 @@ class Launcher:
     def _run_thread(self, run_id, input_text, mode_value,
                     retrieval_mode="lexical", staging_language="en",
                     audit_language="en", source_type="chat_input",
-                    input_id=None, resumed_from_run_id="", resumed_from_record_id=""):
+                    input_id=None, resumed_from_run_id="", resumed_from_record_id="",
+                    input_type="text"):
         from src.living_authenticity.knowledge.input.processor import (
             process_input,
             InputEvaluationResult,
@@ -1106,6 +1153,7 @@ class Launcher:
                     run_id=run_id,
                     observer=self._sink,
                     should_cancel=lambda: self._cancelled(run_id),
+                    input_type=input_type,
                 )
 
                 prov = input_result.provenance
@@ -1223,9 +1271,10 @@ class Launcher:
                     return
 
                 self._sink({"kind": "stage_completed", "stage": "input",
-                            "message": f"input accepted (id={prov.input_id}, type={prov.resolved_type}, bytes={prov.byte_length})",
+                            "message": f"input accepted (id={prov.input_id}, type={prov.input_type}, bytes={prov.byte_length})",
                             "run_id": run_id,
                             "source_type": prov.source_type,
+                            "input_type": prov.input_type,
                             "input_id": prov.input_id,
                             "input_hash": prov.input_hash,
                             "outcome": "ACCEPTED"})
@@ -1383,6 +1432,7 @@ class Launcher:
                     "error_record_id": error_rec_id,
                     "input_text": input_text,
                     "source_type": source_type,
+                    "input_type": input_type,
                     "input_id": resolved_input_id,
                     "input_provenance_stage": input_prov_stage,
                     "source_mode": mode_value,
@@ -2164,7 +2214,10 @@ class Launcher:
             else EvidenceFirstPipeline(stage_observer=self._sink)
         )
         from src.living_authenticity.knowledge.input.processor import (
+            _sanitize_input_type,
             _sanitize_source_type,
+            is_input_type_allowed_for_source,
+            is_supported_input_type,
             is_supported_source_type,
             is_valid_input_id,
         )
@@ -2187,6 +2240,18 @@ class Launcher:
                 "validation_error",
                 "invalid or missing input_id in input provenance",
                 error_code="invalid_input_provenance",
+            )
+        prov_input_type = getattr(input_provenance, "input_type", None)
+        if (
+            not isinstance(prov_input_type, str)
+            or not is_supported_input_type(prov_input_type)
+            or not is_input_type_allowed_for_source(prov_source_type, prov_input_type)
+        ):
+            safe_type = _sanitize_input_type(prov_input_type)
+            raise AdapterError(
+                "validation_error",
+                f"unsupported input_type '{safe_type}': only 'text' is currently accepted",
+                error_code="unsupported_input_type",
             )
         source_label = f"{prov_source_type}:{prov_input_id}"
         self._sink(
@@ -3840,7 +3905,7 @@ class Launcher:
             paused_snapshot = dict(paused)
 
         try:
-            hist_source_type, hist_input_id = self._validate_paused_provenance(paused_snapshot)
+            hist_source_type, hist_input_type, hist_input_id = self._validate_paused_provenance(paused_snapshot)
         except Exception:
             with self._lock:
                 if self._paused_run and self._paused_run.get("run_id") == prev_run_id:
@@ -3956,6 +4021,7 @@ class Launcher:
             input_id=hist_input_id,
             resumed_from_run_id=prev_run_id,
             resumed_from_record_id=prev_record_id,
+            input_type=hist_input_type,
         )
 
     def fix_paused_run(
@@ -3965,6 +4031,7 @@ class Launcher:
         source_mode: str | None = None,
         retrieval_mode: str | None = None,
         source_type: object = _UNSET,
+        input_type: object = _UNSET,
     ) -> dict:
         """Fix input or config for a paused/errored run and restart it."""
         from src.living_authenticity.knowledge.analysis.retrieval.strategy import (
@@ -3972,7 +4039,10 @@ class Launcher:
             UnsupportedStrategyError,
         )
         from src.living_authenticity.knowledge.input.processor import (
+            _sanitize_input_type,
             _sanitize_source_type,
+            is_input_type_allowed_for_source,
+            is_supported_input_type,
             is_supported_source_type,
         )
 
@@ -3993,13 +4063,23 @@ class Launcher:
 
         try:
             # Fail-closed historical provenance validation FIRST (Path 4 removed).
-            hist_source_type, hist_input_id = self._validate_paused_provenance(paused_snapshot)
+            hist_source_type, hist_input_type, hist_input_id = self._validate_paused_provenance(paused_snapshot)
             if source_type is not _UNSET and not is_supported_source_type(source_type):
                 safe_src = _sanitize_source_type(source_type)
                 raise AdapterError(
                     "validation_error",
                     f"unsupported source_type '{safe_src}': only 'chat_input' is currently accepted",
                     error_code="unsupported_source_type",
+                )
+            if input_type is not _UNSET and (
+                not is_supported_input_type(input_type)
+                or not is_input_type_allowed_for_source(hist_source_type, input_type)
+            ):
+                safe_type = _sanitize_input_type(input_type)
+                raise AdapterError(
+                    "validation_error",
+                    f"unsupported input_type '{safe_type}': only 'text' is currently accepted",
+                    error_code="unsupported_input_type",
                 )
             # Pre-validate before clearing paused state to preserve run on invalid corrections
             if not isinstance(text, str) or not text.strip():
@@ -4039,6 +4119,7 @@ class Launcher:
             input_id=next_input_id,
             resumed_from_run_id=prev_run_id,
             resumed_from_record_id=prev_record_id,
+            input_type=hist_input_type,
         )
 
     def stop_paused_run(self, run_id: str = "") -> dict:

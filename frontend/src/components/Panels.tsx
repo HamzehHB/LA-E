@@ -1310,6 +1310,12 @@ export function Composer() {
           >
             {t("ui.composer.sourceLabel")}: {t("ui.composer.sourceChatTextOnly")}
           </span>
+          <span
+            className="strategy-label composer-type-indicator"
+            data-input-type="text"
+          >
+            {t("ui.composer.typeLabel")}: {t("ui.composer.typeTextOnly")}
+          </span>
         </div>
         <div className="composer-input-row">
           <textarea

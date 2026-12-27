@@ -7,7 +7,7 @@ import type {
   FilterVerdict,
   ProposalAction,
 } from "./backend";
-import type { FolderPurpose, InputSourceType, RunEvent } from "./transport";
+import type { FolderPurpose, InputSourceType, InputType, RunEvent } from "./transport";
 
 /** @category ui-model — typed error categories */
 export type AppErrorKind =
@@ -130,6 +130,7 @@ export interface CurrentRunView {
   uncertainties?: string[];
   is_executable?: boolean;
   source_type?: InputSourceType;
+  input_type?: InputType;
   input_id?: string;
   input_hash?: string;
   snapshot_stale?: boolean;
