@@ -13,6 +13,7 @@ import {
   type FolderPurpose,
   type InputSourceType,
   type InputType,
+  type JournalItem,
   type PendingSyncApprovalInfo,
   type RunEvent,
   type TranslateResponse,
@@ -38,6 +39,41 @@ function isSupportedInputType(value: unknown): value is InputType {
     typeof value === "string" &&
     (SUPPORTED_INPUT_TYPES as readonly string[]).includes(value)
   );
+}
+
+function extractAuditInputId(item: JournalItem): string | undefined {
+  if (Array.isArray(item.provenance)) {
+    for (const entry of item.provenance) {
+      if (typeof entry === "string" && entry.startsWith("input_id:")) {
+        const value = entry.slice("input_id:".length);
+        if (value) return value;
+      }
+    }
+  }
+  if (typeof item.query_source === "string" && item.query_source.includes(":")) {
+    const idx = item.query_source.indexOf(":");
+    const suffix = item.query_source.slice(idx + 1);
+    if (suffix.startsWith("inp-") && suffix.length > 4) {
+      return suffix;
+    }
+  }
+  return undefined;
+}
+
+function extractAuditSourceType(item: JournalItem): string | undefined {
+  if (Array.isArray(item.provenance)) {
+    for (const entry of item.provenance) {
+      if (typeof entry === "string" && entry.startsWith("source_type:")) {
+        const value = entry.slice("source_type:".length);
+        if (value) return value;
+      }
+    }
+  }
+  if (typeof item.query_source === "string" && item.query_source.includes(":")) {
+    const prefix = item.query_source.slice(0, item.query_source.indexOf(":"));
+    if (prefix) return prefix;
+  }
+  return undefined;
 }
 
 
@@ -1333,6 +1369,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             stopped: true,
             stop_reason: message,
             status: message || s.run.status,
+            ...(typeof event.input_id === "string" && event.input_id ? { input_id: event.input_id } : {}),
+            ...(typeof event.input_hash === "string" && event.input_hash ? { input_hash: event.input_hash } : {}),
           },
         };
       });
@@ -1372,6 +1410,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           narrative: a.narrative,
           narrative_language: a.narrative_language,
           emergency: a.emergency,
+          inputId: extractAuditInputId(a),
+          inputHash: a.input_hash || undefined,
+          sourceType: extractAuditSourceType(a),
         })),
         recentStaging: (data?.staging || []).map((r) => ({
           id: r.record_id,

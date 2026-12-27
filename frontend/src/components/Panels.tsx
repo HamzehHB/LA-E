@@ -328,6 +328,21 @@ export function ProcessingResult() {
                       run: <code>{state.run.run_id}</code>
                     </span>
                   )}
+                  {state.run.input_id && (
+                    <span className="muted input-id-label" data-testid="recovery-input-id" style={{ fontSize: "0.75rem" }}>
+                      {t("ui.provenance.inputId")}: <code dir="ltr">{state.run.input_id}</code>
+                    </span>
+                  )}
+                  {state.run.input_hash && (
+                    <span
+                      className="muted input-hash-label"
+                      data-testid="recovery-input-hash"
+                      title={state.run.input_hash}
+                      style={{ fontSize: "0.75rem" }}
+                    >
+                      {t("ui.provenance.inputHash")}: <code dir="ltr">{state.run.input_hash.slice(0, 12)}</code>
+                    </span>
+                  )}
                 </div>
                 <p className="err-desc">{localizedErrorMessage}</p>
               </div>
@@ -604,6 +619,21 @@ export function ProcessingResult() {
               {state.run.run_id && (
                 <span className="run-id-label" style={{ marginRight: "1rem" }}>
                   run: <code>{state.run.run_id}</code>
+                </span>
+              )}
+              {state.run.input_id && (
+                <span className="input-id-label" data-testid="result-input-id" style={{ marginRight: "1rem" }}>
+                  {t("ui.provenance.inputId")}: <code dir="ltr">{state.run.input_id}</code>
+                </span>
+              )}
+              {state.run.input_hash && (
+                <span
+                  className="input-hash-label"
+                  data-testid="result-input-hash"
+                  title={state.run.input_hash}
+                  style={{ marginRight: "1rem" }}
+                >
+                  {t("ui.provenance.inputHash")}: <code dir="ltr">{state.run.input_hash.slice(0, 12)}</code>
                 </span>
               )}
               <span className="hash-label">
@@ -892,6 +922,27 @@ export function Journals() {
                   </span>
                 )}
               </div>
+              {(currentAudit.inputId || currentAudit.inputHash) && (
+                <div
+                  className="newspaper-provenance"
+                  style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", fontSize: "0.75rem", margin: "0.25rem 0" }}
+                >
+                  {currentAudit.inputId && (
+                    <span className="news-input-id" data-testid="audit-input-id">
+                      {t("ui.provenance.inputId")}: <code dir="ltr">{currentAudit.inputId}</code>
+                    </span>
+                  )}
+                  {currentAudit.inputHash && (
+                    <span
+                      className="news-input-hash"
+                      data-testid="audit-input-hash"
+                      title={currentAudit.inputHash}
+                    >
+                      {t("ui.provenance.inputHash")}: <code dir="ltr">{currentAudit.inputHash.slice(0, 12)}</code>
+                    </span>
+                  )}
+                </div>
+              )}
               <h4 className="news-title">{currentAudit.title || `Audit Record: ${currentAudit.id}`}</h4>
               <p className="news-summary">{currentAudit.summary || `Audit record registered in category ${currentAudit.statusKey}.`}</p>
               {currentAudit.narrative && (

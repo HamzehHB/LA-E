@@ -441,6 +441,7 @@ def test_cancelled_run_does_not_execute(tmp_path):
         DefaultOutputGenerator,
     )
     from src.living_authenticity.knowledge.decision.proposal.outcome import Proposal
+    from typing import Any
     import dataclasses
     import json
 
@@ -455,7 +456,7 @@ def test_cancelled_run_does_not_execute(tmp_path):
                         query_position=0, action="CREATE", title="T",
                         destination="Inbox", reason="r",
                         provenance=("query:u1@src#0",))
-    note = DefaultOutputGenerator().generate(query, proposal=proposal)
+    note: Any = DefaultOutputGenerator().generate(query, proposal=proposal)
     note = dataclasses.replace(note, markdown="Body text.", body="Body text.")
 
     entries: list = []

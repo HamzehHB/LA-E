@@ -161,6 +161,9 @@ export interface JournalRow {
   narrative?: string;
   narrative_language?: string;
   emergency?: boolean;
+  inputId?: string;
+  inputHash?: string;
+  sourceType?: string;
 }
 
 /** @category ui-model — explicit transport-level evidence loss (never a fabricated run or substage failure) */

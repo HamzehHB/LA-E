@@ -874,7 +874,7 @@ class Launcher:
     def start_run(self, input_text, source_mode="personal_vault",
                   retrieval_mode="lexical", app_language="en",
                   staging_language="en", audit_language="en",
-                  source_type="chat_input", input_id=None,
+                  source_type="chat_input", input_id=_UNSET,
                   resumed_from_run_id="", resumed_from_record_id="",
                   input_type="text"):
         """Begin one bounded text-input run; returns immediately.
@@ -890,6 +890,7 @@ class Launcher:
         fallbacks, and localization status is reported honestly on each run.
         """
         from src.living_authenticity.knowledge.input.processor import (
+            build_client_input_id_rejected_result,
             build_unsupported_input_type_result,
             build_unsupported_source_result,
             is_input_type_allowed_for_source,
@@ -902,7 +903,6 @@ class Launcher:
                 source_type=source_type,
                 operating_mode=source_mode,
                 input_text=input_text,
-                input_id=input_id,
                 run_id="run-rej-" + uuid.uuid4().hex[:12],
             )
             self._audit_synchronous_input_rejection(
@@ -924,7 +924,6 @@ class Launcher:
                 source_type=source_type,
                 operating_mode=source_mode,
                 input_text=input_text,
-                input_id=input_id,
                 run_id="run-rej-" + uuid.uuid4().hex[:12],
             )
             self._audit_synchronous_input_rejection(
@@ -939,6 +938,27 @@ class Launcher:
                 "validation_error",
                 rej.reason,
                 error_code="unsupported_input_type",
+            )
+        if input_id is not _UNSET:
+            rej = build_client_input_id_rejected_result(
+                source_type=source_type,
+                input_type=input_type,
+                operating_mode=source_mode,
+                input_text=input_text,
+                run_id="run-rej-" + uuid.uuid4().hex[:12],
+            )
+            self._audit_synchronous_input_rejection(
+                run_id=rej.run_id,
+                validation_result=rej,
+                mode_value=source_mode if isinstance(source_mode, str) else "",
+                input_text=input_text,
+                resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language if audit_language in LANGUAGE_MODES else "en",
+            )
+            raise AdapterError(
+                "validation_error",
+                rej.reason,
+                error_code="client_input_id_not_allowed",
             )
         if not isinstance(input_text, str):
             raise AdapterError(
@@ -986,7 +1006,7 @@ class Launcher:
             staging_language=staging_language,
             audit_language=audit_language,
             source_type=source_type,
-            input_id=input_id,
+            input_id=None,
             resumed_from_run_id=resumed_from_run_id,
             resumed_from_record_id=resumed_from_record_id,
             input_type=input_type,
@@ -1194,7 +1214,10 @@ class Launcher:
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
                     })
-                    self._sink({
+                    from src.living_authenticity.knowledge.input.processor import (
+                        is_valid_input_id,
+                    )
+                    rejected_event = {
                         "kind": "run_rejected",
                         "stage": "input",
                         "message": rejected_message,
@@ -1202,7 +1225,12 @@ class Launcher:
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
                         "recovery_options": effective_recovery_options,
-                    })
+                    }
+                    if is_valid_input_id(input_result.input_id):
+                        rejected_event["input_id"] = input_result.input_id
+                    if input_result.content_hash:
+                        rejected_event["input_hash"] = input_result.content_hash
+                    self._sink(rejected_event)
 
                     input_audit_persisted = self._persist_input_failure_audit(
                         run_id=run_id,
@@ -3354,6 +3382,7 @@ class Launcher:
                         "emergency": bool(is_emergency or record.get("emergency", False)),
                         "input_hash": str(record.get("input_hash", "")),
                         "input_hash_source": str(record.get("input_hash_source", "")),
+                        "query_source": str(record.get("query_source", "")),
                         "evidence_hash": str(record.get("evidence_hash", "")),
                         "prompt_sha256": str(record.get("prompt_sha256", "")),
                         "llm_provider": str(record.get("llm_provider", "")),

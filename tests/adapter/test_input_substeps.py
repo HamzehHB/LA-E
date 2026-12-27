@@ -669,3 +669,197 @@ def test_needs_clarification_emits_truthful_sse_messages_and_consistent_report(t
     # Verify 5 canonical operation keys remain strictly intact
     ops_seen = [e.get("operation") for e in events_clar if e.get("phase") == "started" and e.get("stage") == "input"]
     assert ops_seen == ["source_selection", "encoding_boundary", "provenance_id", "letter_count_check"]
+
+
+def test_fix_paused_run_end_to_end_recomputes_input_id_on_text_change(tmp_path):
+    """Real fix_paused_run() keeps input_id for same text and derives a new hash-matched ID for changed text."""
+    import hashlib
+    import time
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={"staging": {"root": str(staging_root)}, "audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    orig_text = "Original brief note"
+    orig_hash = hashlib.sha256(orig_text.encode("utf-8")).hexdigest()
+    orig_id = f"inp-{orig_hash[:12]}"
+
+    changed_text = "Modified brief note with updated wording"
+    changed_hash = hashlib.sha256(changed_text.encode("utf-8")).hexdigest()
+    changed_id = f"inp-{changed_hash[:12]}"
+    assert changed_id != orig_id
+
+    def _wait_for_run(rid: str):
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            rep = launcher.run_status(rid)
+            if not rep.get("active", False) and rep.get("run_id"):
+                return rep
+            time.sleep(0.05)
+        raise AssertionError(f"run {rid} did not settle in time")
+
+    # 1. Fix with SAME text keeps exact same input_id and input_hash
+    launcher._paused_run = {
+        "run_id": "run-e2e-fix-same",
+        "input_text": orig_text,
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": orig_id,
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    res_same = launcher.fix_paused_run(run_id="run-e2e-fix-same", input_text=orig_text)
+    same_rid = res_same["run_id"]
+    _wait_for_run(same_rid)
+    same_events = [e for e in launcher.events.since(0) if e.get("run_id") == same_rid]
+    same_prov = next(
+        e for e in same_events
+        if e.get("kind") == "status" and e.get("operation") == "provenance_id" and e.get("phase") == "completed"
+    )
+    assert same_prov["input_id"] == orig_id
+    assert same_prov["input_hash"] == orig_hash
+
+    # 2. Fix with CHANGED text derives new input_id and input_hash (never keeps old ID)
+    launcher._paused_run = {
+        "run_id": "run-e2e-fix-changed",
+        "input_text": orig_text,
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": orig_id,
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    res_changed = launcher.fix_paused_run(run_id="run-e2e-fix-changed", input_text=changed_text)
+    changed_rid = res_changed["run_id"]
+    _wait_for_run(changed_rid)
+    changed_events = [e for e in launcher.events.since(0) if e.get("run_id") == changed_rid]
+    changed_prov = next(
+        e for e in changed_events
+        if e.get("kind") == "status" and e.get("operation") == "provenance_id" and e.get("phase") == "completed"
+    )
+    assert changed_prov["input_id"] == changed_id
+    assert changed_prov["input_hash"] == changed_hash
+    assert changed_prov["input_id"] != orig_id
+
+
+def test_retry_paused_run_end_to_end_not_rejected_and_preserves_hash_matched_input_id(tmp_path):
+    """Real retry_paused_run() never triggers client_input_id_not_allowed and preserves inp-<sha256[:12]>."""
+    import hashlib
+    import time
+
+    vault_dir = tmp_path / "vault_retry_e2e"
+    staging_dir = tmp_path / "staging"
+    audit_dir = tmp_path / "audit"
+    vault_dir.mkdir()
+    staging_dir.mkdir()
+    audit_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(audit_dir)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        is_test_mode=True,
+    )
+    launcher._session_destinations["vault"] = str(vault_dir)
+    launcher._session_destinations["staging"] = str(staging_dir)
+    launcher._session_destinations["audit"] = str(audit_dir)
+
+    input_text = (
+        "Observation: Reading short summaries reduces context switching and cognitive "
+        "fatigue across structured qualitative research workflows."
+    )
+    expected_hash = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+    expected_id = f"inp-{expected_hash[:12]}"
+
+    def _wait_until_paused(rid: str):
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            with launcher._lock:
+                paused = launcher._paused_run
+                if paused and paused.get("run_id") == rid and not launcher._active_run_id:
+                    return dict(paused)
+            time.sleep(0.05)
+        raise AssertionError(f"run {rid} did not pause on missing Core in time")
+
+    def _wait_for_input_or_terminal(rid: str):
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            evs = [e for e in launcher.events.since(0) if e.get("run_id") == rid]
+            if any(
+                e.get("kind") == "stage_completed" and e.get("stage") == "input"
+                for e in evs
+            ):
+                return evs
+            if any(e.get("kind") in ("run_rejected", "stopped", "run_completed") for e in evs):
+                return evs
+            time.sleep(0.05)
+        raise AssertionError(f"retried run {rid} did not complete input stage in time")
+
+    # 1. Start a real run via start_run() with missing Core so it pauses cleanly
+    start_res = launcher.start_run(input_text, source_mode="personal_vault")
+    initial_run_id = start_res["run_id"]
+    paused = _wait_until_paused(initial_run_id)
+    assert paused["input_id"] == expected_id
+    assert paused["source_type"] == "chat_input"
+    assert paused["input_type"] == "text"
+
+    # 2. Provide a valid Core note so Core revalidation succeeds
+    core_dir = vault_dir / "01 Core"
+    core_dir.mkdir()
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Valid Core\ncanonical_type: Core\ndraft: false\n---\n\nEmpirical research anchor.",
+        encoding="utf-8",
+    )
+
+    # 3. Call real retry_paused_run() with zero mocks
+    retry_res = launcher.retry_paused_run(run_id=initial_run_id)
+    assert retry_res["accepted"] is True
+    assert retry_res["resumed_from_run_id"] == initial_run_id
+    retry_run_id = retry_res["run_id"]
+    assert retry_run_id != initial_run_id
+
+    retry_events = _wait_for_input_or_terminal(retry_run_id)
+
+    # Must NOT be rejected with client_input_id_not_allowed
+    assert not any(
+        e.get("kind") == "run_rejected" and e.get("error_code") == "client_input_id_not_allowed"
+        for e in retry_events
+    )
+
+    # Both provenance_id and stage_completed (input) must carry inp-<sha256[:12]> and matching input_hash
+    prov_ev = next(
+        e for e in retry_events
+        if e.get("kind") == "status"
+        and e.get("stage") == "input"
+        and e.get("operation") == "provenance_id"
+        and e.get("phase") == "completed"
+    )
+    assert prov_ev["input_id"] == expected_id
+    assert prov_ev["input_hash"] == expected_hash
+
+    stage_ev = next(
+        e for e in retry_events
+        if e.get("kind") == "stage_completed" and e.get("stage") == "input"
+    )
+    assert stage_ev["input_id"] == expected_id
+    assert stage_ev["input_hash"] == expected_hash
+
+    # Cleanly cancel if the background thread is still awaiting review/finishing
+    launcher.request_cancel(retry_run_id)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if not launcher._active_run_id:
+                break
+        time.sleep(0.05)

@@ -68,7 +68,6 @@ export interface RunRequest {
   audit_language: "en" | "fa";
   source_type?: InputSourceType;
   input_type?: InputType;
-  input_id?: string;
   resumed_from_run_id?: string;
 }
 
@@ -167,6 +166,9 @@ export interface JournalItem {
   narrative?: string;
   narrative_language?: string;
   emergency?: boolean;
+  input_hash?: string;
+  query_source?: string;
+  provenance?: string[];
 }
 
 /** @category transport — GET /api/journals response */

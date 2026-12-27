@@ -73,7 +73,7 @@ def test_process_input_persian_multiline_text():
 
 
 def test_process_input_custom_valid_input_id():
-    """Preserves client-generated input_id if it follows the inp- prefix convention."""
+    """Backend always derives input_id from SHA-256 and never keeps a mismatched client ID."""
     custom_id = "inp-client12345"
     text = (
         "This valid research note provides substantive phenomenological depth and clear conceptual "
@@ -83,7 +83,10 @@ def test_process_input_custom_valid_input_id():
     result = process_input(text, source_type="chat_input", input_id=custom_id)
     assert result.valid is True
     assert result.provenance is not None
-    assert result.provenance.input_id == custom_id
+    expected_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert result.provenance.input_hash == expected_hash
+    assert result.provenance.input_id == f"inp-{expected_hash[:12]}"
+    assert result.provenance.input_id != custom_id
 
 
 def test_process_input_rejects_empty_and_whitespace():
@@ -217,7 +220,6 @@ def test_api_run_accepts_valid_chat_input():
                 "input_text": "A valid synthetic note for input stage testing.",
                 "source_mode": "examples",
                 "source_type": "chat_input",
-                "input_id": "inp-test0001",
             },
             token=launcher.token,
         )
@@ -293,12 +295,14 @@ def test_run_thread_input_success_hands_off_to_ingestion_with_provenance(tmp_pat
     )
     run_id = "run-success-input"
 
+    expected_hash = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+    expected_input_id = f"inp-{expected_hash[:12]}"
+
     # Start run and wait briefly for completion
     resp = launcher.start_run(
         input_text=input_text,
         source_mode="examples",
         source_type="chat_input",
-        input_id="inp-provtest123",
     )
     assert resp["accepted"] is True
 
@@ -318,10 +322,22 @@ def test_run_thread_input_success_hands_off_to_ingestion_with_provenance(tmp_pat
 
     assert "input" in stages_completed
 
+    # Check provenance_id substep emits both input_id and input_hash
+    prov_completed_ev = next(
+        e for e in stage_events
+        if e.get("kind") == "status"
+        and e.get("stage") == "input"
+        and e.get("operation") == "provenance_id"
+        and e.get("phase") == "completed"
+    )
+    assert prov_completed_ev["input_id"] == expected_input_id
+    assert prov_completed_ev["input_hash"] == expected_hash
+    assert prov_completed_ev["content_hash"] == expected_hash
+
     # Check input stage completed event payload
     input_completed_ev = next(e for e in stage_events if e.get("kind") == "stage_completed" and e.get("stage") == "input")
-    assert input_completed_ev["input_id"] == "inp-provtest123"
-    assert "input_hash" in input_completed_ev
+    assert input_completed_ev["input_id"] == expected_input_id
+    assert input_completed_ev["input_hash"] == expected_hash
 
     # Check ingestion stage started event
     ingestion_started_ev = next((e for e in stage_events if e.get("kind") == "stage_started" and e.get("stage") == "ingestion"), None)
@@ -730,14 +746,14 @@ def test_is_valid_input_id_option_a_contract_and_fallback():
     ):
         assert is_valid_input_id(invalid_id) is False, f"expected invalid: {invalid_id!r}"
 
-    # process_input keeps valid trimmed caller ID and falls back to generated hash ID when invalid
+    # process_input always derives input_id strictly from content_hash, ignoring caller overrides
     valid_text = (
         "Authentic qualitative research observation exploring lived agency "
         "and phenomenological meaning across daily reflection."
     )
     res_valid = process_input(valid_text, input_id="  inp-client12345  ")
     assert res_valid.valid is True
-    assert res_valid.input_id == "inp-client12345"
+    assert res_valid.input_id == f"inp-{res_valid.content_hash[:12]}"
 
     res_fallback = process_input(valid_text, input_id="inp-invalid")
     assert res_fallback.valid is True
@@ -1414,3 +1430,144 @@ def test_stage1_audit_narrative_en_fa_privacy_and_translation(tmp_path):
     s1_stop_narr = generate_lifecycle_narrative(stage1_stop, language="en")
     assert "Stage 1 Input Audit Narrative" in s1_stop_narr
     assert "STOPPED" in s1_stop_narr
+
+
+def test_api_run_rejects_client_supplied_input_id_and_audits(tmp_path):
+    """POST /api/run rejects any client-supplied input_id (HTTP 400) and audits without raw text."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher, server = _server(
+        paths={"staging": {"root": ""}, "audit": {"root": str(audit_root)}}
+    )
+    try:
+        secret_text = "PRIVATE_RESEARCH_NOTE_FOR_CLIENT_INPUT_ID_TEST_2026"
+        expected_hash = hashlib.sha256(secret_text.encode("utf-8")).hexdigest()
+        expected_id = f"inp-{expected_hash[:12]}"
+
+        for supplied_id in ("inp-client12345", "", None, expected_id):
+            status, data = _request(
+                server,
+                "POST",
+                "/api/run",
+                body={
+                    "input_text": secret_text,
+                    "source_mode": "examples",
+                    "source_type": "chat_input",
+                    "input_id": supplied_id,
+                },
+                token=launcher.token,
+            )
+            assert status == 400, f"expected 400 for input_id={supplied_id!r}"
+            payload = json.loads(data)
+            assert payload["error"]["kind"] == "validation_error"
+            assert payload["error"]["error_code"] == "client_input_id_not_allowed"
+
+        failed_log = audit_root / "failed" / "audit.jsonl"
+        assert failed_log.is_file()
+        raw_content = failed_log.read_text(encoding="utf-8")
+        assert secret_text not in raw_content
+        assert "inp-client12345" not in raw_content
+
+        records = [json.loads(line) for line in raw_content.splitlines() if line.strip()]
+        assert len(records) == 4
+        for rec in records:
+            assert rec["terminal_outcome"] == "input_validation_failed"
+            assert rec["validation_result"] == "client_input_id_not_allowed"
+            assert rec["input_hash"] == expected_hash
+            assert rec["query_source"] == f"chat_input:{expected_id}"
+            assert rec["provenance"] == ["source_type:chat_input", f"input_id:{expected_id}"]
+            assert rec["query_unit_id"] == ""
+    finally:
+        server.shutdown()
+
+
+def test_input_id_always_matches_hash_across_outcomes_and_audits(tmp_path):
+    """input_id equals inp-<input_hash[:12]> for ACCEPTED, NEEDS_CLARIFICATION, and REJECTED."""
+    from src.living_authenticity.knowledge.input import (
+        InputOutcome,
+        build_unsupported_input_type_result,
+        build_unsupported_source_result,
+    )
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher = Launcher(
+        paths={"staging": {"root": ""}, "audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    # 1. ACCEPTED
+    accepted_text = (
+        "Authentic qualitative research observation exploring lived agency, reflective awareness, "
+        "and phenomenological meaning across daily structured notes."
+    )
+    accepted_hash = hashlib.sha256(accepted_text.encode("utf-8")).hexdigest()
+    accepted_id = f"inp-{accepted_hash[:12]}"
+    res_acc = process_input(accepted_text, source_type="chat_input", input_id="inp-override-acc")
+    assert res_acc.valid is True
+    assert res_acc.outcome == InputOutcome.ACCEPTED
+    assert res_acc.content_hash == accepted_hash
+    assert res_acc.input_id == accepted_id
+    assert res_acc.provenance is not None
+    assert res_acc.provenance.input_id == accepted_id
+
+    # 2. NEEDS_CLARIFICATION (via _run_thread -> SSE provenance_id & run_rejected + failed audit)
+    short_text = "Short research thought"
+    short_hash = hashlib.sha256(short_text.encode("utf-8")).hexdigest()
+    short_id = f"inp-{short_hash[:12]}"
+    clar_run_id = "run-id-match-clar"
+    launcher._run_thread(
+        run_id=clar_run_id,
+        input_text=short_text,
+        mode_value="examples",
+        source_type="chat_input",
+        input_id="inp-override-clar",
+    )
+    clar_events = [e for e in launcher.events.since(0) if e.get("run_id") == clar_run_id]
+    clar_prov = next(
+        e for e in clar_events
+        if e.get("kind") == "status" and e.get("operation") == "provenance_id" and e.get("phase") == "completed"
+    )
+    clar_rej = next(e for e in clar_events if e.get("kind") == "run_rejected")
+    assert clar_prov["input_id"] == short_id
+    assert clar_prov["input_hash"] == short_hash
+    assert clar_rej["outcome"] == "NEEDS_CLARIFICATION"
+    assert clar_rej["input_id"] == short_id
+    assert clar_rej["input_hash"] == short_hash
+
+    # 3. REJECTED (post-provenance noise via _run_thread + pre-provenance builders)
+    noise_text = "???!...---###"
+    noise_hash = hashlib.sha256(noise_text.encode("utf-8")).hexdigest()
+    noise_id = f"inp-{noise_hash[:12]}"
+    rej_run_id = "run-id-match-rej"
+    launcher._run_thread(
+        run_id=rej_run_id,
+        input_text=noise_text,
+        mode_value="examples",
+        source_type="chat_input",
+        input_id="inp-override-rej",
+    )
+    rej_events = [e for e in launcher.events.since(0) if e.get("run_id") == rej_run_id]
+    rej_ev = next(e for e in rej_events if e.get("kind") == "run_rejected")
+    assert rej_ev["outcome"] == "REJECTED"
+    assert rej_ev["input_id"] == noise_id
+    assert rej_ev["input_hash"] == noise_hash
+
+    unsup_src = build_unsupported_source_result("pdf_upload", input_text=accepted_text, input_id="inp-override-src")
+    assert unsup_src.input_id == accepted_id
+    assert unsup_src.content_hash == accepted_hash
+    unsup_type = build_unsupported_input_type_result("pdf", input_text=accepted_text, input_id="inp-override-type")
+    assert unsup_type.input_id == accepted_id
+    assert unsup_type.content_hash == accepted_hash
+
+    failed_records = [
+        json.loads(line)
+        for line in (audit_root / "failed" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    clar_audit = next(r for r in failed_records if r["run_id"] == clar_run_id)
+    assert clar_audit["input_hash"] == short_hash
+    assert clar_audit["query_source"] == f"chat_input:{short_id}"
+    rej_audit = next(r for r in failed_records if r["run_id"] == rej_run_id)
+    assert rej_audit["input_hash"] == noise_hash
+    assert rej_audit["query_source"] == f"chat_input:{noise_id}"

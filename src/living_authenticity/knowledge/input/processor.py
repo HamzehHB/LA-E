@@ -155,13 +155,7 @@ def build_unsupported_input_type_result(
         except UnicodeEncodeError:
             content_hash = ""
 
-    cleaned_id = input_id.strip() if isinstance(input_id, str) else ""
-    if cleaned_id and is_valid_input_id(cleaned_id):
-        resolved_input_id = cleaned_id
-    elif content_hash:
-        resolved_input_id = f"inp-{content_hash[:12]}"
-    else:
-        resolved_input_id = ""
+    resolved_input_id = f"inp-{content_hash[:12]}" if content_hash else ""
 
     reason = f"unsupported input_type '{safe_type}': only 'text' is currently accepted"
     return InputEvaluationResult(
@@ -207,13 +201,7 @@ def build_unsupported_source_result(
         except UnicodeEncodeError:
             content_hash = ""
 
-    cleaned_id = input_id.strip() if isinstance(input_id, str) else ""
-    if cleaned_id and is_valid_input_id(cleaned_id):
-        resolved_input_id = cleaned_id
-    elif content_hash:
-        resolved_input_id = f"inp-{content_hash[:12]}"
-    else:
-        resolved_input_id = ""
+    resolved_input_id = f"inp-{content_hash[:12]}" if content_hash else ""
 
     reason = f"unsupported source_type '{safe_source}': only 'chat_input' is currently accepted"
     return InputEvaluationResult(
@@ -230,6 +218,60 @@ def build_unsupported_source_result(
         reason=reason,
         error_code="unsupported_source_type",
         message_key="input.error.unsupported_source",
+        recovery_options=(),
+        suggested_action="",
+        content_hash=content_hash,
+    )
+
+
+def build_client_input_id_rejected_result(
+    source_type: object = "chat_input",
+    input_type: object = "text",
+    operating_mode: object = "personal_vault",
+    input_text: object = None,
+    run_id: str = "",
+    max_bytes: int = MAX_TEXT_BYTES,
+) -> "InputEvaluationResult":
+    """Construct a fail-closed InputEvaluationResult when a client supplies input_id.
+
+    The backend is the exclusive authority for deriving ``inp-<sha256[:12]>``.
+    Never echoes or preserves the client-supplied ``input_id`` and never leaks raw text.
+    """
+    safe_source = (
+        source_type
+        if is_supported_source_type(source_type)
+        else _sanitize_source_type(source_type)
+    )
+    safe_type = (
+        input_type
+        if is_supported_input_type(input_type)
+        else _sanitize_input_type(input_type)
+    )
+    content_hash = ""
+    if isinstance(input_text, str) and input_text:
+        try:
+            encoded = input_text.encode("utf-8")
+            if len(encoded) <= max_bytes:
+                content_hash = hashlib.sha256(encoded).hexdigest()
+        except UnicodeEncodeError:
+            content_hash = ""
+
+    resolved_input_id = f"inp-{content_hash[:12]}" if content_hash else ""
+    reason = "client-supplied input_id is not allowed; input_id is derived exclusively by the backend"
+    return InputEvaluationResult(
+        outcome=InputOutcome.REJECTED,
+        valid=False,
+        can_proceed=False,
+        input_id=resolved_input_id,
+        run_id=run_id,
+        source_type=safe_source,
+        operating_mode=str(operating_mode),
+        content_type=safe_type,
+        validation_status="invalid",
+        classification_category="structural_invalidity",
+        reason=reason,
+        error_code="client_input_id_not_allowed",
+        message_key="input.error.client_input_id_not_allowed",
         recovery_options=(),
         suggested_action="",
         content_hash=content_hash,
@@ -655,17 +697,17 @@ def process_input(
 
     _emit("provenance_id", "started", "establishing content hash and stable provenance identifier")
     content_hash = hashlib.sha256(encoded_bytes).hexdigest()
-    cleaned_input_id = input_id.strip() if isinstance(input_id, str) else ""
-    if cleaned_input_id and is_valid_input_id(cleaned_input_id):
-        resolved_input_id = cleaned_input_id
-    else:
-        resolved_input_id = f"inp-{content_hash[:12]}"
+    resolved_input_id = f"inp-{content_hash[:12]}"
 
     _emit(
         "provenance_id",
         "completed",
         f"provenance established: {resolved_input_id}",
-        extra={"input_id": resolved_input_id, "content_hash": content_hash},
+        extra={
+            "input_id": resolved_input_id,
+            "input_hash": content_hash,
+            "content_hash": content_hash,
+        },
     )
 
     # 4. Substage 4: letter_count_check
@@ -914,12 +956,7 @@ def record_input_failure_audit(
         except Exception:
             input_hash = ""
 
-    if is_valid_input_id(validation_result.input_id):
-        real_input_id = validation_result.input_id
-    elif input_hash:
-        real_input_id = f"inp-{input_hash[:12]}"
-    else:
-        real_input_id = ""
+    real_input_id = f"inp-{input_hash[:12]}" if input_hash else ""
 
     query_source = f"{safe_source}:{real_input_id}" if real_input_id else safe_source
     prov_items: list[str] = [f"source_type:{safe_source}"]

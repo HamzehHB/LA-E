@@ -7569,3 +7569,204 @@ describe("Stage 1 — Input Source Selection (composer indicator, source_type sy
     expect(textarea).toHaveValue("");
   });
 });
+
+describe("Stage 1 — Source Identification (input_id / input_hash sync, display in EN & FA, client_input_id_not_allowed)", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+    vi.unstubAllGlobals();
+  });
+
+  it("syncs input_id and input_hash from provenance_id and run_rejected, and displays them in EN and FA across ProcessingResult and Recent Audits", async () => {
+    const sampleHash = "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef";
+    const sampleId = "inp-a1b2c3d4e5f6";
+
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "src-id-token",
+      instanceId: "inst-src-id",
+      version: "0.1.0",
+    };
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "LivingAuthenticity",
+            version: "0.1.0",
+            instance_id: "inst-src-id",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "en",
+              staging_language: "en",
+              audit_language: "en",
+            },
+            folders: {
+              vault: { status: "not_configured", display: "", configured: false },
+              staging: { status: "not_configured", display: "", configured: false },
+              audit: { status: "not_configured", display: "", configured: false },
+              vector_db: { status: "not_configured", display: "", configured: false },
+              local_llm: { status: "not_configured", display: "", configured: false },
+              embedding_model: { status: "not_configured", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/journals")) {
+        return new Response(
+          JSON.stringify({
+            audits: [
+              {
+                record_id: "aud-src-id-1",
+                run_id: "run-src-id-1",
+                proposal_hash: "",
+                timestamp: "2026-12-27T12:00:00Z",
+                storage_category: "failed",
+                outcome: "input_clarification_required",
+                artifact_reference: "",
+                staging_available: false,
+                digest: "dig1234567890",
+                title: "Audit: Stage 1",
+                summary: "Short input stopped at Stage 1",
+                input_hash: sampleHash,
+                query_source: `chat_input:${sampleId}`,
+                provenance: ["source_type:chat_input", `input_id:${sampleId}`],
+              },
+            ],
+            staging: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return (
+        <>
+          <ProcessingResult />
+          <Journals />
+        </>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    // Wait for live client state check and refresh journals
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. provenance_id event with input_hash populates state.run.input_id and input_hash
+    act(() => {
+      storeApi.applyEvent({
+        seq: 1,
+        kind: "run_started",
+        run_id: "run-src-id-1",
+        stage: "input",
+        message: "started",
+        timestamp: "2026-12-27T12:00:00Z",
+      });
+      storeApi.applyEvent({
+        seq: 2,
+        kind: "status",
+        run_id: "run-src-id-1",
+        stage: "input",
+        operation: "provenance_id",
+        phase: "completed",
+        message: `provenance established: ${sampleId}`,
+        input_id: sampleId,
+        input_hash: sampleHash,
+        timestamp: "2026-12-27T12:00:00Z",
+      });
+    });
+    expect(storeApi.state.run.input_id).toBe(sampleId);
+    expect(storeApi.state.run.input_hash).toBe(sampleHash);
+
+    // Verify EN display in ProcessingResult proposal view (after human_review_required populates proposal)
+    act(() => {
+      storeApi.applyEvent({
+        seq: 3,
+        kind: "human_review_required",
+        run_id: "run-src-id-1",
+        stage: "human_review",
+        message: "awaiting review",
+        proposal_hash: "prop-hash-123456",
+        query_unit_id: "ku-src-id-1",
+        proposal_action: "CREATE",
+        title: "Sample Proposal",
+        body: "Sample proposal body",
+        timestamp: "2026-12-27T12:00:00Z",
+      });
+    });
+    expect(screen.getByTestId("result-input-id")).toHaveTextContent(`Input ID: ${sampleId}`);
+    expect(screen.getByTestId("result-input-hash")).toHaveTextContent(`Input Hash: ${sampleHash.slice(0, 12)}`);
+    expect(screen.getByTestId("result-input-hash")).toHaveAttribute("title", sampleHash);
+
+    // Verify FA display on ProcessingResult proposal view before switching to recovery card
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(screen.getByTestId("result-input-id")).toHaveTextContent(`شناسه ورودی: ${sampleId}`);
+    expect(screen.getByTestId("result-input-hash")).toHaveTextContent(`هش ورودی: ${sampleHash.slice(0, 12)}`);
+    act(() => {
+      storeApi.setAppLanguage("en");
+    });
+
+    // 2. run_rejected carries input_id / input_hash into recovery card (EN)
+    act(() => {
+      storeApi.applyEvent({
+        seq: 4,
+        kind: "run_rejected",
+        run_id: "run-src-id-1",
+        stage: "input",
+        outcome: "NEEDS_CLARIFICATION",
+        error_code: "insufficient_letter_count",
+        input_id: sampleId,
+        input_hash: sampleHash,
+        message: "input requires clarification: letter count below 50",
+        timestamp: "2026-12-27T12:00:01Z",
+      });
+    });
+    expect(screen.getByTestId("recovery-input-id")).toHaveTextContent(`Input ID: ${sampleId}`);
+    expect(screen.getByTestId("recovery-input-hash")).toHaveTextContent(`Input Hash: ${sampleHash.slice(0, 12)}`);
+
+    // 3. Recent Audits displays input_id and input_hash from GET /api/journals (EN)
+    if (storeApi.state.recentAudits[0]?.id !== "aud-src-id-1") {
+      await act(async () => {
+        await storeApi.refreshJournals();
+      });
+    }
+    expect(screen.getByTestId("audit-input-id")).toHaveTextContent(`Input ID: ${sampleId}`);
+    expect(screen.getByTestId("audit-input-hash")).toHaveTextContent(`Input Hash: ${sampleHash.slice(0, 12)}`);
+    expect(screen.getByTestId("audit-input-hash")).toHaveAttribute("title", sampleHash);
+
+    // 4. Switch to Persian (FA) and confirm localized labels
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(screen.getByTestId("recovery-input-id")).toHaveTextContent(`شناسه ورودی: ${sampleId}`);
+    expect(screen.getByTestId("recovery-input-hash")).toHaveTextContent(`هش ورودی: ${sampleHash.slice(0, 12)}`);
+    expect(screen.getByTestId("audit-input-id")).toHaveTextContent(`شناسه ورودی: ${sampleId}`);
+    expect(screen.getByTestId("audit-input-hash")).toHaveTextContent(`هش ورودی: ${sampleHash.slice(0, 12)}`);
+
+    // 5. Verify client_input_id_not_allowed error code maps to localized EN/FA copy
+    const { ERROR_CODE_TO_KEY, translate } = await import("../i18n/resources");
+    const errKey = ERROR_CODE_TO_KEY.client_input_id_not_allowed;
+    expect(errKey).toBe("input.error.client_input_id_not_allowed");
+    expect(translate("en", errKey)).toContain("Client-supplied input_id is not allowed");
+    expect(translate("fa", errKey)).toContain("مجاز نیست");
+  });
+});
