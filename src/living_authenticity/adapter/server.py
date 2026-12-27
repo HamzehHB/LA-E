@@ -416,9 +416,12 @@ def _make_handler(launcher: Launcher):
                 }
                 if "input_id" in data:
                     run_kwargs["input_id"] = data["input_id"]
+                source_mode = (
+                    data["source_mode"] if "source_mode" in data else "personal_vault"
+                )
                 result = launcher.start_run(
                     data.get("input_text", ""),
-                    data.get("source_mode") or "personal_vault",
+                    source_mode,
                     **run_kwargs,
                 )
             except AdapterError as exc:
@@ -553,9 +556,16 @@ def _make_handler(launcher: Launcher):
             data = self._read_json()
             if data is None:
                 data = {}
-            vault_root = data.get("vault_root")
+            if "vault_root" in data:
+                self._error(
+                    400,
+                    "validation_error",
+                    "client-supplied vault_root is not allowed; select the Vault folder via the application",
+                    error_code="client_vault_root_not_allowed",
+                )
+                return
             try:
-                result = launcher.authorize_vault_sync(vault_root=vault_root)
+                result = launcher.authorize_vault_sync()
             except AdapterError as exc:
                 self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return

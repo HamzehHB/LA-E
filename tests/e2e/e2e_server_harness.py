@@ -67,6 +67,21 @@ class DynamicE2ESynthesis:
         return (result, "synthetic prompt", "0" * 64)
 
 
+class _E2EDummyEmbedder:
+    """Deterministic embedder for E2E Vault Sync authorization tests."""
+
+    dimension = 1024
+    provider_name = "e2e_dummy_provider"
+    model_name = "e2e_dummy_model"
+    model_version = "1.0.0"
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return [[0.01 * (i + 1)] * self.dimension for i in range(len(texts))]
+
+    def embed(self, text: str) -> list[float]:
+        return [0.01] * self.dimension
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run LauncherServer for E2E tests")
     parser.add_argument("--web-root", type=str, default="frontend/dist",
@@ -123,6 +138,11 @@ def main() -> None:
     vault_dir = data_dir / "synthetic_vault"
     create_synthetic_obsidian_vault(vault_dir)
 
+    vector_db_dir = data_dir / "vector_db"
+    vector_db_dir.mkdir(parents=True, exist_ok=True)
+    embedding_model_dir = data_dir / "embedding_model"
+    embedding_model_dir.mkdir(parents=True, exist_ok=True)
+
     def test_picker(purpose: str):
         if purpose == "vault":
             return ("configured", str(vault_dir), "")
@@ -130,6 +150,10 @@ def main() -> None:
             return ("configured", str(staging_dir), "")
         if purpose == "audit":
             return ("configured", str(audit_dir), "")
+        if purpose == "vector_db":
+            return ("configured", str(vector_db_dir), "")
+        if purpose == "embedding_model":
+            return ("configured", str(embedding_model_dir), "")
         return ("cancelled", "", "cancelled")
 
     launcher = Launcher(
@@ -141,6 +165,8 @@ def main() -> None:
                 "passed": str(passed_dir),
                 "failed": str(failed_dir),
             },
+            "vector_db": {"lancedb": str(vector_db_dir)},
+            "models": {"bge_m3": str(embedding_model_dir)},
         },
         pipeline_factory=None,
         synthesis_factory=lambda confirm=None, config=None: DynamicE2ESynthesis(),
@@ -149,6 +175,7 @@ def main() -> None:
         is_test_mode=True,
         test_authorizer_factory=issue_test_authorizer,
     )
+    launcher._embedder = _E2EDummyEmbedder()
 
     server = LauncherServer(launcher, port=0, web_root=str(web_root))
     server.serve_in_thread()

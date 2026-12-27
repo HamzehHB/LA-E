@@ -26,7 +26,10 @@ import uuid
 
 from Config.settings import ROOT as REPOSITORY_ROOT
 from Config.settings import load_paths
-from src.living_authenticity.security.path_boundary import PathBoundary
+from src.living_authenticity.security.path_boundary import (
+    PathBoundary,
+    find_symlink_component,
+)
 
 from .outcome import IntegrationRunReport
 
@@ -353,8 +356,8 @@ def _subroot_inside_audit(sub_root: str, authorized: str) -> tuple:
     except Exception:
         return (False, "invalid")
     candidate = Path(sub_root)
-    if candidate.is_symlink():
-        return (False, "is a symlink")
+    if find_symlink_component(sub_root) is not None or candidate.is_symlink():
+        return (False, "is a symlink or traverses a symlink")
     return (True, "")
 
 
@@ -376,8 +379,8 @@ def check_audit_eligible(audit_root, guarded_roots=(),
     if not isinstance(audit_root, str) or not audit_root.strip():
         return (False, "audit root missing", "audit")
     candidate = Path(audit_root)
-    if candidate.is_symlink():
-        return (False, "audit root is a symlink", "audit")
+    if find_symlink_component(audit_root) is not None or candidate.is_symlink():
+        return (False, "audit root or ancestor is a symlink or junction", "audit")
     if candidate.exists() and not candidate.is_dir():
         return (False, "audit root is not a directory", "audit")
     test_output_root = (REPOSITORY_ROOT / "tests" / "output").resolve()
@@ -477,8 +480,8 @@ def check_staging_eligible(staging_root, guarded_roots=(),
     if not isinstance(staging_root, str) or not staging_root.strip():
         return (False, "staging root missing", "destination")
     candidate = Path(staging_root)
-    if candidate.is_symlink():
-        return (False, "staging root is a symlink", "destination")
+    if find_symlink_component(staging_root) is not None or candidate.is_symlink():
+        return (False, "staging root or ancestor is a symlink or junction", "destination")
     if not candidate.is_dir():
         return (False, "staging root missing or not a directory", "destination")
     test_output_root = (REPOSITORY_ROOT / "tests" / "output").resolve()

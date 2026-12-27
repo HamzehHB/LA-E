@@ -740,4 +740,73 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     await expect(ingestionStage).toHaveAttribute("data-state", "completed", { timeout: 15000 });
     await expect(page.locator(".proposal-title")).toBeVisible({ timeout: 15000 });
   });
+
+  test("VAULT MODE: Authorize Sync from UI -> real POST /api/vault/sync/authorize with {} -> status fresh & Revoke", async ({ page }) => {
+    expect(serverInfo).not.toBeNull();
+    const info = serverInfo!;
+
+    await page.addInitScript(() => {
+      localStorage.setItem("lae-first-vault", "1");
+      localStorage.setItem("lae-welcome-dismissed", "1");
+    });
+
+    const statePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+      { timeout: 15000 }
+    );
+    await page.goto(info.url);
+    await statePromise;
+    await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
+
+    // Switch to Vault mode if currently in Test mode (after /api/state has hydrated)
+    const vaultTabOk = page.locator("button.tab-vault.ok");
+    if (!(await vaultTabOk.isVisible())) {
+      const testTab = page.locator("button.tab-test");
+      const pickPromise = page.waitForResponse(
+        (resp) => resp.url().includes("/api/folders/pick") && resp.request().method() === "POST",
+        { timeout: 15000 }
+      );
+      await testTab.click();
+      const pickResp = await pickPromise;
+      expect(pickResp.status()).toBe(200);
+    }
+    await expect(vaultTabOk).toBeVisible({ timeout: 15000 });
+
+    // Open Database dropdown menu
+    const dbMenuBtn = page.locator("button.menu-btn:has-text('Database')");
+    await dbMenuBtn.click();
+
+    const authorizeBtn = page.locator("button:has-text('Authorize Sync')");
+    await expect(authorizeBtn).toBeVisible({ timeout: 10000 });
+    await expect(authorizeBtn).toBeEnabled({ timeout: 10000 });
+
+    let capturedReqBody = "";
+    const authPromise = page.waitForResponse(
+      (resp) => {
+        if (resp.url().includes("/api/vault/sync/authorize") && resp.request().method() === "POST") {
+          capturedReqBody = resp.request().postData() || "";
+          return true;
+        }
+        return false;
+      },
+      { timeout: 20000 }
+    );
+    await authorizeBtn.click();
+    const authResp = await authPromise;
+    expect(authResp.status()).toBe(200);
+    expect(capturedReqBody).toBe("{}");
+    const parsedReq = JSON.parse(capturedReqBody || "{}") as Record<string, unknown>;
+    expect(parsedReq).not.toHaveProperty("vault_root");
+
+    const authJson = (await authResp.json()) as { indexed: boolean; vault_id: string; status: string };
+    expect(authJson.indexed).toBe(true);
+    expect(authJson.vault_id).toBeTruthy();
+
+    // UI updates to authorized controls (Re-sync Now & Revoke Sync)
+    await expect(page.locator("button:has-text('Re-sync Now')")).toBeVisible({ timeout: 15000 });
+    const revokeBtn = page.locator("button:has-text('Revoke Sync')");
+    await expect(revokeBtn).toBeVisible({ timeout: 15000 });
+    await revokeBtn.click();
+    await expect(page.locator("button:has-text('Authorize Sync')")).toBeVisible({ timeout: 15000 });
+  });
 });

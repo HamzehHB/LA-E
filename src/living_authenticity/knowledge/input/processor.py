@@ -278,6 +278,61 @@ def build_client_input_id_rejected_result(
     )
 
 
+def build_invalid_source_mode_result(
+    source_mode: object,
+    source_type: object = "chat_input",
+    input_type: object = "text",
+    input_text: object = None,
+    run_id: str = "",
+    max_bytes: int = MAX_TEXT_BYTES,
+) -> "InputEvaluationResult":
+    """Construct a fail-closed InputEvaluationResult for an invalid source_mode.
+
+    Never leaks raw input text, bounds/sanitizes the supplied mode label, and
+    only hashes bounded UTF-8 text when within ``max_bytes``.
+    """
+    safe_mode = _sanitize_source_type(source_mode)
+    safe_source = (
+        source_type
+        if is_supported_source_type(source_type)
+        else _sanitize_source_type(source_type)
+    )
+    safe_type = (
+        input_type
+        if is_supported_input_type(input_type)
+        else _sanitize_input_type(input_type)
+    )
+    content_hash = ""
+    if isinstance(input_text, str) and input_text:
+        try:
+            encoded = input_text.encode("utf-8")
+            if len(encoded) <= max_bytes:
+                content_hash = hashlib.sha256(encoded).hexdigest()
+        except UnicodeEncodeError:
+            content_hash = ""
+
+    resolved_input_id = f"inp-{content_hash[:12]}" if content_hash else ""
+    reason = f"source_mode must be one of: personal_vault, examples (got '{safe_mode}')"
+    return InputEvaluationResult(
+        outcome=InputOutcome.REJECTED,
+        valid=False,
+        can_proceed=False,
+        input_id=resolved_input_id,
+        run_id=run_id,
+        source_type=safe_source,
+        operating_mode=safe_mode,
+        content_type=safe_type,
+        validation_status="invalid",
+        classification_category="structural_invalidity",
+        reason=reason,
+        error_code="invalid_source_mode",
+        message_key="input.error.invalid_mode",
+        recovery_options=(),
+        suggested_action="",
+        content_hash=content_hash,
+    )
+
+
 def count_letters(text: str) -> int:
     """Count authentic Unicode letters (NFC-normalized category L, excluding U+0640 Tatweel)."""
     if not isinstance(text, str):

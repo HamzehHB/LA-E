@@ -426,6 +426,7 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
 
     def fake_dispatch(self, **kwargs):
         dispatched.append(kwargs)
+        self._active_run_id = ""
         return {
             "run_id": kwargs["run_id"],
             "accepted": True,
@@ -863,3 +864,70 @@ def test_retry_paused_run_end_to_end_not_rejected_and_preserves_hash_matched_inp
             if not launcher._active_run_id:
                 break
         time.sleep(0.05)
+
+
+def test_paused_run_invalid_source_mode_and_active_run_guard(tmp_path):
+    """retry_paused_run and fix_paused_run reject missing/invalid source_mode and active-run conflicts."""
+    from src.living_authenticity.adapter.app import AdapterError
+
+    launcher = Launcher(
+        paths={"staging": {"root": ""}, "audit": {"root": ""}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    for bad_mode in (None, "", "invalid_mode", 123):
+        launcher._paused_run = {
+            "run_id": "run-bad-mode",
+            "input_text": "Historical text",
+            "source_type": "chat_input",
+            "input_type": "text",
+            "input_id": "inp-orig1234",
+            "input_provenance_stage": "post_input_validated",
+            "source_mode": bad_mode,
+            "retrieval_mode": "lexical",
+        }
+        with pytest.raises(AdapterError) as exc_r:
+            launcher.retry_paused_run(run_id="run-bad-mode")
+        assert exc_r.value.error_code == "invalid_source_mode"
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+
+        with pytest.raises(AdapterError) as exc_f:
+            launcher.fix_paused_run(run_id="run-bad-mode", input_text="New text")
+        assert exc_f.value.error_code == "invalid_source_mode"
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+
+    # Missing source_mode key also fails closed
+    launcher._paused_run = {
+        "run_id": "run-missing-mode",
+        "input_text": "Historical text",
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": "inp-orig1234",
+        "input_provenance_stage": "post_input_validated",
+        "retrieval_mode": "lexical",
+    }
+    with pytest.raises(AdapterError) as exc_mr:
+        launcher.retry_paused_run(run_id="run-missing-mode")
+    assert exc_mr.value.error_code == "invalid_source_mode"
+
+    # Active-run guard blocks retry and fix while another run is active
+    launcher._paused_run = {
+        "run_id": "run-conflict-paused",
+        "input_text": "Historical text",
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": "inp-orig1234",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    launcher._active_run_id = "run-already-running"
+    with pytest.raises(AdapterError) as exc_cr:
+        launcher.retry_paused_run(run_id="run-conflict-paused")
+    assert exc_cr.value.kind == "processing_error"
+    with pytest.raises(AdapterError) as exc_cf:
+        launcher.fix_paused_run(run_id="run-conflict-paused", input_text="Updated")
+    assert exc_cf.value.kind == "processing_error"
+    launcher._active_run_id = ""

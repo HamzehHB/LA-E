@@ -178,7 +178,7 @@ interface Store {
     source_id?: string,
   ) => Promise<TranslateResponse>;
   liveIndexVault: () => Promise<{ indexed: boolean; reason?: string }>;
-  liveAuthorizeVaultSync: (vaultRoot?: string) => Promise<{ indexed: boolean; reason?: string; vault_id?: string; status?: string }>;
+  liveAuthorizeVaultSync: () => Promise<{ indexed: boolean; reason?: string; vault_id?: string; status?: string }>;
   liveRevokeVaultSync: () => Promise<{ authorized: boolean; status: string }>;
   liveReconcileVaultSync: (ticket_id?: string) => Promise<unknown>;
   liveGetVaultSyncStatus: () => Promise<VaultSyncStatusResponse | null>;
@@ -2208,10 +2208,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return { indexed: false, reason: (e as Error)?.message ?? "Indexing failed" };
         }
       },
-      liveAuthorizeVaultSync: async (vaultRoot?: string) => {
+      liveAuthorizeVaultSync: async () => {
         if (!live.available) return { indexed: false, reason: "Live client unavailable" };
         try {
-          const res = await live.authorizeVaultSync(vaultRoot);
+          const res = await live.authorizeVaultSync();
           return res;
         } catch (e) {
           return { indexed: false, reason: (e as Error)?.message ?? "Authorization failed" };

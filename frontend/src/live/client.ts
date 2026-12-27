@@ -252,7 +252,7 @@ export interface LiveClient {
   revealFolder(purpose: FolderPurpose): Promise<RevealFolderResponse>;
   indexVault(): Promise<VaultIndexResponse>;
   getVaultSyncStatus(): Promise<VaultSyncStatusResponse>;
-  authorizeVaultSync(vault_root?: string): Promise<VaultIndexResponse>;
+  authorizeVaultSync(): Promise<VaultIndexResponse>;
   revokeVaultSync(): Promise<{ authorized: boolean; status: string }>;
   reconcileVaultSync(ticket_id?: string): Promise<unknown>;
   decideVaultSync(req: VaultSyncDecideRequest): Promise<VaultSyncDecideResponse>;
@@ -407,8 +407,8 @@ class FetchLiveClient implements LiveClient {
     return this.get<VaultSyncStatusResponse>("/api/vault/sync/status");
   }
 
-  authorizeVaultSync(vault_root?: string): Promise<VaultIndexResponse> {
-    return this.post<VaultIndexResponse>("/api/vault/sync/authorize", { vault_root });
+  authorizeVaultSync(): Promise<VaultIndexResponse> {
+    return this.post<VaultIndexResponse>("/api/vault/sync/authorize", {});
   }
 
   revokeVaultSync(): Promise<{ authorized: boolean; status: string }> {

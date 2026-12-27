@@ -41,7 +41,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from src.living_authenticity.security.path_boundary import PathBoundary
+from src.living_authenticity.security.path_boundary import (
+    PathBoundary,
+    find_symlink_component,
+)
 
 from .clock import local_now_iso
 from .outcome import AuditRecord
@@ -738,8 +741,8 @@ class AuditWriter:
         if not isinstance(audit_root, str) or not audit_root.strip():
             raise ValueError("audit_root must be a non-empty string")
         candidate = Path(audit_root)
-        if candidate.is_symlink():
-            raise ValueError("audit root is a symlink")
+        if find_symlink_component(audit_root) is not None or candidate.is_symlink():
+            raise ValueError("audit root or ancestor is a symlink or junction")
         try:
             boundary = PathBoundary(audit_root)
         except Exception as exc:
@@ -750,8 +753,10 @@ class AuditWriter:
         def _resolve_subdir(value, default_name) -> Path:
             text = value.strip() if isinstance(value, str) else ""
             path = Path(text) if text else (self._root / default_name)
-            if path.is_symlink():
-                raise ValueError("audit subdir is a symlink: " + default_name)
+            if find_symlink_component(path) is not None or path.is_symlink():
+                raise ValueError(
+                    "audit subdir or ancestor is a symlink or junction: " + default_name
+                )
             try:
                 boundary.validate(str(path))
             except Exception as exc:

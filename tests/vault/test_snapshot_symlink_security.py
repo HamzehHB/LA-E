@@ -2631,14 +2631,14 @@ def test_d2_http_vault_sync_endpoints_preserve_snapshot_integrity_error_code(
         # 1. POST /api/vault/sync/authorize under scan_truncated=True
         with monkeypatch.context() as m:
             m.setattr(sync_mod, "snapshot_vault", lambda *_a, **_kw: dict(truncated_snapshot))
-            status1, data1 = _http_post("/api/vault/sync/authorize", {"vault_root": str(vault)})
+            status1, data1 = _http_post("/api/vault/sync/authorize", {})
         assert status1 == 400, data1
         assert data1["error"]["kind"] == "validation_error"
         assert "truncated" in data1["error"]["message"].lower()
         assert data1["error"]["error_code"] == "snapshot_integrity_failure"
 
         # Now perform genuine initial authorize cleanly via HTTP
-        status_ok, data_ok = _http_post("/api/vault/sync/authorize", {"vault_root": str(vault)})
+        status_ok, data_ok = _http_post("/api/vault/sync/authorize", {})
         assert status_ok == 200, data_ok
         assert data_ok["indexed"] is True
 
@@ -2701,7 +2701,7 @@ def test_d2_http_vault_sync_endpoints_preserve_snapshot_integrity_error_code(
 
         # 5. Ordinary AdapterError without error_code must NOT invent an error_code field
         status5, data5 = _http_post(
-            "/api/run", {"input_text": "hello", "source_mode": "invalid_mode"}
+            "/api/run", {"input_text": "hello", "source_mode": "examples", "app_language": "xx"}
         )
         assert status5 == 400, data5
         assert data5["error"]["kind"] == "validation_error"

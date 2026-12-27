@@ -727,6 +727,15 @@ class Launcher:
             is_valid_input_id,
         )
 
+        hist_source_mode = paused.get("source_mode")
+        if not isinstance(hist_source_mode, str) or hist_source_mode not in SOURCE_MODES:
+            raise AdapterError(
+                "validation_error",
+                "paused run has missing or unsupported historical source_mode; "
+                "stop the paused run and start a new run",
+                error_code="invalid_source_mode",
+            )
+
         hist_source = paused.get("source_type")
         if not isinstance(hist_source, str) or not is_supported_source_type(hist_source):
             raise AdapterError(
@@ -771,6 +780,88 @@ class Launcher:
 
         return hist_source, hist_input_type, hist_input_id
 
+    def _resolve_configured_roots(self, paths: dict | None = None) -> dict[str, str]:
+        """Resolve non-empty configured roots (session destination takes precedence)."""
+        from src.living_authenticity.knowledge.integration.guard import (
+            resolve_authorized_audit_root,
+            resolve_authorized_staging_root,
+        )
+
+        cfg = paths if isinstance(paths, dict) else self.paths()
+        vault_val = (
+            self.session_destination("vault")
+            or (cfg.get("obsidian", {}).get("vault", "") if isinstance(cfg.get("obsidian"), dict) else "")
+            or (cfg.get("vault", {}).get("root", "") if isinstance(cfg.get("vault"), dict) else "")
+        )
+        staging_val = self.session_destination("staging") or resolve_authorized_staging_root(cfg)
+        audit_val = self.session_destination("audit") or resolve_authorized_audit_root(cfg)
+        vdb_val = (
+            self.session_destination("vector_db")
+            or (cfg.get("vector_db", {}).get("lancedb", "") if isinstance(cfg.get("vector_db"), dict) else "")
+            or (cfg.get("vector_db", {}).get("root", "") if isinstance(cfg.get("vector_db"), dict) else "")
+        )
+        return {
+            "vault": vault_val.strip() if isinstance(vault_val, str) else "",
+            "staging": staging_val.strip() if isinstance(staging_val, str) else "",
+            "audit": audit_val.strip() if isinstance(audit_val, str) else "",
+            "vector_db": vdb_val.strip() if isinstance(vdb_val, str) else "",
+        }
+
+    def _validate_audit_root_safe(
+        self, audit_root: str, paths: dict | None = None
+    ) -> tuple[bool, str]:
+        """Validate a non-empty audit root against eligibility and disjointness (fail-closed).
+
+        Never called on empty strings; callers handle unconfigured/empty audit separately.
+        """
+        if not isinstance(audit_root, str) or not audit_root.strip():
+            return (False, "")
+        clean_audit = audit_root.strip()
+        cfg = paths if isinstance(paths, dict) else self.paths()
+        roots = self._resolve_configured_roots(cfg)
+
+        from contextlib import nullcontext
+        from src.living_authenticity.knowledge.integration.guard import (
+            TestOutputAuthorizationToken,
+            authorized_test_mode,
+            check_audit_eligible,
+            check_roots_disjoint,
+            resolve_authorized_audit_failed,
+            resolve_authorized_audit_passed,
+            resolve_guarded_roots,
+        )
+
+        auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
+        if self._is_test_mode and self._test_authorizer_factory is not None:
+            auth_ctx = authorized_test_mode(
+                self._test_authorizer_factory("validate_audit_root")
+            )
+
+        with auth_ctx:
+            ok, reason, _check = check_audit_eligible(
+                clean_audit,
+                guarded_roots=resolve_guarded_roots(cfg),
+                authorized_audit_root=clean_audit,
+                authorized_passed=resolve_authorized_audit_passed(cfg),
+                authorized_failed=resolve_authorized_audit_failed(cfg),
+                allow_test_output=self._is_test_mode,
+            )
+            if not ok:
+                return (False, reason)
+            for other_name in ("staging", "vault", "vector_db"):
+                other_val = roots[other_name]
+                if not other_val:
+                    continue
+                disjoint_ok, disjoint_reason, _dcheck = check_roots_disjoint(
+                    audit_root=clean_audit,
+                    staging_root=other_val if other_name == "staging" else "",
+                    vault_root=other_val if other_name == "vault" else "",
+                    vector_db_path=other_val if other_name == "vector_db" else "",
+                )
+                if not disjoint_ok:
+                    return (False, disjoint_reason)
+        return (True, "")
+
     def _audit_synchronous_input_rejection(
         self,
         *,
@@ -798,11 +889,17 @@ class Launcher:
                 resolve_authorized_audit_root,
             )
 
+            cfg = self.paths()
             session_audit = self._session_destinations.get("audit", "")
             authorized_audit = session_audit.strip() if isinstance(session_audit, str) else ""
             if not authorized_audit:
-                authorized_audit = resolve_authorized_audit_root(self.paths())
+                authorized_audit = resolve_authorized_audit_root(cfg)
             if not authorized_audit:
+                return False
+            audit_safe, _audit_unsafe_reason = self._validate_audit_root_safe(
+                authorized_audit, cfg
+            )
+            if not audit_safe:
                 return False
 
             writer = AuditWriter(authorized_audit)
@@ -891,6 +988,7 @@ class Launcher:
         """
         from src.living_authenticity.knowledge.input.processor import (
             build_client_input_id_rejected_result,
+            build_invalid_source_mode_result,
             build_unsupported_input_type_result,
             build_unsupported_source_result,
             is_input_type_allowed_for_source,
@@ -966,10 +1064,27 @@ class Launcher:
                 f"input_text must be a string, got {type(input_text).__name__}",
                 error_code="invalid_input_type",
             )
-        if source_mode not in SOURCE_MODES:
+        if not isinstance(source_mode, str) or source_mode not in SOURCE_MODES:
+            rej = build_invalid_source_mode_result(
+                source_mode=source_mode,
+                source_type=source_type,
+                input_type=input_type,
+                input_text=input_text,
+                run_id="run-rej-" + uuid.uuid4().hex[:12],
+            )
+            self._audit_synchronous_input_rejection(
+                run_id=rej.run_id,
+                validation_result=rej,
+                mode_value=rej.operating_mode,
+                input_text=input_text,
+                resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language if audit_language in LANGUAGE_MODES else "en",
+            )
             raise AdapterError(
                 "validation_error",
-                "source_mode must be one of: " + ", ".join(SOURCE_MODES))
+                rej.reason,
+                error_code="invalid_source_mode",
+            )
         from src.living_authenticity.knowledge.analysis.retrieval.strategy import (
             RetrievalStrategyRegistry,
             UnsupportedStrategyError,
@@ -1036,30 +1151,35 @@ class Launcher:
             resolve_authorized_audit_root,
         )
 
+        cfg = self.paths()
         session_audit = self._session_destinations.get("audit", "")
         authorized_audit = session_audit.strip() if isinstance(session_audit, str) else ""
         if not authorized_audit:
-            authorized_audit = resolve_authorized_audit_root(self.paths())
+            authorized_audit = resolve_authorized_audit_root(cfg)
 
         input_audit_persisted = False
         if authorized_audit:
-            try:
-                writer = AuditWriter(authorized_audit)
-                receipt = record_input_failure_audit(
-                    writer,
-                    run_id=run_id,
-                    validation_result=validation_result,
-                    operating_mode=mode_value,
-                    input_text=input_text,
-                    resumed_from_run_id=resumed_from_run_id,
-                    audit_language=audit_language,
-                )
-                is_valid, _ = validate_persistence_receipt(receipt)
-                input_audit_persisted = bool(
-                    is_valid and isinstance(receipt, dict) and receipt.get("persisted") is True
-                )
-            except Exception:
-                input_audit_persisted = False
+            audit_safe, _audit_unsafe_reason = self._validate_audit_root_safe(
+                authorized_audit, cfg
+            )
+            if audit_safe:
+                try:
+                    writer = AuditWriter(authorized_audit)
+                    receipt = record_input_failure_audit(
+                        writer,
+                        run_id=run_id,
+                        validation_result=validation_result,
+                        operating_mode=mode_value,
+                        input_text=input_text,
+                        resumed_from_run_id=resumed_from_run_id,
+                        audit_language=audit_language,
+                    )
+                    is_valid, _ = validate_persistence_receipt(receipt)
+                    input_audit_persisted = bool(
+                        is_valid and isinstance(receipt, dict) and receipt.get("persisted") is True
+                    )
+                except Exception:
+                    input_audit_persisted = False
 
         if input_audit_persisted:
             default_audit_msg = (
@@ -1355,15 +1475,21 @@ class Launcher:
                 audit_persisted = bool(getattr(exc, "_sync_audit_persisted", False))
                 error_rec_id = str(getattr(exc, "_sync_audit_record_id", "") or "")
             else:
+                cfg = self.paths()
                 session_audit = self._session_destinations.get("audit", "")
                 authorized_audit = (session_audit.strip()
                                     if isinstance(session_audit, str) else "")
                 if not authorized_audit:
-                    authorized_audit = resolve_authorized_audit_root(self.paths())
+                    authorized_audit = resolve_authorized_audit_root(cfg)
 
                 audit_persisted = False
                 error_rec_id = ""
-                if authorized_audit and Path(authorized_audit).is_dir():
+                audit_safe = False
+                if authorized_audit:
+                    audit_safe, _audit_unsafe_reason = self._validate_audit_root_safe(
+                        authorized_audit, cfg
+                    )
+                if authorized_audit and audit_safe and Path(authorized_audit).is_dir():
                     try:
                         from src.living_authenticity.knowledge.governance.audit import AuditWriter
                         from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
@@ -2295,6 +2421,77 @@ class Launcher:
                 error_code="unsupported_input_type",
             )
         source_label = f"{prov_source_type}:{prov_input_id}"
+
+        # Pre-Stage-2 path boundary safety gate (never passes empty strings)
+        roots = self._resolve_configured_roots(paths)
+        if mode_value == "personal_vault":
+            if not roots["audit"]:
+                raise AdapterError(
+                    "validation_error",
+                    "personal_vault mode requires a configured audit.root before Stage 2",
+                    error_code="missing_audit_root",
+                )
+            if not roots["staging"]:
+                raise AdapterError(
+                    "validation_error",
+                    "personal_vault mode requires a configured staging.root before Stage 2",
+                    error_code="missing_staging_root",
+                )
+        non_empty_roots = [v for v in roots.values() if v]
+        if len(non_empty_roots) >= 2:
+            from src.living_authenticity.knowledge.integration.guard import (
+                check_roots_disjoint,
+            )
+            disjoint_ok, disjoint_reason, _dcheck = check_roots_disjoint(
+                staging_root=roots["staging"],
+                audit_root=roots["audit"],
+                vector_db_path=roots["vector_db"],
+                vault_root=roots["vault"],
+            )
+            if not disjoint_ok:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe path boundary: {disjoint_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+        if roots["audit"]:
+            audit_safe, audit_reason = self._validate_audit_root_safe(roots["audit"], paths)
+            if not audit_safe:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe audit path boundary: {audit_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+        if roots["staging"]:
+            from contextlib import nullcontext
+            from src.living_authenticity.knowledge.integration.guard import (
+                TestOutputAuthorizationToken,
+                authorized_test_mode,
+                check_staging_eligible,
+            )
+            st_auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
+            if self._is_test_mode and self._test_authorizer_factory is not None:
+                st_auth_ctx = authorized_test_mode(
+                    self._test_authorizer_factory("validate_staging_root")
+                )
+            with st_auth_ctx:
+                authorized_staging = (
+                    self.session_destination("staging")
+                    or resolve_authorized_staging_root(paths)
+                )
+                staging_ok, staging_reason, _scheck = check_staging_eligible(
+                    roots["staging"],
+                    guarded_roots=resolve_guarded_roots(paths),
+                    authorized_staging_root=authorized_staging,
+                    allow_test_output=self._is_test_mode,
+                )
+            if not staging_ok:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe staging path boundary: {staging_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+
         self._sink(
             {
                 "kind": "stage_started",
@@ -3426,6 +3623,8 @@ class Launcher:
             authorizer = self._test_authorizer_factory(f"pick_folder_{canonical}")
             auth_ctx = authorized_test_mode(authorizer)
 
+        with self._lock:
+            session_snapshot = dict(self._session_destinations)
         with auth_ctx:
             result = validate_purpose(
                 canonical,
@@ -3433,6 +3632,7 @@ class Launcher:
                 self.paths(),
                 allow_test_output=self._is_test_mode,
                 source_mode=self._active_source_mode,
+                session_destinations=session_snapshot,
             )
         if (result[0] == STATUS_CONFIGURED
                 and isinstance(path, str) and path.strip()):
@@ -3936,6 +4136,8 @@ class Launcher:
             paused = self._paused_run
             if not paused or (run_id and paused.get("run_id") != run_id):
                 raise AdapterError("validation_error", "no paused run matching run_id")
+            if self._active_run_id:
+                raise AdapterError("processing_error", "a run is already active")
             if paused.get("recovering"):
                 raise AdapterError("conflict", "paused run recovery is already in progress")
             paused["recovering"] = True
@@ -3984,7 +4186,12 @@ class Launcher:
 
             new_record_id = ""
             audit_persisted = False
-            if auth_audit and Path(auth_audit).is_dir():
+            audit_safe = False
+            if auth_audit:
+                audit_safe, _audit_unsafe_reason = self._validate_audit_root_safe(
+                    auth_audit, paths
+                )
+            if auth_audit and audit_safe and Path(auth_audit).is_dir():
                 try:
                     from src.living_authenticity.knowledge.governance.audit.persistence import (
                         persist_record_resilient,
@@ -4092,6 +4299,8 @@ class Launcher:
             paused = self._paused_run
             if not paused or (run_id and paused.get("run_id") != run_id):
                 raise AdapterError("validation_error", "no paused run matching run_id")
+            if self._active_run_id:
+                raise AdapterError("processing_error", "a run is already active")
             if paused.get("recovering"):
                 raise AdapterError("conflict", "paused run recovery is already in progress")
             paused["recovering"] = True
@@ -4182,14 +4391,20 @@ class Launcher:
             target_run_id = paused.get("run_id", "") or run_id
 
         try:
+            cfg = self.paths()
             session_audit = self._session_destinations.get("audit", "")
             auth_audit = session_audit.strip() if isinstance(session_audit, str) else ""
             if not auth_audit:
-                auth_audit = resolve_authorized_audit_root(self.paths())
+                auth_audit = resolve_authorized_audit_root(cfg)
 
             audit_persisted = False
             receipt = None
-            if auth_audit and Path(auth_audit).is_dir():
+            audit_safe = False
+            if auth_audit:
+                audit_safe, _audit_unsafe_reason = self._validate_audit_root_safe(
+                    auth_audit, cfg
+                )
+            if auth_audit and audit_safe and Path(auth_audit).is_dir():
                 try:
                     from src.living_authenticity.knowledge.governance.audit.persistence import (
                         validate_persistence_receipt,

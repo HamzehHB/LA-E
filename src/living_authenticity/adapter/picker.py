@@ -89,7 +89,8 @@ def tkinter_pick(purpose: str):
 
 def validate_purpose(purpose: str, path: str,
                      paths=None, allow_test_output: bool = False,
-                     source_mode: str = "") -> tuple:
+                     source_mode: str = "",
+                     session_destinations: dict | None = None) -> tuple:
     """Backend-authoritative validation of one selected path.
 
     Returns ``(status, display, reason)``. Reuses the existing guards:
@@ -99,6 +100,7 @@ def validate_purpose(purpose: str, path: str,
     """
     from src.living_authenticity.knowledge.integration.guard import (
         check_audit_eligible,
+        check_roots_disjoint,
         check_staging_eligible,
         is_test_mode_authorized,
         resolve_authorized_audit_failed,
@@ -137,6 +139,48 @@ def validate_purpose(purpose: str, path: str,
                     "selected path is inside the repository workspace")
 
     guarded = resolve_guarded_roots(paths)
+    data = paths if isinstance(paths, dict) else {}
+    sess = session_destinations if isinstance(session_destinations, dict) else {}
+
+    def _sess_or(key: str, fallback) -> str:
+        s_val = sess.get(key)
+        if isinstance(s_val, str) and s_val.strip():
+            return s_val.strip()
+        return fallback.strip() if isinstance(fallback, str) else ""
+
+    raw_vault = _sess_or(
+        "vault",
+        (
+            data.get("obsidian", {}).get("vault", "")
+            if isinstance(data.get("obsidian"), dict) else ""
+        ) or (
+            data.get("vault", {}).get("root", "")
+            if isinstance(data.get("vault"), dict) else ""
+        ),
+    )
+    raw_staging = _sess_or("staging", resolve_authorized_staging_root(data))
+    raw_audit = _sess_or("audit", resolve_authorized_audit_root(data))
+    raw_vdb = _sess_or(
+        "vector_db",
+        (
+            data.get("vector_db", {}).get("lancedb", "")
+            if isinstance(data.get("vector_db"), dict) else ""
+        ) or (
+            data.get("vector_db", {}).get("root", "")
+            if isinstance(data.get("vector_db"), dict) else ""
+        ),
+    )
+    if purpose in ("vault", "staging", "audit", "vector_db"):
+        clean_selected = path.strip()
+        disjoint_ok, disjoint_reason, _disjoint_check = check_roots_disjoint(
+            staging_root=clean_selected if purpose == "staging" else raw_staging,
+            audit_root=clean_selected if purpose == "audit" else raw_audit,
+            vector_db_path=clean_selected if purpose == "vector_db" else raw_vdb,
+            vault_root=clean_selected if purpose == "vault" else raw_vault,
+        )
+        if not disjoint_ok:
+            return (STATUS_INVALID, display_for(path), disjoint_reason)
+
     if purpose == "staging":
         eligible, reason, _check = check_staging_eligible(
             path, guarded, resolve_authorized_staging_root(paths),

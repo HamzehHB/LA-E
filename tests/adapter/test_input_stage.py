@@ -1571,3 +1571,489 @@ def test_input_id_always_matches_hash_across_outcomes_and_audits(tmp_path):
     rej_audit = next(r for r in failed_records if r["run_id"] == rej_run_id)
     assert rej_audit["input_hash"] == noise_hash
     assert rej_audit["query_source"] == f"chat_input:{noise_id}"
+
+
+def test_api_run_source_mode_missing_defaults_and_invalid_rejected_with_audit(tmp_path):
+    """Missing source_mode defaults to personal_vault; explicit '', null, non-string, unknown fail with 400 + audit."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher, server = _server(
+        paths={"staging": {"root": ""}, "audit": {"root": str(audit_root)}}
+    )
+    try:
+        secret_text = "PRIVATE_SOURCE_MODE_VALIDATION_NOTE_2026"
+        expected_hash = hashlib.sha256(secret_text.encode("utf-8")).hexdigest()
+
+        # 1. Explicit "", None, non-string, unknown -> HTTP 400 invalid_source_mode + failed/audit.jsonl
+        for bad_mode in ("", None, 123, "cloud_mode"):
+            status, data = _request(
+                server,
+                "POST",
+                "/api/run",
+                body={
+                    "input_text": secret_text,
+                    "source_type": "chat_input",
+                    "source_mode": bad_mode,
+                },
+                token=launcher.token,
+            )
+            assert status == 400, f"expected 400 for source_mode={bad_mode!r}"
+            payload = json.loads(data)
+            assert payload["error"]["kind"] == "validation_error"
+            assert payload["error"]["error_code"] == "invalid_source_mode"
+
+        failed_log = audit_root / "failed" / "audit.jsonl"
+        assert failed_log.is_file()
+        raw = failed_log.read_text(encoding="utf-8")
+        assert secret_text not in raw
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        assert len(records) == 4
+        for rec in records:
+            assert rec["validation_result"] == "invalid_source_mode"
+            assert rec["input_hash"] == expected_hash
+            assert rec["terminal_outcome"] == "input_validation_failed"
+
+        # 2. Missing source_mode key defaults to personal_vault (NOT rejected for invalid_source_mode)
+        status_missing, data_missing = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": secret_text,
+                "source_type": "chat_input",
+            },
+            token=launcher.token,
+        )
+        assert status_missing == 202, data_missing
+        payload_missing = json.loads(data_missing)
+        assert payload_missing["accepted"] is True
+        # Wait briefly so background thread exits cleanly before server shutdown
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with launcher._lock:
+                if not launcher._active_run_id:
+                    break
+            time.sleep(0.05)
+    finally:
+        server.shutdown()
+
+
+def test_api_vault_sync_authorize_rejects_client_vault_root():
+    """POST /api/vault/sync/authorize rejects client-supplied vault_root with HTTP 400."""
+    launcher, server = _server()
+    try:
+        status, data = _request(
+            server,
+            "POST",
+            "/api/vault/sync/authorize",
+            body={"vault_root": "/some/arbitrary/path"},
+            token=launcher.token,
+        )
+        assert status == 400, data
+        payload = json.loads(data)
+        assert payload["error"]["kind"] == "validation_error"
+        assert payload["error"]["error_code"] == "client_vault_root_not_allowed"
+    finally:
+        server.shutdown()
+
+
+def test_unsafe_audit_path_writes_nothing_and_blocks_stage2(tmp_path, monkeypatch):
+    """Unsafe audit path (inside repo, overlapping, or ancestor symlink) writes nothing and reports audit_persisted=False."""
+    from pathlib import Path
+    from Config.settings import ROOT as REPOSITORY_ROOT
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.integration import guard as guard_mod
+    from src.living_authenticity.knowledge.governance.audit import persistence as pers_mod
+
+    # 1. Unsafe audit path inside repository workspace: write NOTHING (including emergency journal)
+    unsafe_audit = Path(REPOSITORY_ROOT) / "tests" / "output" / "_unsafe_audit_probe_should_not_exist"
+    if unsafe_audit.exists():
+        import shutil
+        shutil.rmtree(unsafe_audit)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    launcher = Launcher(
+        paths={"staging": {"root": str(staging)}, "audit": {"root": str(unsafe_audit)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    run_id = "run-unsafe-audit-stage1"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text="Too short",
+        mode_value="examples",
+        source_type="chat_input",
+    )
+    report = launcher.run_status(run_id)
+    assert report["audit_persisted"] is False
+    assert not (unsafe_audit / "failed" / "audit.jsonl").exists()
+    assert not (unsafe_audit / "errors" / "audit.jsonl").exists()
+    assert not (unsafe_audit / "errors" / "audit_emergency.jsonl").exists()
+    assert not unsafe_audit.exists()
+
+    # 2. Overlapping vault/audit/staging blocks BEFORE Stage 2 (ingestion) runs
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    launcher_ov = Launcher(
+        paths={"staging": {"root": str(overlap_dir)}, "audit": {"root": str(overlap_dir)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    long_text = (
+        "Authentic qualitative research observation exploring lived agency, reflective awareness, "
+        "and phenomenological meaning across daily structured notes."
+    )
+    ov_run_id = "run-overlap-blocks-stage2"
+    launcher_ov._run_thread(
+        run_id=ov_run_id,
+        input_text=long_text,
+        mode_value="examples",
+        source_type="chat_input",
+    )
+    ov_events = [e for e in launcher_ov.events.since(0) if e.get("run_id") == ov_run_id]
+    assert not any(e.get("stage") == "ingestion" for e in ov_events)
+    ov_rep = launcher_ov.run_status(ov_run_id)
+    assert ov_rep["accepted"] is False
+    assert ov_rep["error_code"] == "unsafe_path_boundary"
+    assert ov_rep["audit_persisted"] is False
+    assert not (overlap_dir / "errors" / "audit.jsonl").exists()
+    assert not (overlap_dir / "errors" / "audit_emergency.jsonl").exists()
+
+    # 3. Ancestor symlink rejected deterministically in guard + AuditWriter
+    normal_audit = tmp_path / "normal_audit"
+    normal_staging = tmp_path / "normal_staging"
+    normal_audit.mkdir()
+    normal_staging.mkdir()
+
+    # Normal non-symlink configuration MUST pass (Decision 5)
+    ok_a, reason_a, _ = guard_mod.check_audit_eligible(
+        str(normal_audit), (), str(normal_audit)
+    )
+    assert ok_a is True, reason_a
+    ok_s, reason_s, _ = guard_mod.check_staging_eligible(
+        str(normal_staging), (), str(normal_staging)
+    )
+    assert ok_s is True, reason_s
+    normal_writer = AuditWriter(str(normal_audit))
+    assert Path(normal_writer.root).resolve() == normal_audit.resolve()
+
+    # Deterministic ancestor symlink simulation
+    monkeypatch.setattr(guard_mod, "find_symlink_component", lambda _p: Path("ancestor_link"))
+    monkeypatch.setattr(pers_mod, "find_symlink_component", lambda _p: Path("ancestor_link"))
+    bad_a, bad_reason_a, _ = guard_mod.check_audit_eligible(
+        str(normal_audit), (), str(normal_audit)
+    )
+    assert bad_a is False
+    assert "symlink" in bad_reason_a.lower()
+    bad_s, bad_reason_s, _ = guard_mod.check_staging_eligible(
+        str(normal_staging), (), str(normal_staging)
+    )
+    assert bad_s is False
+    assert "symlink" in bad_reason_s.lower()
+    with pytest.raises(ValueError, match="symlink"):
+        AuditWriter(str(normal_audit))
+
+
+def test_picker_validate_purpose_rejects_overlapping_roots_and_empty_paths_safe(tmp_path):
+    """validate_purpose rejects overlapping vault/staging/audit/vector_db; empty examples paths stay safe."""
+    from src.living_authenticity.adapter.picker import (
+        STATUS_CONFIGURED,
+        STATUS_INVALID,
+        validate_purpose,
+    )
+
+    vault = tmp_path / "vault"
+    staging = tmp_path / "staging"
+    audit = tmp_path / "audit"
+    nested = vault / "child_staging"
+    for d in (vault, staging, audit, nested):
+        d.mkdir(parents=True)
+
+    paths = {
+        "obsidian": {"vault": str(vault)},
+        "staging": {"root": str(staging)},
+        "audit": {"root": str(audit)},
+    }
+    # Disjoint vault passes
+    st_ok, _disp, _rsn = validate_purpose("vault", str(vault), paths)
+    assert st_ok == STATUS_CONFIGURED
+
+    # Vault overlapping staging or audit fails
+    st_vs, _, rsn_vs = validate_purpose("vault", str(staging), paths)
+    assert st_vs == STATUS_INVALID and "overlap" in rsn_vs.lower()
+    st_va, _, rsn_va = validate_purpose("vault", str(audit), paths)
+    assert st_va == STATUS_INVALID and "overlap" in rsn_va.lower()
+
+    # Staging nested inside vault fails
+    st_sv, _, rsn_sv = validate_purpose("staging", str(nested), paths)
+    assert st_sv == STATUS_INVALID and "overlap" in rsn_sv.lower()
+
+    # Empty staging/audit paths in examples mode do NOT raise unsafe_path_boundary
+    launcher = Launcher(
+        paths={"staging": {"root": ""}, "audit": {"root": ""}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    long_text = (
+        "Authentic qualitative research observation exploring lived agency, reflective awareness, "
+        "and phenomenological meaning across daily structured notes."
+    )
+    empty_run_id = "run-empty-examples-paths"
+    launcher._run_thread(
+        run_id=empty_run_id,
+        input_text=long_text,
+        mode_value="examples",
+        source_type="chat_input",
+    )
+    rep = launcher.run_status(empty_run_id)
+    assert rep.get("error_code") != "unsafe_path_boundary"
+    assert rep.get("accepted") is False
+
+
+def test_personal_vault_requires_audit_and_staging_before_stage2(tmp_path):
+    """In personal_vault mode, empty audit.root or staging.root fails closed BEFORE Stage 2."""
+    vault = tmp_path / "pv_vault"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Core\ncanonical_type: Core\ndraft: false\n---\n\nCore research thesis.",
+        encoding="utf-8",
+    )
+    staging = tmp_path / "pv_staging"
+    audit = tmp_path / "pv_audit"
+    staging.mkdir()
+    audit.mkdir()
+
+    note_text = (
+        "Observation: Authentic qualitative research notes require durable audit and staging "
+        "boundaries before entering ingestion."
+    )
+
+    # 1. Empty audit.root -> missing_audit_root BEFORE Stage 2
+    l_no_audit = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    l_no_audit._run_thread(
+        run_id="run-pv-no-audit",
+        input_text=note_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+    )
+    evs_na = [e for e in l_no_audit.events.since(0) if e.get("run_id") == "run-pv-no-audit"]
+    assert not any(e.get("stage") == "ingestion" for e in evs_na)
+    rep_na = l_no_audit.run_status("run-pv-no-audit")
+    assert rep_na["accepted"] is False
+    assert rep_na["error_code"] == "missing_audit_root"
+
+    # 2. Empty staging.root -> missing_staging_root BEFORE Stage 2
+    l_no_staging = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault)},
+            "staging": {"root": ""},
+            "audit": {"root": str(audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    l_no_staging._run_thread(
+        run_id="run-pv-no-staging",
+        input_text=note_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+    )
+    evs_ns = [e for e in l_no_staging.events.since(0) if e.get("run_id") == "run-pv-no-staging"]
+    assert not any(e.get("stage") == "ingestion" for e in evs_ns)
+    rep_ns = l_no_staging.run_status("run-pv-no-staging")
+    assert rep_ns["accepted"] is False
+    assert rep_ns["error_code"] == "missing_staging_root"
+
+    # 3. Session selections satisfy requirement even when paths dict leaves audit/staging empty
+    l_sess = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault)},
+            "staging": {"root": ""},
+            "audit": {"root": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    l_sess._session_destinations["staging"] = str(staging)
+    l_sess._session_destinations["audit"] = str(audit)
+    l_sess._run_thread(
+        run_id="run-pv-session-ok",
+        input_text=note_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+    )
+    evs_ok = [e for e in l_sess.events.since(0) if e.get("run_id") == "run-pv-session-ok"]
+    assert any(e.get("stage") == "ingestion" for e in evs_ok)
+
+
+def test_real_windows_junction_ancestor_of_audit_root_fails_closed_no_write(tmp_path):
+    """Real NTFS directory junction (mklink /J) as ancestor of audit_root fails closed with zero writes."""
+    import os
+    import subprocess
+    import sys
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.integration.guard import check_audit_eligible
+
+    if sys.platform != "win32":
+        pytest.skip("Windows mklink /J junction test runs on win32 only")
+
+    real_target = tmp_path / "real_audit_target"
+    real_target.mkdir()
+    junc_parent = tmp_path / "junction_ancestor"
+    staging = tmp_path / "safe_staging"
+    staging.mkdir()
+
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junc_parent), str(real_target)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"mklink /J unavailable: {proc.stderr.strip() or proc.stdout.strip()}")
+
+    try:
+        audit_via_junction = junc_parent / "audit_sub"
+        ok_a, reason_a, _ = check_audit_eligible(
+            str(audit_via_junction), (), str(audit_via_junction)
+        )
+        assert ok_a is False
+        assert "symlink" in reason_a.lower() or "junction" in reason_a.lower()
+
+        with pytest.raises(ValueError, match="symlink|junction"):
+            AuditWriter(str(audit_via_junction))
+
+        launcher = Launcher(
+            paths={
+                "staging": {"root": str(staging)},
+                "audit": {"root": str(audit_via_junction)},
+            },
+            llm_config={"llm": {"provider": "disabled"}},
+        )
+        long_text = (
+            "Observation: Real NTFS junction ancestor on audit root must block processing "
+            "before Stage 2 and write zero bytes."
+        )
+        # Stage 1 rejection audit must write nothing and report audit_persisted=False
+        launcher._run_thread(
+            run_id="run-junc-stage1",
+            input_text="Too short",
+            mode_value="examples",
+            source_type="chat_input",
+        )
+        assert launcher.run_status("run-junc-stage1")["audit_persisted"] is False
+
+        # Stage 2 gate must halt BEFORE ingestion and write nothing (including emergency journal)
+        launcher._run_thread(
+            run_id="run-junc-stage2",
+            input_text=long_text,
+            mode_value="examples",
+            source_type="chat_input",
+        )
+        evs = [e for e in launcher.events.since(0) if e.get("run_id") == "run-junc-stage2"]
+        assert not any(e.get("stage") == "ingestion" for e in evs)
+        rep = launcher.run_status("run-junc-stage2")
+        assert rep["accepted"] is False
+        assert rep["error_code"] == "unsafe_path_boundary"
+        assert rep["audit_persisted"] is False
+
+        # Zero files or directories written through the junction into real_target
+        assert list(real_target.rglob("*")) == []
+    finally:
+        if junc_parent.exists():
+            os.rmdir(junc_parent)
+
+
+def test_vault_staging_overlap_stops_run_but_audits_to_separate_safe_audit_root(tmp_path):
+    """Overlap between vault and staging stops the run before Stage 2 while still writing to safe audit root."""
+    overlap_dir = tmp_path / "vault_and_staging"
+    core_dir = overlap_dir / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Core\ncanonical_type: Core\ndraft: false\n---\n\nCore research thesis.",
+        encoding="utf-8",
+    )
+    safe_audit = tmp_path / "separate_safe_audit"
+    safe_audit.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(overlap_dir)},
+            "staging": {"root": str(overlap_dir)},
+            "audit": {"root": str(safe_audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    note_text = (
+        "Observation: Overlapping vault and staging must stop before Stage 2 while preserving "
+        "error audit logging in the separate safe audit folder."
+    )
+    run_id = "run-vs-overlap-safe-audit"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=note_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+    )
+    evs = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    assert not any(e.get("stage") == "ingestion" for e in evs)
+    rep = launcher.run_status(run_id)
+    assert rep["accepted"] is False
+    assert rep["error_code"] == "unsafe_path_boundary"
+    assert rep["audit_persisted"] is True
+
+    err_log = safe_audit / "errors" / "audit.jsonl"
+    assert err_log.is_file()
+    records = [json.loads(line) for line in err_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r.get("run_id") == run_id and "overlap" in r.get("stop_reason", "").lower() for r in records)
+
+
+def test_picker_validate_purpose_rejects_overlapping_session_selections(tmp_path, monkeypatch):
+    """validate_purpose and pick_folder compare against current session selections, not only config paths."""
+    import Config.settings as settings_mod
+    from src.living_authenticity.adapter.picker import (
+        STATUS_CONFIGURED,
+        STATUS_INVALID,
+        validate_purpose,
+    )
+
+    monkeypatch.setattr(settings_mod, "save_paths_local", lambda *_a, **_kw: None)
+
+    vault = tmp_path / "sess_vault"
+    nested_staging = vault / "nested_staging"
+    disjoint_staging = tmp_path / "sess_staging"
+    for d in (vault, nested_staging, disjoint_staging):
+        d.mkdir(parents=True)
+
+    # Direct validate_purpose check with empty paths dict and session_destinations
+    st_ov, _, rsn_ov = validate_purpose(
+        "staging",
+        str(nested_staging),
+        paths={},
+        session_destinations={"vault": str(vault)},
+    )
+    assert st_ov == STATUS_INVALID and "overlap" in rsn_ov.lower()
+
+    # Sequential pick_folder calls with empty paths dict: never mutates Config/paths.local.yaml
+    picks = iter([
+        ("configured", str(vault), ""),
+        ("configured", str(vault), ""),
+        ("configured", str(nested_staging), ""),
+        ("configured", str(disjoint_staging), ""),
+    ])
+    launcher = Launcher(
+        paths={},
+        picker=lambda _purpose: next(picks),
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    r1 = launcher.pick_folder("vault")
+    assert r1[0] == STATUS_CONFIGURED
+    r2 = launcher.pick_folder("staging")
+    assert r2[0] == STATUS_INVALID and "overlap" in r2[2].lower()
+    r3 = launcher.pick_folder("staging")
+    assert r3[0] == STATUS_INVALID and "overlap" in r3[2].lower()
+    r4 = launcher.pick_folder("staging")
+    assert r4[0] == STATUS_CONFIGURED

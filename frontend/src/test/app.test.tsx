@@ -7770,3 +7770,48 @@ describe("Stage 1 — Source Identification (input_id / input_hash sync, display
     expect(translate("fa", errKey)).toContain("مجاز نیست");
   });
 });
+
+describe("Stage 1 — Initial Safety Checks (authorizeVaultSync sends empty payload, EN/FA error codes)", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+    vi.unstubAllGlobals();
+  });
+
+  it("FetchLiveClient.authorizeVaultSync posts {} without vault_root and maps safety error codes in EN and FA", async () => {
+    let capturedBody: string | undefined;
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = typeof init?.body === "string" ? init.body : undefined;
+      return new Response(
+        JSON.stringify({ indexed: true, vault_id: "v-1", status: "fresh" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "safety-tok",
+      instanceId: "inst-safety",
+      version: "0.1.0",
+    };
+
+    const { createLiveClient } = await import("../live/client");
+    const client = createLiveClient();
+    await client.authorizeVaultSync();
+    expect(capturedBody).toBe("{}");
+    expect(JSON.parse(capturedBody || "{}")).not.toHaveProperty("vault_root");
+
+    const { ERROR_CODE_TO_KEY, translate } = await import("../i18n/resources");
+    for (const [code, key] of [
+      ["invalid_source_mode", "input.error.invalid_mode"],
+      ["unsafe_path_boundary", "input.error.unsafe_path_boundary"],
+      ["client_vault_root_not_allowed", "input.error.client_vault_root_not_allowed"],
+      ["missing_audit_root", "input.error.missing_audit_root"],
+      ["missing_staging_root", "input.error.missing_staging_root"],
+    ] as const) {
+      expect(ERROR_CODE_TO_KEY[code]).toBe(key);
+      expect(translate("en", key).length).toBeGreaterThan(0);
+      expect(translate("fa", key).length).toBeGreaterThan(0);
+      expect(translate("en", key)).not.toBe(key);
+      expect(translate("fa", key)).not.toBe(key);
+    }
+  });
+});
