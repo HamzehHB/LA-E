@@ -6652,3 +6652,116 @@ def test_http_run_input_type_contract_and_fail_closed_rejection(tmp_path):
             time.sleep(0.05)
     finally:
         server.shutdown()
+
+
+def test_http_clarification_then_supplemented_resubmission_and_translate(tmp_path):
+    """HTTP E2E: short input -> NEEDS_CLARIFICATION (no Stage 2, FA audit -> EN translate) -> supplement -> ACCEPTED."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher, server = _server(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    try:
+        short_text = "Short note needing more detail."
+        code_1, raw_1 = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": short_text,
+                "source_mode": "examples",
+                "source_type": "chat_input",
+                "input_type": "text",
+                "audit_language": "fa",
+            },
+            token=launcher.token,
+        )
+        resp_1 = json.loads(raw_1)
+        assert code_1 == 202
+        run_1 = resp_1["run_id"]
+
+        deadline = time.time() + 10
+        while launcher._active_run_id and time.time() < deadline:
+            time.sleep(0.05)
+
+        assert launcher._active_run_id == ""
+        assert launcher._paused_run is None
+        status_1 = launcher.run_status(run_1)
+        assert status_1["accepted"] is False
+        assert status_1["outcome"] == "NEEDS_CLARIFICATION"
+        assert status_1["terminal_outcome"] == "input_clarification_required"
+        assert status_1["error_code"] == "insufficient_letter_count"
+
+        events_1 = [e for e in launcher.events.since(0) if e.get("run_id") == run_1]
+        assert not any(e.get("stage") == "ingestion" for e in events_1)
+        rej_ev = next(e for e in events_1 if e.get("kind") == "run_rejected")
+        assert "input requires clarification:" in rej_ev["message"]
+
+        failed_log = audit_root / "failed" / "audit.jsonl"
+        raw_log = failed_log.read_text(encoding="utf-8")
+        assert short_text not in raw_log
+        row_1 = next(json.loads(line) for line in raw_log.splitlines() if line.strip() and json.loads(line).get("run_id") == run_1)
+        assert row_1["narrative_language"] == "fa"
+        assert "گزارش حسابرسی مرحله ۱ ورودی" in row_1["narrative"]
+
+        # Verify POST /api/translate returns consistent Stage-1-only English narrative
+        code_tr, raw_tr = _request(
+            server,
+            "POST",
+            "/api/translate",
+            body={
+                "text": row_1["narrative"],
+                "target_lang": "en",
+                "source_lang": "fa",
+                "source_kind": "audit_narrative",
+                "source_id": row_1["record_id"],
+            },
+            token=launcher.token,
+        )
+        tr_payload = json.loads(raw_tr)
+        assert code_tr == 200
+        assert tr_payload["status"] == "current"
+        assert "Stage 1 Input Audit Narrative" in tr_payload["translated_text"]
+        assert "NEEDS_CLARIFICATION" in tr_payload["translated_text"]
+        assert "Contextual Candidates" not in tr_payload["translated_text"]
+
+        # Resubmit supplemented text (>= 50 letters) through normal /api/run
+        supplemented_text = (
+            short_text
+            + " Added reflective empirical context ensuring the submission exceeds the fifty authentic letter minimum."
+        )
+        code_2, raw_2 = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": supplemented_text,
+                "source_mode": "examples",
+                "source_type": "chat_input",
+                "input_type": "text",
+                "audit_language": "en",
+            },
+            token=launcher.token,
+        )
+        resp_2 = json.loads(raw_2)
+        assert code_2 == 202
+        assert resp_2["accepted"] is True
+        run_2 = resp_2["run_id"]
+
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            ev_2 = [e for e in launcher.events.since(0) if e.get("run_id") == run_2]
+            if any(e.get("stage") == "ingestion" and e.get("kind") == "stage_started" for e in ev_2):
+                break
+            time.sleep(0.05)
+
+        ev_2 = [e for e in launcher.events.since(0) if e.get("run_id") == run_2]
+        assert any(e.get("stage") == "input" and e.get("kind") == "stage_completed" and e.get("outcome") == "ACCEPTED" for e in ev_2)
+        assert any(e.get("stage") == "ingestion" and e.get("kind") == "stage_started" for e in ev_2)
+
+        deadline = time.time() + 15
+        while launcher._active_run_id and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        server.shutdown()

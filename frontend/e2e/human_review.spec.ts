@@ -673,4 +673,71 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     const finalStagedCount = fs.readdirSync(info.staging_dir).filter((f: string) => f.endsWith(".md")).length;
     expect(finalStagedCount).toBe(initialStagedCount);
   });
+
+  test("Input Validation E2E: Short input -> NEEDS_CLARIFICATION -> draft restored -> supplement -> resubmit -> ACCEPTED & Stage 2", async ({ page }) => {
+    expect(serverInfo).not.toBeNull();
+    const info = serverInfo!;
+
+    await page.goto(info.url);
+    await expect(page).toHaveTitle(/LivingAuthenticity/);
+
+    const initialStagedCount = fs.readdirSync(info.staging_dir).filter((f: string) => f.endsWith(".md")).length;
+    const failedAuditPath = path.join(info.audit_dir, "failed", "audit.jsonl");
+    const initialFailedLines = fs.existsSync(failedAuditPath)
+      ? fs.readFileSync(failedAuditPath, "utf-8").trim().split("\n").filter(Boolean).length
+      : 0;
+
+    // 1-2. Submit non-empty input below 50 letters using the real Composer
+    const shortText = "Short E2E draft needing detail.";
+    const composerTextarea = page.locator("#chat-composer-textarea");
+    const submitBtn = page.locator("button.submit-btn");
+    await composerTextarea.fill(shortText);
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+
+    // 3-4. Verify real backend NEEDS_CLARIFICATION response & distinct clarification UI
+    const recoveryCard = page.locator(".recovery-card");
+    await expect(recoveryCard).toBeVisible({ timeout: 15000 });
+    await expect(recoveryCard).toContainText("[NEEDS CLARIFICATION]");
+    await expect(recoveryCard).toContainText(/Minimum 50 letters/i);
+    await expect(recoveryCard.locator(".dismiss-btn")).toBeVisible();
+
+    // 5. Verify original short draft is automatically restored and editable in Composer
+    await expect(composerTextarea).toHaveValue(shortText, { timeout: 15000 });
+    await expect(composerTextarea).toBeEnabled();
+
+    // 6. Verify letter_count_check substep pill reflects actual failed outcome
+    const letterCountPill = page.locator('[data-substep="letter_count_check"]');
+    await expect(letterCountPill).toHaveAttribute("data-status", "failed", { timeout: 15000 });
+
+    // 7. Verify Stage 2 was NOT entered (no ingestion completed, no new staged files, clarification audited privately)
+    const afterClarStagedCount = fs.readdirSync(info.staging_dir).filter((f: string) => f.endsWith(".md")).length;
+    expect(afterClarStagedCount).toBe(initialStagedCount);
+    const ingestionStage = page.locator("ol.timeline li:has-text('INGESTION')");
+    expect(await ingestionStage.getAttribute("data-state")).not.toBe("completed");
+    expect(fs.existsSync(failedAuditPath)).toBe(true);
+    const failedRawAfter = fs.readFileSync(failedAuditPath, "utf-8");
+    expect(failedRawAfter).not.toContain(shortText);
+    const newFailedLines = failedRawAfter.trim().split("\n").filter(Boolean).slice(initialFailedLines);
+    const clarRec = newFailedLines
+      .map((l: string) => JSON.parse(l) as Record<string, unknown>)
+      .find((r) => r.terminal_outcome === "input_clarification_required");
+    expect(clarRec).toBeDefined();
+    expect(String(clarRec?.narrative ?? "")).toContain("Stage 1 Input Audit Narrative");
+
+    // 8-9. Supplement restored draft in Composer to >= 50 letters and resubmit
+    const supplementedText =
+      `${shortText} Added authentic empirical observation details describing calm morning rituals for downstream Stage 2 processing.`;
+    await composerTextarea.fill(supplementedText);
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+
+    // 10-11. Verify accepted workflow proceeds through Stage 1 validation into Stage 2+ & review UI
+    await expect(recoveryCard).toHaveCount(0, { timeout: 15000 });
+    await expect(letterCountPill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
+    const noiseDefensePill = page.locator('[data-substep="noise_defense"]');
+    await expect(noiseDefensePill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
+    await expect(ingestionStage).toHaveAttribute("data-state", "completed", { timeout: 15000 });
+    await expect(page.locator(".proposal-title")).toBeVisible({ timeout: 15000 });
+  });
 });

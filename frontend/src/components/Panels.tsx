@@ -1221,7 +1221,8 @@ export function Composer() {
     state.run.current_stage !== "completed";
 
   const vaultReady = state.sourceMode !== "vault" || state.resources.vault.validity === "configured_valid";
-  const canSubmit = !runActive && hasMinLetters && !isOversized && vaultReady;
+  const hasContent = text.trim().length > 0;
+  const canSubmit = !runActive && hasContent && !isOversized && vaultReady;
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
@@ -1243,7 +1244,7 @@ export function Composer() {
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = text.trim();
-    if (!trimmed || !hasMinLetters || isOversized || runActive) return;
+    if (!trimmed || isOversized || runActive || !vaultReady) return;
 
     if (liveAvailable) {
       setText("");
@@ -1346,8 +1347,8 @@ export function Composer() {
                     : "A valid Obsidian Vault must be selected before processing in Vault Mode")
                   : !hasMinLetters && text.length > 0
                   ? state.appLanguage === "fa"
-                    ? `حداقل ۵۰ حرف برای ارسال الزامی است (فعلی: ${letterCount} حرف)`
-                    : `Minimum 50 letters required to send (current: ${letterCount} letters)`
+                    ? `حداقل ۵۰ حرف برای پردازش لازم است (فعلی: ${letterCount} حرف) — ارسال برای دریافت راهنمای شفاف‌سازی از پس‌اند`
+                    : `Minimum 50 letters required for processing (current: ${letterCount} letters) — backend will request clarification`
                   : liveAvailable
                   ? t("ui.composer.submitLive")
                   : t("ui.composer.submitTestHint")

@@ -779,6 +779,7 @@ class Launcher:
         mode_value: str,
         input_text: object,
         resumed_from_run_id: str = "",
+        audit_language: str = "en",
     ) -> bool:
         """Persist a synchronous POST /api/run rejection audit without emitting SSE.
 
@@ -812,6 +813,7 @@ class Launcher:
                 operating_mode=mode_value,
                 input_text=input_text,
                 resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language,
             )
             is_valid, _ = validate_persistence_receipt(receipt)
             return bool(
@@ -909,6 +911,7 @@ class Launcher:
                 mode_value=source_mode if isinstance(source_mode, str) else "",
                 input_text=input_text,
                 resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language if audit_language in LANGUAGE_MODES else "en",
             )
             raise AdapterError(
                 "validation_error",
@@ -930,6 +933,7 @@ class Launcher:
                 mode_value=source_mode if isinstance(source_mode, str) else "",
                 input_text=input_text,
                 resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language if audit_language in LANGUAGE_MODES else "en",
             )
             raise AdapterError(
                 "validation_error",
@@ -998,6 +1002,7 @@ class Launcher:
         terminal_outcome: str,
         resumed_from_run_id: str = "",
         audit_message: str = "",
+        audit_language: str = "en",
     ) -> bool:
         """Persist an input-stage rejection/clarification/cancellation audit and verify its receipt."""
         from src.living_authenticity.knowledge.governance.audit import AuditWriter
@@ -1027,6 +1032,7 @@ class Launcher:
                     operating_mode=mode_value,
                     input_text=input_text,
                     resumed_from_run_id=resumed_from_run_id,
+                    audit_language=audit_language,
                 )
                 is_valid, _ = validate_persistence_receipt(receipt)
                 input_audit_persisted = bool(
@@ -1036,12 +1042,17 @@ class Launcher:
                 input_audit_persisted = False
 
         if input_audit_persisted:
+            default_audit_msg = (
+                "input clarification audit persisted (input_clarification_required)"
+                if terminal_outcome == "input_clarification_required"
+                else f"input validation audit persisted ({terminal_outcome})"
+            )
             self._sink({
                 "kind": "audit_persisted",
                 "stage": "audit",
                 "run_id": run_id,
                 "persisted": True,
-                "message": audit_message or f"input validation audit persisted ({terminal_outcome})",
+                "message": audit_message or default_audit_msg,
                 "audit_mode": "normal",
                 "audit_partition": "failed",
                 "audit_partitions": ["failed"],
@@ -1125,6 +1136,7 @@ class Launcher:
                         terminal_outcome="stopped_by_user",
                         resumed_from_run_id=resumed_from_run_id,
                         audit_message="input cancellation audit persisted (stopped_by_user)",
+                        audit_language=audit_language,
                     )
                     with self._lock:
                         self._reports[run_id] = {
@@ -1160,21 +1172,24 @@ class Launcher:
                 if not input_result.valid or prov is None:
                     reason = input_result.reason or "input validation failed"
                     outcome_str = input_result.outcome.value
+                    effective_recovery_options = list(input_result.recovery_options) or ["fix_input", "stop"]
                     if input_result.outcome == InputOutcome.STOPPED:
                         terminal_outcome = "stopped_by_user"
+                        stopped_message = "run cancelled by user"
+                        rejected_message = "run stopped by user"
                     elif input_result.outcome == InputOutcome.NEEDS_CLARIFICATION:
                         terminal_outcome = "input_clarification_required"
+                        stopped_message = f"input requires clarification: {reason}"
+                        rejected_message = f"input requires clarification: {reason}"
                     else:
                         terminal_outcome = "input_validation_failed"
+                        stopped_message = f"input validation failed: {reason}"
+                        rejected_message = f"input rejected: {reason}"
 
                     self._sink({
                         "kind": "stopped",
                         "stage": "input",
-                        "message": (
-                            "run cancelled by user"
-                            if input_result.outcome == InputOutcome.STOPPED
-                            else f"input validation failed: {reason}"
-                        ),
+                        "message": stopped_message,
                         "run_id": run_id,
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
@@ -1182,15 +1197,11 @@ class Launcher:
                     self._sink({
                         "kind": "run_rejected",
                         "stage": "input",
-                        "message": (
-                            "run stopped by user"
-                            if input_result.outcome == InputOutcome.STOPPED
-                            else f"input rejected: {reason}"
-                        ),
+                        "message": rejected_message,
                         "run_id": run_id,
                         "error_code": input_result.error_code,
                         "outcome": outcome_str,
-                        "recovery_options": list(input_result.recovery_options) or ["fix_input", "stop"],
+                        "recovery_options": effective_recovery_options,
                     })
 
                     input_audit_persisted = self._persist_input_failure_audit(
@@ -1200,6 +1211,7 @@ class Launcher:
                         input_text=input_text,
                         terminal_outcome=terminal_outcome,
                         resumed_from_run_id=resumed_from_run_id,
+                        audit_language=audit_language,
                     )
 
                     with self._lock:
@@ -1210,7 +1222,7 @@ class Launcher:
                             "reason": reason,
                             "error_code": input_result.error_code,
                             "message_key": input_result.message_key,
-                            "recovery_options": list(input_result.recovery_options),
+                            "recovery_options": effective_recovery_options,
                             "processed": 0,
                             "executed": 0,
                             "held": 0,
@@ -1254,6 +1266,7 @@ class Launcher:
                         terminal_outcome="stopped_by_user",
                         resumed_from_run_id=resumed_from_run_id,
                         audit_message="input cancellation audit persisted (stopped_by_user)",
+                        audit_language=audit_language,
                     )
                     with self._lock:
                         self._reports[run_id] = {

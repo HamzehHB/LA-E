@@ -1493,7 +1493,7 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
     expect(screen.getByTestId("is-stopped").textContent).toBe("true");
   });
 
-  it("enforces minimum 50 letters boundary: disallows sending under 50 letters and enables at 50+ letters", async () => {
+  it("enforces advisory minimum 50 letters boundary: allows short non-empty submit for backend authority while blocking empty/oversized", async () => {
     localStorage.setItem("lae-welcomed", "1");
     const user = userEvent.setup();
     render(<App />);
@@ -1505,15 +1505,18 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
       name: /Send|Submit/i,
     });
 
-    // 1. Empty input: button is disabled
+    // 1. Empty and whitespace-only input: button remains strictly disabled
     expect(submitBtn).toBeDisabled();
+    await user.type(textarea, "   ");
+    expect(submitBtn).toBeDisabled();
+    await user.clear(textarea);
 
-    // 2. Short input (< 50 letters): button remains strictly disabled
+    // 2. Short non-empty input (< 50 letters): advisory warning shown, submit ENABLED for backend authority
     await user.type(textarea, "Short note with twenty-six letters total.");
-    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toBeEnabled();
     expect(screen.getByText(/letters.*more data needed/i)).toBeInTheDocument();
 
-    // 3. Completing up to 50+ letters enables submission
+    // 3. Completing up to 50+ letters updates advisory badge to ready to send
     await user.clear(textarea);
     const valid50 = "Authentic observation note requiring backend evaluation.";
     await user.type(textarea, valid50);
@@ -1530,7 +1533,7 @@ describe("Input Stage — Chat Input UI, Loading, Localization, and Timeline", (
         "\u200c\u064e1234567890!@#  \n\t", // ZWNJ, diacritic, digits, symbols, whitespace
     );
     expect(screen.getByText(/49 \/ 50 letters.*more data needed/i)).toBeInTheDocument();
-    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toBeEnabled();
 
     // Adding 1 valid non-Tatweel modifier letter (e.g. Japanese choonpu U+30FC, category Lm) hits 50
     await user.type(textarea, "\u30FC");
@@ -7412,5 +7415,157 @@ describe("Stage 1 — Input Source Selection (composer indicator, source_type sy
     await user.click(document.querySelector(".recovery-actions .dismiss-btn") as HTMLButtonElement);
     expect(storeApi.state.inputOutcome).toBeNull();
     expect(storeApi.state.inputErrorCode).toBeNull();
+  });
+
+  it("restores draft on NEEDS_CLARIFICATION with concurrency guard, minimal Dismiss-only card, EN/FA copy, and preserves REJECTED without restore", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "stage1-clar-token",
+      instanceId: "inst-stage1-clar",
+      version: "0.1.0",
+    };
+    const postedBodies: Array<Record<string, unknown>> = [];
+    let runCounter = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          runCounter += 1;
+          postedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({
+              run_id: `r-clar-${runCounter}`,
+              accepted: true,
+              reason: "",
+              retrieval_mode: "lexical",
+              source_type: "chat_input",
+              input_type: "text",
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ audits: [], staging: [] }),
+        } as Response;
+      }),
+    );
+
+    const user = userEvent.setup();
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return (
+        <>
+          <Composer />
+          <ProcessingResult />
+        </>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    const textarea = screen.getByRole("textbox", { name: /Type or paste here/i });
+    const submitBtn = screen.getByRole("button", { name: /Send|Submit/i });
+
+    // Submit short non-empty input via real Composer
+    const shortDraft = "Short initial note.";
+    await user.type(textarea, shortDraft);
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+    expect(postedBodies[0].input_text).toBe(shortDraft);
+
+    // Backend emits NEEDS_CLARIFICATION -> draft auto-restored, Dismiss-only card shown, Composer unlocked
+    act(() => {
+      storeApi.applyEvent({
+        seq: 1,
+        kind: "run_rejected",
+        run_id: "r-clar-1",
+        stage: "input",
+        outcome: "NEEDS_CLARIFICATION",
+        error_code: "insufficient_letter_count",
+        message: "input requires clarification: minimum 50 authentic letters required",
+        timestamp: "2026-12-27T00:00:01Z",
+      });
+    });
+
+    expect(textarea).toHaveValue(shortDraft);
+    expect(textarea).toBeEnabled();
+    expect(screen.getByText("[NEEDS CLARIFICATION]")).toBeInTheDocument();
+    expect(
+      screen.getByText("More data is needed for evaluation. Minimum 50 letters are required for knowledge processing."),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".recovery-actions .dismiss-btn")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Fix \/ Edit Input|Edit \/ Supplement/i })).not.toBeInTheDocument();
+
+    // Persian localization check
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(
+      screen.getByText("نیاز به داده بیشتر برای سنجش است. برای پردازش و ارزیابی، ورود حداقل ۵۰ حرف الزامی است."),
+    ).toBeInTheDocument();
+    act(() => {
+      storeApi.setAppLanguage("en");
+    });
+
+    // User supplements restored draft and resubmits cleanly
+    const extraText = " Added empirical observation details so the note exceeds fifty letters.";
+    await user.type(textarea, extraText);
+    await user.click(submitBtn);
+    expect(postedBodies[1].input_text).toBe(shortDraft + extraText);
+    expect(storeApi.state.inputOutcome).toBeNull();
+
+    // Concurrency guard: newer user text must NOT be overwritten by NEEDS_CLARIFICATION restore
+    act(() => {
+      storeApi.setComposer(true, "Newer draft typed by user");
+      storeApi.applyEvent({
+        seq: 2,
+        kind: "run_rejected",
+        run_id: "r-clar-2",
+        stage: "input",
+        outcome: "NEEDS_CLARIFICATION",
+        error_code: "insufficient_letter_count",
+        message: "input requires clarification: minimum 50 authentic letters required",
+        timestamp: "2026-12-27T00:00:02Z",
+      });
+    });
+    expect(textarea).toHaveValue("Newer draft typed by user");
+
+    // REJECTED must NOT restore draft into Composer
+    await user.clear(textarea);
+    await user.type(textarea, "Second rejected input text for non-restore verification.");
+    await user.click(submitBtn);
+    act(() => {
+      storeApi.applyEvent({
+        seq: 3,
+        kind: "run_rejected",
+        run_id: "r-clar-3",
+        stage: "input",
+        outcome: "REJECTED",
+        error_code: "repeated_char_noise",
+        message: "input rejected: repetitive character sequences",
+        timestamp: "2026-12-27T00:00:03Z",
+      });
+    });
+    expect(screen.getByText("[REJECTED]")).toBeInTheDocument();
+    expect(textarea).toHaveValue("");
   });
 });

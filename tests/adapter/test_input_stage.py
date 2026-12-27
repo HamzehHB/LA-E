@@ -1249,3 +1249,168 @@ def test_extract_ingestion_provenance_input_type_trust_boundary():
         res = _extract_ingestion_provenance(SimpleNamespace(metadata=meta, knowledge_units=[]))
         assert res["input_type"] == "", f"expected empty input_type for {meta!r}"
         assert not any(p.startswith("input_type:") for p in res["provenance"])
+
+
+def test_input_validation_boundaries_del_size_and_proportionate_noise():
+    """Verify exact 49/50 Unicode letters, 1MB byte limit, DEL/C0 controls, and proportionate noise."""
+    # 1. Exact 1,000,000 vs 1,000,001 UTF-8 byte boundary
+    base = "Observation: authentic empirical reflection on qualitative agency and meaning. "
+    base_bytes = base.encode("utf-8")
+    reps = MAX_TEXT_BYTES // len(base_bytes)
+    rem = MAX_TEXT_BYTES - reps * len(base_bytes)
+    exact_1mb = (base * reps) + ("0123456789abcdefghijklmnopqrstuvwxyz " * ((rem // 37) + 1))[:rem]
+    assert len(exact_1mb.encode("utf-8")) == MAX_TEXT_BYTES
+    res_1mb = process_input(exact_1mb, source_type="chat_input", source_mode="examples")
+    assert res_1mb.valid is True
+    assert res_1mb.outcome.value == "ACCEPTED"
+
+    over_1mb = exact_1mb + "b"
+    assert len(over_1mb.encode("utf-8")) == MAX_TEXT_BYTES + 1
+    res_over = process_input(over_1mb, source_type="chat_input", source_mode="examples")
+    assert res_over.valid is False
+    assert res_over.outcome.value == "REJECTED"
+    assert res_over.error_code == "size_limit_exceeded"
+
+    # 2. Control characters: ASCII DEL (0x7F), NUL (0x00), and C0 controls rejected
+    valid_text = (
+        "Observation: authentic reflective research note testing control character "
+        "boundaries without altering ordinary formatting or natural prose."
+    )
+    for bad_ctrl in ("\x7f", "\x00", "\x07", "\x1b"):
+        res_ctrl = process_input(valid_text + bad_ctrl, source_type="chat_input", source_mode="examples")
+        assert res_ctrl.valid is False, f"expected rejection for control char {bad_ctrl!r}"
+        assert res_ctrl.outcome.value == "REJECTED"
+        assert res_ctrl.error_code == "unsupported_control_chars"
+
+    # 3. Legitimate tabs, line feeds, carriage returns, harmless repetition, and markdown dividers accepted
+    formatted_text = (
+        "Observation:\r\n"
+        "\tResearchers researchers often revisit the same idea the same idea across notes.\n"
+        "---\n"
+        "============\n"
+        "Authentic qualitative insight with normal punctuation (yes, really!) and Persian: "
+        "پژوهش\u200cهای اصیل و دقیق."
+    )
+    res_fmt = process_input(formatted_text, source_type="chat_input", source_mode="examples")
+    assert res_fmt.valid is True
+    assert res_fmt.outcome.value == "ACCEPTED"
+
+    # 4. Persian 49 vs 50 Unicode letters with ZWNJ, Tatweel, digits, and punctuation
+    noise = "\u0640" * 8 + "\u200c" * 4 + "\u064e" + "۱۲۳۴۵67890!?.,،\n\t"
+    fa_49 = "ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیابپتثجچحخدذرزژسشصض"[:49]
+    assert count_letters(fa_49 + noise) == 49
+    res_fa_49 = process_input(fa_49 + noise, source_type="chat_input", source_mode="examples")
+    assert res_fa_49.outcome.value == "NEEDS_CLARIFICATION"
+    assert res_fa_49.error_code == "insufficient_letter_count"
+
+    fa_50 = fa_49 + "ی"
+    assert count_letters(fa_50 + noise) == 50
+    res_fa_50 = process_input(fa_50 + noise, source_type="chat_input", source_mode="examples")
+    assert res_fa_50.outcome.value == "ACCEPTED"
+
+
+def test_stage1_audit_narrative_en_fa_privacy_and_translation(tmp_path):
+    """Stage 1 failure/clarification/stopped audits persist truthful EN/FA narratives & translate cleanly."""
+    from types import SimpleNamespace
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.governance.audit.narrative import (
+        build_narrative_translation_record,
+        generate_lifecycle_narrative,
+    )
+    from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    writer = AuditWriter(str(audit_root))
+
+    # 1. NEEDS_CLARIFICATION in Persian (audit_language="fa")
+    short_secret = "SECRET_SHORT_NOTE"
+    res_clar = process_input(short_secret, source_type="chat_input", source_mode="examples")
+    assert res_clar.outcome.value == "NEEDS_CLARIFICATION"
+    receipt_fa = record_input_failure_audit(
+        writer,
+        run_id="run-narr-fa",
+        validation_result=res_clar,
+        operating_mode="examples",
+        input_text=short_secret,
+        audit_language="fa",
+    )
+    assert receipt_fa is not None and receipt_fa["persisted"] is True
+
+    # 2. REJECTED in English (audit_language="en")
+    bad_secret = "PRIVATE_DEL_NOTE_WITH_SECRET_TOKEN_" + ("research " * 10) + "\x7f"
+    res_rej = process_input(bad_secret, source_type="chat_input", source_mode="examples")
+    assert res_rej.outcome.value == "REJECTED"
+    receipt_en = record_input_failure_audit(
+        writer,
+        run_id="run-narr-en",
+        validation_result=res_rej,
+        operating_mode="examples",
+        input_text=bad_secret,
+        audit_language="en",
+    )
+    assert receipt_en is not None and receipt_en["persisted"] is True
+
+    raw_log = (audit_root / "failed" / "audit.jsonl").read_text(encoding="utf-8")
+    assert short_secret not in raw_log
+    assert "PRIVATE_DEL_NOTE_WITH_SECRET_TOKEN_" not in raw_log
+
+    rows = {r["run_id"]: r for r in (json.loads(line) for line in raw_log.splitlines() if line.strip())}
+
+    rec_fa = rows["run-narr-fa"]
+    assert rec_fa["narrative_language"] == "fa"
+    assert rec_fa["validation_result"] == "insufficient_letter_count"
+    assert "گزارش حسابرسی مرحله ۱ ورودی" in rec_fa["narrative"]
+    assert "نیاز به شفاف‌سازی" in rec_fa["narrative"]
+    assert "مرحله ۲ (استخراج و پاکسازی) و مراحل بعدی اجرا نشدند" in rec_fa["narrative"]
+    for forbidden in ("token_overlap", "امتیاز همپوشانی", "اقدام پیشنهادی", "اعتبارسنجی مجدد"):
+        assert forbidden not in rec_fa["narrative"]
+
+    # Translate persisted FA Stage-1 record -> EN via build_narrative_translation_record
+    trans_to_en = build_narrative_translation_record(SimpleNamespace(**rec_fa), target_language="en")
+    assert "Stage 1 Input Audit Narrative" in trans_to_en.translated_text
+    assert "NEEDS_CLARIFICATION" in trans_to_en.translated_text
+    assert "Stage 2 (INGESTION) and downstream stages were not executed" in trans_to_en.translated_text
+    for forbidden in ("token_overlap", "Contextual Candidates", "Knowledge Unit ID", "Proposed Action", "Revalidation"):
+        assert forbidden not in trans_to_en.translated_text
+    assert "Custom Source Notes" not in trans_to_en.translated_text
+
+    rec_en = rows["run-narr-en"]
+    assert rec_en["narrative_language"] == "en"
+    assert rec_en["validation_result"] == "unsupported_control_chars"
+    assert "Stage 1 Input Audit Narrative" in rec_en["narrative"]
+    assert "REJECTED" in rec_en["narrative"]
+    for forbidden in ("token_overlap", "Contextual Candidates", "Knowledge Unit ID", "Proposed Action", "Revalidation"):
+        assert forbidden not in rec_en["narrative"]
+
+    # Translate persisted EN Stage-1 record -> FA
+    trans_to_fa = build_narrative_translation_record(SimpleNamespace(**rec_en), target_language="fa")
+    assert "گزارش حسابرسی مرحله ۱ ورودی" in trans_to_fa.translated_text
+    assert "رد شده" in trans_to_fa.translated_text
+    assert "یادداشت‌های تکمیلی منبع" not in trans_to_fa.translated_text
+
+    # 3. Non-Stage-1 stopped_by_user (no source_type: provenance, e.g. stop_paused_run / sync cancel)
+    #    must continue using the standard lifecycle narrative branch.
+    downstream_stop = AuditRecord(
+        record_id="aud-ds-stop",
+        run_id="run-ds-stop",
+        terminal_outcome="stopped_by_user",
+        vault_id="vault-123",
+    )
+    ds_narr = generate_lifecycle_narrative(downstream_stop, language="en")
+    assert "Continuous Lifecycle Narrative Audit" in ds_narr
+    assert "Stage 1 Input Audit Narrative" not in ds_narr
+
+    # 4. Stage-1 stopped_by_user WITH source_type: provenance uses Stage-1 branch
+    stage1_stop = AuditRecord(
+        record_id="aud-s1-stop",
+        run_id="run-s1-stop",
+        terminal_outcome="stopped_by_user",
+        validation_result="stopped_by_user",
+        stop_reason="run cancelled by user request",
+        query_source="chat_input:inp-abc123",
+        provenance=("source_type:chat_input", "input_id:inp-abc123"),
+    )
+    s1_stop_narr = generate_lifecycle_narrative(stage1_stop, language="en")
+    assert "Stage 1 Input Audit Narrative" in s1_stop_narr
+    assert "STOPPED" in s1_stop_narr

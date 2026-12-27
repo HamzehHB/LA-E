@@ -362,10 +362,10 @@ def _is_ambiguous_single_token(text: str) -> bool:
 
 
 def _contains_disallowed_control_chars(text: str) -> bool:
-    """Check for null bytes or raw non-whitespace ASCII control characters."""
+    """Check for null bytes, ASCII DEL (0x7F), or raw non-whitespace ASCII control characters."""
     for ch in text:
         code = ord(ch)
-        if code == 0:
+        if code == 0 or code == 127:
             return True
         if code < 32 and ch not in ("\t", "\n", "\r"):
             return True
@@ -888,15 +888,22 @@ def record_input_failure_audit(
     operating_mode: str = "examples",
     input_text: object = None,
     resumed_from_run_id: str = "",
+    audit_language: str = "en",
 ):
     """Persist an audit record for an unaccepted Input stage evaluation (REJECTED, NEEDS_CLARIFICATION, STOPPED).
 
     Uses AuditWriter to append to the 'failed' partition.
     Strictly preserves privacy: NEVER persists raw private input text into the audit log.
     """
+    from dataclasses import replace
+    from src.living_authenticity.knowledge.governance.audit.narrative import (
+        generate_lifecycle_narrative,
+    )
     from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+    from src.living_authenticity.localization.config import normalize_language
     from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
 
+    lang = normalize_language(audit_language)
     safe_source = _sanitize_source_type(validation_result.source_type)
     input_hash = validation_result.content_hash
     if not input_hash and isinstance(input_text, str) and input_text:
@@ -932,7 +939,8 @@ def record_input_failure_audit(
         terminal_outcome = "input_validation_failed"
 
     reason_str = sanitize_diagnostic_text(validation_result.reason or "input validation rejected")
-    record = AuditRecord(
+    safe_error_code = sanitize_diagnostic_text(validation_result.error_code or "")
+    base_record = AuditRecord(
         record_id="aud-" + uuid.uuid4().hex[:12],
         run_id=run_id,
         operating_mode=operating_mode,
@@ -943,7 +951,7 @@ def record_input_failure_audit(
         query_position=0,
         proposal_action="",
         terminal_outcome=terminal_outcome,
-        validation_result=reason_str,
+        validation_result=safe_error_code or terminal_outcome,
         stop_reason=reason_str,
         timestamp=local_now_iso(),
         audit_phase="terminal",
@@ -952,8 +960,11 @@ def record_input_failure_audit(
         execution_executed=False,
         errors=(reason_str,),
         provenance=provenance,
+        narrative_language=lang,
         resumed_from_run_id=resumed_from_run_id,
     )
+    narrative_text = generate_lifecycle_narrative(base_record, language=lang)
+    record = replace(base_record, narrative=narrative_text)
     if audit_writer is not None:
         return audit_writer.append(record)
     return None

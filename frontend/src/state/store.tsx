@@ -1314,11 +1314,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!sIsFixture && (!runId || runId !== s.run.run_id)) {
           return s;
         }
+        const restoreDraft =
+          outcome === "NEEDS_CLARIFICATION" &&
+          !s.composerText &&
+          Boolean(s.lastSubmittedText);
         return {
           ...s,
           inputOutcome: outcome,
           inputErrorCode: event.error_code ?? null,
           inputRecoveryOptions: event.recovery_options ?? ["fix_input", "stop"],
+          ...(restoreDraft
+            ? { composerOpen: true, composerText: s.lastSubmittedText }
+            : {}),
           run: {
             ...s.run,
             run_id: runId || s.run.run_id,

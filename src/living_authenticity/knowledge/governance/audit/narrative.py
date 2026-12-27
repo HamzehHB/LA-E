@@ -71,12 +71,153 @@ def _isolate_outside_backticks(text: str) -> str:
     )
 
 
+_STAGE1_INPUT_TERMINAL_OUTCOMES = frozenset({
+    "input_clarification_required",
+    "input_validation_failed",
+    "stopped_by_user",
+})
+
+_DOWNSTREAM_STRING_FIELDS = (
+    "query_unit_id",
+    "proposal_action",
+    "proposal_hash",
+    "retrieval_strategy",
+    "retrieval_note",
+    "vault_id",
+    "artifact_path",
+    "artifact_reference",
+    "resumed_from_record_id",
+)
+
+_DOWNSTREAM_BOOL_FIELDS = (
+    "approval_approved",
+    "revalidation_performed",
+    "revalidation_valid",
+    "execution_attempted",
+    "execution_executed",
+)
+
+
+def _is_stage1_input_audit(record: Any) -> bool:
+    """Return True iff record unambiguously represents a Stage 1 input outcome."""
+    term_outcome = _safe_str(getattr(record, "terminal_outcome", ""))
+    if term_outcome not in _STAGE1_INPUT_TERMINAL_OUTCOMES:
+        return False
+    for field_name in _DOWNSTREAM_STRING_FIELDS:
+        if _safe_str(getattr(record, field_name, "")):
+            return False
+    if getattr(record, "retrieval_candidates", ()) or ():
+        return False
+    for field_name in _DOWNSTREAM_BOOL_FIELDS:
+        if bool(getattr(record, field_name, False)):
+            return False
+    if term_outcome == "stopped_by_user":
+        prov = getattr(record, "provenance", ()) or ()
+        if not any(isinstance(item, str) and item.startswith("source_type:") for item in prov):
+            return False
+    return True
+
+
+def _generate_stage1_input_narrative(record: Any, lang: str) -> str:
+    """Generate a truthful Stage-1-only audit narrative without downstream lifecycle claims."""
+    rec_id = _safe_str(getattr(record, "record_id", ""))
+    run_id = _safe_str(getattr(record, "run_id", ""))
+    timestamp = _safe_str(getattr(record, "timestamp", ""))
+    operating_mode = _safe_str(getattr(record, "operating_mode", ""))
+    source = _safe_str(getattr(record, "query_source", ""))
+    input_hash = _safe_str(getattr(record, "input_hash", ""))
+    term_outcome = _safe_str(getattr(record, "terminal_outcome", ""))
+    error_code = _safe_str(getattr(record, "validation_result", ""))
+    reason = _safe_str(getattr(record, "stop_reason", ""))
+    prov = getattr(record, "provenance", ()) or ()
+    input_id = ""
+    for item in prov:
+        if isinstance(item, str) and item.startswith("input_id:"):
+            candidate = item.split(":", 1)[1].strip()
+            if candidate:
+                input_id = candidate
+                break
+
+    if lang == "fa":
+        outcome_label_map_fa = {
+            "input_clarification_required": "نیاز به شفاف‌سازی",
+            "input_validation_failed": "رد شده",
+            "stopped_by_user": "متوقف‌شده توسط کاربر",
+        }
+        outcome_label = outcome_label_map_fa.get(term_outcome, term_outcome)
+        fa_rec_label = wrap_ltr(rec_id) if rec_id else "نامشخص"
+        header_meta = f"- **شناسه اجرا**: `{run_id}` | **زمان ثبت**: `{timestamp}`"
+        if operating_mode:
+            header_meta += f" | **حالت اجرا**: `{operating_mode}`"
+        lines = [
+            f"### گزارش حسابرسی مرحله ۱ ورودی (شناسه: {fa_rec_label})",
+            header_meta,
+            "",
+            "#### ۱. مرحله ۱: مرز ارزیابی ورودی",
+            f"- منبع ورودی: `{source or 'نامشخص'}`",
+        ]
+        if input_id:
+            lines.append(f"- شناسه ورودی: `{input_id}`")
+        if input_hash:
+            lines.append(f"- چکیده امنیتی ورودی ({wrap_ltr('SHA-256')}): `{input_hash}`")
+        lines.append(f"- نتیجه ارزیابی: {outcome_label} (`{term_outcome}`)")
+        if error_code:
+            lines.append(f"- کد خطا: `{error_code}`")
+        if reason:
+            lines.append(f"- دلیل ثبت‌شده: {_isolate_outside_backticks(reason)}")
+        lines.extend([
+            "",
+            "#### ۲. مرز مراحل بعدی",
+            "- پردازش در مرحله ۱ (ورودی) متوقف شد؛ مرحله ۲ (استخراج و پاکسازی) و مراحل بعدی اجرا نشدند.",
+            "",
+            f"#### ۳. سرانجام نهایی: `{term_outcome}`",
+        ])
+        return "\n".join(lines)
+
+    outcome_label_map_en = {
+        "input_clarification_required": "NEEDS_CLARIFICATION",
+        "input_validation_failed": "REJECTED",
+        "stopped_by_user": "STOPPED",
+    }
+    outcome_label = outcome_label_map_en.get(term_outcome, term_outcome)
+    header_meta = f"- **Run ID**: `{run_id}` | **Timestamp**: `{timestamp}`"
+    if operating_mode:
+        header_meta += f" | **Operating Mode**: `{operating_mode}`"
+    lines = [
+        f"### Stage 1 Input Audit Narrative (Record: {rec_id or 'unbound'})",
+        header_meta,
+        "",
+        "#### 1. Stage 1: Input Boundary",
+        f"- Source Origin: `{source or 'unknown'}`",
+    ]
+    if input_id:
+        lines.append(f"- Input ID: `{input_id}`")
+    if input_hash:
+        lines.append(f"- Input Hash (SHA-256): `{input_hash}`")
+    lines.append(f"- Outcome: {outcome_label} (`{term_outcome}`)")
+    if error_code:
+        lines.append(f"- Error Code: `{error_code}`")
+    if reason:
+        lines.append(f"- Reason: {reason}")
+    lines.extend([
+        "",
+        "#### 2. Downstream Boundary",
+        "- Processing halted at Stage 1 (INPUT); Stage 2 (INGESTION) and downstream stages were not executed.",
+        "",
+        f"#### 3. Terminal Outcome: `{term_outcome}`",
+    ])
+    return "\n".join(lines)
+
+
 def generate_lifecycle_narrative(
     record: Any,
     language: str = "en",
 ) -> str:
     """Generate a multi-stage explanatory narrative for an AuditRecord in English or Persian."""
     lang = normalize_language(language)
+
+    if _is_stage1_input_audit(record):
+        return _generate_stage1_input_narrative(record, lang)
 
     rec_id = _safe_str(getattr(record, "record_id", ""))
     run_id = _safe_str(getattr(record, "run_id", ""))

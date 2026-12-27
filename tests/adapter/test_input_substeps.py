@@ -614,3 +614,58 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
         assert len(failed_lines_after) == len(failed_lines_before)
     finally:
         server.shutdown()
+
+
+def test_needs_clarification_emits_truthful_sse_messages_and_consistent_report(tmp_path):
+    """NEEDS_CLARIFICATION emits truthful clarification messages distinct from REJECTED."""
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    clar_run_id = "run-truthful-clar"
+    launcher._run_thread(
+        run_id=clar_run_id,
+        input_text="Too brief research note.",
+        mode_value="examples",
+        audit_language="fa",
+    )
+    events_clar = [e for e in launcher.events.since(0) if e.get("run_id") == clar_run_id]
+    stopped_clar = [e for e in events_clar if e.get("kind") == "stopped"]
+    rejected_clar = [e for e in events_clar if e.get("kind") == "run_rejected"]
+    assert len(stopped_clar) == 1
+    assert len(rejected_clar) == 1
+    assert stopped_clar[0]["outcome"] == "NEEDS_CLARIFICATION"
+    assert rejected_clar[0]["outcome"] == "NEEDS_CLARIFICATION"
+    assert "input requires clarification:" in stopped_clar[0]["message"]
+    assert "input requires clarification:" in rejected_clar[0]["message"]
+    assert "input rejected:" not in rejected_clar[0]["message"]
+    assert "input validation failed:" not in stopped_clar[0]["message"]
+
+    report_clar = launcher.run_status(clar_run_id)
+    assert report_clar["outcome"] == "NEEDS_CLARIFICATION"
+    assert report_clar["terminal_outcome"] == "input_clarification_required"
+    assert report_clar["recovery_options"] == rejected_clar[0]["recovery_options"]
+    assert not any(e.get("stage") == "ingestion" for e in events_clar)
+    assert launcher._paused_run is None
+
+    # Verify REJECTED still emits truthful rejection wording
+    rej_run_id = "run-truthful-rej"
+    launcher._run_thread(
+        run_id=rej_run_id,
+        input_text="???!...---",
+        mode_value="examples",
+        audit_language="en",
+    )
+    events_rej = [e for e in launcher.events.since(0) if e.get("run_id") == rej_run_id]
+    rejected_rej = [e for e in events_rej if e.get("kind") == "run_rejected"]
+    assert len(rejected_rej) == 1
+    assert rejected_rej[0]["outcome"] == "REJECTED"
+    assert "input rejected:" in rejected_rej[0]["message"]
+    assert launcher.run_status(rej_run_id)["recovery_options"] == rejected_rej[0]["recovery_options"]
+
+    # Verify 5 canonical operation keys remain strictly intact
+    ops_seen = [e.get("operation") for e in events_clar if e.get("phase") == "started" and e.get("stage") == "input"]
+    assert ops_seen == ["source_selection", "encoding_boundary", "provenance_id", "letter_count_check"]
