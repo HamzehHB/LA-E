@@ -45,6 +45,12 @@ export interface HealthResponse {
   instance_id: string;
 }
 
+/** @category transport — supported Stage 1 input sources */
+export const SUPPORTED_INPUT_SOURCES = ["chat_input"] as const;
+
+/** @category transport */
+export type InputSourceType = (typeof SUPPORTED_INPUT_SOURCES)[number];
+
 /** @category transport — POST /api/run */
 export interface RunRequest {
   input_text: string;
@@ -54,7 +60,7 @@ export interface RunRequest {
   app_language: "en" | "fa";
   staging_language: "en" | "fa";
   audit_language: "en" | "fa";
-  source_type?: string;
+  source_type?: InputSourceType;
   input_id?: string;
   resumed_from_run_id?: string;
 }
@@ -66,7 +72,7 @@ export interface RunResponse {
   reason: string;
   /** Effective retrieval actually used for this run. */
   retrieval_mode?: "lexical" | "semantic" | "hybrid";
-  source_type?: string;
+  source_type?: InputSourceType;
   input_id?: string;
   resumed_from_run_id?: string;
 }
@@ -394,6 +400,7 @@ export interface RunEvent {
   outcome?: "ACCEPTED" | "REJECTED" | "NEEDS_CLARIFICATION" | "STOPPED" | "ERROR";
   error_code?: string;
   recovery_options?: string[];
+  source_type?: string;
   input_id?: string;
   resumed_from_run_id?: string;
   input_hash?: string;

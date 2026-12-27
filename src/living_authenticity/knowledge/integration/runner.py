@@ -171,6 +171,107 @@ def _persist_audits(audit_writer, audits, audit_receipts, staging_root=None) -> 
     return all_ok
 
 
+def _is_valid_knowledge_unit_id(value: object) -> bool:
+    """Return True iff value satisfies the repository KnowledgeUnit ``ku-...`` ID convention.
+
+    Matches ``base_extractor.make_unit_id`` (``ku-<12 hex>``), ``core_validator``
+    (``ku-core-<8 hex>``), and existing ``ku-...`` unit identifiers while rejecting
+    non-strings, leading/trailing/embedded whitespace, bare ``"ku-"``, colons,
+    control characters, ``inp-...`` input IDs, and arbitrary strings.
+    """
+    if not isinstance(value, str):
+        return False
+    if value != value.strip():
+        return False
+    if not value.startswith("ku-") or len(value) <= 3:
+        return False
+    if ":" in value:
+        return False
+    for ch in value:
+        if ch.isspace():
+            return False
+        code = ord(ch)
+        if code < 32 or code == 127:
+            return False
+    return True
+
+
+def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
+    """Extract strict, authoritative provenance from an in-memory ingestion result.
+
+    Uses ONLY explicit provenance fields on ``ingestion.metadata`` and actual
+    ``KnowledgeUnit`` attributes. NEVER infers source identity from ``file_path``,
+    ``source``, ``file_name``, ``extension``, ``reader``, or ``first_unit.source``.
+    """
+    from src.living_authenticity.knowledge.input.processor import (
+        is_supported_source_type,
+        is_valid_input_id,
+    )
+
+    base_ing = getattr(ingestion, "ingestion", None)
+    meta = getattr(ingestion, "metadata", None)
+    if not isinstance(meta, dict) and base_ing is not None:
+        meta = getattr(base_ing, "metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+
+    kus = getattr(ingestion, "knowledge_units", None)
+    if not kus and base_ing is not None:
+        kus = getattr(base_ing, "knowledge_units", None)
+    first_unit = kus[0] if isinstance(kus, (list, tuple)) and kus else None
+
+    raw_source_type = meta.get("source_type")
+    source_type = raw_source_type if is_supported_source_type(raw_source_type) else ""
+
+    raw_input_id = meta.get("input_id")
+    if is_valid_input_id(raw_input_id):
+        input_id = raw_input_id
+    else:
+        unit_input_id = getattr(first_unit, "input_id", None) if first_unit is not None else None
+        input_id = unit_input_id if is_valid_input_id(unit_input_id) else ""
+
+    raw_input_hash = meta.get("input_hash")
+    if isinstance(raw_input_hash, str) and raw_input_hash:
+        input_hash = raw_input_hash
+    else:
+        unit_input_hash = getattr(first_unit, "input_hash", "") if first_unit is not None else ""
+        input_hash = unit_input_hash if isinstance(unit_input_hash, str) and unit_input_hash else ""
+
+    raw_hash_source = meta.get("input_hash_source")
+    input_hash_source = (
+        "input_provenance"
+        if raw_hash_source == "input_provenance" and input_hash
+        else ""
+    )
+
+    raw_ku_id = getattr(first_unit, "id", "") if first_unit is not None else ""
+    query_unit_id = raw_ku_id if _is_valid_knowledge_unit_id(raw_ku_id) else ""
+
+    if source_type and input_id:
+        query_source = f"{source_type}:{input_id}"
+    elif source_type:
+        query_source = source_type
+    else:
+        query_source = "<text-input>"
+
+    prov_items: list[str] = []
+    if query_unit_id and source_type:
+        prov_items.append(f"query:{query_unit_id}@{source_type}")
+    if source_type:
+        prov_items.append(f"source_type:{source_type}")
+    if input_id:
+        prov_items.append(f"input_id:{input_id}")
+
+    return {
+        "source_type": source_type,
+        "input_id": input_id,
+        "input_hash": input_hash,
+        "input_hash_source": input_hash_source,
+        "query_source": query_source,
+        "query_unit_id": query_unit_id,
+        "provenance": tuple(prov_items),
+    }
+
+
 def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
              runner, pinned, guarded, schema_version, approval_reader,
              entries, audits, authorized, synthesis, details,
@@ -290,6 +391,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             )
             import uuid as _uuid
             rec_id = f"aud-{_uuid.uuid4().hex[:12]}"
+            ing_prov = _extract_ingestion_provenance(ingestion)
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
                 exc, stage=err_stage, category=cls_outcome
             )
@@ -298,11 +400,15 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 audits.append(AuditRecord(
                     record_id=rec_id,
                     run_id=run_id,
-                    query_source="<text-input>",
+                    input_hash=ing_prov["input_hash"],
+                    input_hash_source=ing_prov["input_hash_source"],
+                    query_unit_id=ing_prov["query_unit_id"],
+                    query_source=ing_prov["query_source"],
                     terminal_outcome="validation_failed",
                     validation_result="malformed_structure",
                     stop_reason=safe_stop_reason,
                     errors=safe_errors,
+                    provenance=ing_prov["provenance"],
                     operating_mode=operating_mode,
                     resumed_from_run_id=resumed_from_run_id,
                     resumed_from_record_id=resumed_from_record_id,
@@ -313,11 +419,15 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 audits.append(AuditRecord(
                     record_id=rec_id,
                     run_id=run_id,
-                    query_source="<text-input>",
+                    input_hash=ing_prov["input_hash"],
+                    input_hash_source=ing_prov["input_hash_source"],
+                    query_unit_id=ing_prov["query_unit_id"],
+                    query_source=ing_prov["query_source"],
                     terminal_outcome="infrastructure_error",
                     validation_result="analysis_failed",
                     stop_reason=safe_stop_reason,
                     errors=safe_errors,
+                    provenance=ing_prov["provenance"],
                     operating_mode=operating_mode,
                     resumed_from_run_id=resumed_from_run_id,
                     resumed_from_record_id=resumed_from_record_id,
@@ -330,6 +440,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             _emit("stopped", "cancellation", "run cancelled during analysis")
             raw_kus = getattr(getattr(ingestion, "ingestion", None), "knowledge_units", None) or getattr(ingestion, "knowledge_units", None)
             if raw_kus or not audits:
+                import dataclasses as _dataclasses
                 from src.living_authenticity.knowledge.governance.audit.outcome import build_audit_record
                 from src.living_authenticity.knowledge.governance.approval.outcome import (
                     ApprovalOutcome,
@@ -337,15 +448,27 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 )
                 import uuid as _uuid
                 record_id = f"aud-{_uuid.uuid4().hex[:12]}"
+                cancel_query_source = str(child)
+                cancel_query_unit_id = ""
+                cancel_input_hash = ""
+                cancel_input_hash_source = ""
+                cancel_provenance: tuple = ()
+                if ingestion is not None and (not str(child) or str(child) == "<text-input>"):
+                    ing_prov = _extract_ingestion_provenance(ingestion)
+                    cancel_query_source = ing_prov["query_source"]
+                    cancel_query_unit_id = ing_prov["query_unit_id"]
+                    cancel_input_hash = ing_prov["input_hash"]
+                    cancel_input_hash_source = ing_prov["input_hash_source"]
+                    cancel_provenance = ing_prov["provenance"]
                 req = ApprovalRequest(
-                    query_unit_id="",
-                    query_source=str(child),
+                    query_unit_id=cancel_query_unit_id,
+                    query_source=cancel_query_source,
                     query_position=0,
                     proposal_action="NONE",
                     title="Cancelled during analysis",
                 )
                 out = ApprovalOutcome(
-                    query_unit_id="",
+                    query_unit_id=cancel_query_unit_id,
                     proposal_hash="",
                     approved=False,
                     reason="run cancelled during analysis",
@@ -353,13 +476,18 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 trace = {
                     "run_id": run_id,
                     "record_id": record_id,
+                    "input_hash": cancel_input_hash,
+                    "input_hash_source": cancel_input_hash_source,
                     "outcome": "cancelled",
                     "validation_result": "cancelled",
                     "stop_reason": "run cancelled during analysis",
                     "operating_mode": operating_mode,
                     "human_review_state": "cancelled",
                 }
-                audits.append(build_audit_record(req, out, None, None, None, trace=trace))
+                cancel_rec = build_audit_record(req, out, None, None, None, trace=trace)
+                if cancel_provenance:
+                    cancel_rec = _dataclasses.replace(cancel_rec, provenance=cancel_provenance)
+                audits.append(cancel_rec)
                 if not any(getattr(u, "outcome", "") == "cancelled" for u in entries):
                     from src.living_authenticity.knowledge.integration.outcome import IntegrationUnitEntry
                     entries.append(IntegrationUnitEntry(

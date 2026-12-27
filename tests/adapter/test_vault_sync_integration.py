@@ -12,6 +12,7 @@ Verifies:
 import http.client
 import json
 from pathlib import Path
+from typing import Any
 import pytest
 
 from src.living_authenticity.adapter import Launcher, LauncherServer
@@ -24,6 +25,30 @@ from src.living_authenticity.knowledge.vault.identity import (
 )
 
 TOKEN_HEADER = "X-LAE-Token"
+
+
+def _make_test_input_provenance(
+    text: str,
+    *,
+    operating_mode: str = "personal_vault",
+    run_id: str = "",
+):
+    import hashlib
+    from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+    encoded = text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return InputProvenance(
+        input_id=f"inp-{digest[:12]}",
+        input_hash=digest,
+        source_type="chat_input",
+        resolved_type="text",
+        byte_length=len(encoded),
+        char_length=len(text),
+        timestamp="2026-12-27T00:00:00Z",
+        operating_mode=operating_mode,
+        run_id=run_id,
+    )
 
 
 class DummyEmbedder:
@@ -190,6 +215,11 @@ def test_semantic_retrieval_fails_closed_when_vault_index_empty(tmp_path: Path):
             input_text="Synthetic long enough input text for testing semantic retrieval behavior.",
             mode_value="personal_vault",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Synthetic long enough input text for testing semantic retrieval behavior.",
+                operating_mode="personal_vault",
+                run_id="run-sem-unindexed",
+            ),
         )
     assert exc_info.value.kind == "validation_error"
     assert "holds 0 vectors" in str(exc_info.value).lower() or "synchronize the vault first" in str(exc_info.value).lower()
@@ -232,6 +262,11 @@ def test_semantic_retrieval_with_authorized_vault_records_audit(tmp_path: Path):
         input_text="Synthetic long enough input text for testing semantic retrieval behavior.",
         mode_value="personal_vault",
         retrieval_mode="semantic",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic long enough input text for testing semantic retrieval behavior.",
+            operating_mode="personal_vault",
+            run_id="run-sem-authorized",
+        ),
     )
     assert proposal is not None
 
@@ -416,6 +451,11 @@ def test_unchanged_vault_does_not_trigger_unnecessary_approval_or_writes(tmp_pat
         input_text="Synthetic input text for testing unchanged vault retrieval behavior.",
         mode_value="personal_vault",
         retrieval_mode="semantic",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic input text for testing unchanged vault retrieval behavior.",
+            operating_mode="personal_vault",
+            run_id="run-unchanged-vault",
+        ),
     )
 
     # Verify no pending sync approval was created
@@ -659,6 +699,11 @@ def test_i2_post_restart_read_only_snapshot_and_fail_closed_states(tmp_path: Pat
         input_text="Synthetic input text with enough letters for post-restart read-only retrieval check.",
         mode_value="personal_vault",
         retrieval_mode="semantic",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic input text with enough letters for post-restart read-only retrieval check.",
+            operating_mode="personal_vault",
+            run_id="run-post-restart-ok",
+        ),
     )
     assert report is not None
     run_info = l2._vault_sync_run_info["run-post-restart-ok"]
@@ -675,6 +720,11 @@ def test_i2_post_restart_read_only_snapshot_and_fail_closed_states(tmp_path: Pat
             input_text="Synthetic input text with enough letters for post-restart drift rejection.",
             mode_value="personal_vault",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Synthetic input text with enough letters for post-restart drift rejection.",
+                operating_mode="personal_vault",
+                run_id="run-post-restart-drift",
+            ),
         )
     assert exc_drift.value.error_code == "snapshot_drift_detected"
 
@@ -700,6 +750,11 @@ def test_i2_post_restart_read_only_snapshot_and_fail_closed_states(tmp_path: Pat
             input_text="Synthetic input text with enough letters for core hash mismatch check.",
             mode_value="personal_vault",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Synthetic input text with enough letters for core hash mismatch check.",
+                operating_mode="personal_vault",
+                run_id="run-post-restart-core-hash",
+            ),
         )
     assert exc_core.value.error_code == "core_hash_mismatch"
 
@@ -2046,6 +2101,11 @@ def test_snapshot_fallback_persists_snapshot_metadata_and_isolates_live_vault_co
         input_text="Synthetic input text with enough letters for fresh semantic snapshot metadata verification.",
         mode_value="personal_vault",
         retrieval_mode="semantic",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic input text with enough letters for fresh semantic snapshot metadata verification.",
+            operating_mode="personal_vault",
+            run_id="run-fresh-sem",
+        ),
     )
     assert recorded_synths[-1].last_vault_context is not None
     assert len(recorded_synths[-1].last_vault_context) >= 1
@@ -2110,11 +2170,17 @@ def test_snapshot_fallback_persists_snapshot_metadata_and_isolates_live_vault_co
         input_text="Synthetic input text with enough letters for lexical Vault mode vault_context check.",
         mode_value="personal_vault",
         retrieval_mode="lexical",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic input text with enough letters for lexical Vault mode vault_context check.",
+            operating_mode="personal_vault",
+            run_id="run-lex-vault",
+        ),
     )
-    assert recorded_synths[-1].last_vault_context is not None
+    lex_vault_context: Any = recorded_synths[-1].last_vault_context
+    assert lex_vault_context is not None
     assert any(
         "unindexed_live_note.md" in str(item.get("source", ""))
-        for item in recorded_synths[-1].last_vault_context
+        for item in lex_vault_context
     )
     lex_records = [
         json.loads(line)

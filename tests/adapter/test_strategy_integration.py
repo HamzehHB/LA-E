@@ -20,6 +20,30 @@ from src.living_authenticity.database.schema import VECTOR_DIMENSION
 from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
 
 
+def _make_test_input_provenance(
+    text: str,
+    *,
+    operating_mode: str = "examples",
+    run_id: str = "",
+):
+    import hashlib
+    from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+    encoded = text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return InputProvenance(
+        input_id=f"inp-{digest[:12]}",
+        input_hash=digest,
+        source_type="chat_input",
+        resolved_type="text",
+        byte_length=len(encoded),
+        char_length=len(text),
+        timestamp="2026-12-27T00:00:00Z",
+        operating_mode=operating_mode,
+        run_id=run_id,
+    )
+
+
 class StubEmbedder:
     """Stub embedder matching LanceDB expected dimension."""
 
@@ -85,6 +109,11 @@ def test_semantic_retrieval_without_vector_db_fails_closed(tmp_path):
             input_text="Synthetic text that meets the length threshold for analytical processing.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Synthetic text that meets the length threshold for analytical processing.",
+                operating_mode="examples",
+                run_id="run-sem-nodb",
+            ),
         )
     assert exc_info.value.kind == "validation_error"
     assert "no vector database selected" in str(exc_info.value)
@@ -133,6 +162,11 @@ def test_semantic_retrieval_with_vector_store_and_temporary_cache(tmp_path):
             input_text="A completely fresh input exploring quiet observation in everyday moments.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "A completely fresh input exploring quiet observation in everyday moments.",
+                operating_mode="examples",
+                run_id="run-sem-success-01",
+            ),
         )
     finally:
         _vector.build_vector_components = real_build
@@ -195,6 +229,11 @@ def test_lexical_retrieval_generates_zero_embeddings(tmp_path):
         input_text="A completely fresh input exploring quiet observation in everyday moments.",
         mode_value="examples",
         retrieval_mode="lexical",
+        input_provenance=_make_test_input_provenance(
+            "A completely fresh input exploring quiet observation in everyday moments.",
+            operating_mode="examples",
+            run_id="run-lex-success-01",
+        ),
     )
     assert report.accepted is True
 
@@ -246,6 +285,11 @@ def test_cancellation_during_semantic_run_guarantees_cache_cleanup(tmp_path):
             input_text="A completely fresh input exploring quiet observation in everyday moments.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "A completely fresh input exploring quiet observation in everyday moments.",
+                operating_mode="examples",
+                run_id="run-sem-cancel",
+            ),
         )
     finally:
         _vector.build_vector_components = real_build
@@ -309,6 +353,11 @@ def test_cleanup_failure_emits_warning_event(tmp_path):
             input_text="A completely fresh input exploring quiet observation in everyday moments.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "A completely fresh input exploring quiet observation in everyday moments.",
+                operating_mode="examples",
+                run_id="run-cleanup-fail",
+            ),
         )
     finally:
         _vector.build_vector_components = real_build
@@ -370,6 +419,11 @@ def test_cache_cleanup_on_exception_and_safestop(tmp_path):
                 input_text="A completely fresh input exploring quiet observation in everyday moments.",
                 mode_value="examples",
                 retrieval_mode="semantic",
+                input_provenance=_make_test_input_provenance(
+                    "A completely fresh input exploring quiet observation in everyday moments.",
+                    operating_mode="examples",
+                    run_id="run-exc-test",
+                ),
             )
         assert len(captured_caches) == 1
         assert captured_caches[0].cleaned_up is True
@@ -381,6 +435,11 @@ def test_cache_cleanup_on_exception_and_safestop(tmp_path):
             input_text="A completely fresh input exploring quiet observation in everyday moments.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "A completely fresh input exploring quiet observation in everyday moments.",
+                operating_mode="examples",
+                run_id="run-safestop-test",
+            ),
         )
         assert len(captured_caches) == 2
         assert captured_caches[1].cleaned_up is True
@@ -410,6 +469,11 @@ def test_retrieval_method_validation_telemetry(tmp_path):
         input_text="A valid input text exploring quiet observation in everyday moments.",
         mode_value="examples",
         retrieval_mode="lexical",
+        input_provenance=_make_test_input_provenance(
+            "A valid input text exploring quiet observation in everyday moments.",
+            operating_mode="examples",
+            run_id="run-val-lex",
+        ),
     )
     events = launcher.events.since(0)
     val_events = [e for e in events if e.get("operation") == "retrieval_method_validation" and e.get("run_id") == "run-val-lex"]
@@ -425,6 +489,11 @@ def test_retrieval_method_validation_telemetry(tmp_path):
             input_text="A valid input text exploring quiet observation in everyday moments.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "A valid input text exploring quiet observation in everyday moments.",
+                operating_mode="examples",
+                run_id="run-val-sem-fail",
+            ),
         )
     assert exc_info.value.kind == "validation_error"
     events = launcher.events.since(0)
@@ -497,6 +566,11 @@ def test_examples_semantic_isolation_from_vault_index_and_picker_mode_validation
             input_text="Substantive synthetic input for examples semantic isolation testing across modes.",
             mode_value="examples",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Substantive synthetic input for examples semantic isolation testing across modes.",
+                operating_mode="examples",
+                run_id="run-ex-sem-isolated",
+            ),
         )
     finally:
         _vector.build_vector_components = real_build

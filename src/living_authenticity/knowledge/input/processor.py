@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import re
+from typing import TypeGuard
 import unicodedata
 import uuid
 
@@ -24,10 +25,121 @@ from src.living_authenticity.knowledge.modes import OPERATING_MODES
 
 ACCEPTED_SOURCE_TYPES = frozenset({"chat_input"})
 MAX_TEXT_BYTES = 1_000_000
+MAX_INPUT_ID_LENGTH = 64
+MAX_SOURCE_TYPE_LENGTH = 64
 DEFAULT_MIN_LETTERS = 50
+_INTERNAL_INPUT_ID_SENTINELS = frozenset({
+    "inp-invalid",
+    "inp-cancelled",
+    "inp-empty",
+    "inp-encoding-err",
+    "inp-control-err",
+    "inp-oversized",
+})
 # U+0640 ARABIC TATWEEL is a visual elongation glyph, not an authentic letter.
 # Other Unicode Lm modifier letters (across Latin, CJK, phonetic scripts, etc.) remain counted.
 EXCLUDED_LETTER_CODEPOINTS = frozenset({"\u0640"})
+
+
+def is_supported_source_type(value: object) -> TypeGuard[str]:
+    """Return True iff value is an explicitly supported Stage 1 input source."""
+    return isinstance(value, str) and value in ACCEPTED_SOURCE_TYPES
+
+
+def is_valid_input_id(value: object) -> TypeGuard[str]:
+    """Return True iff value satisfies the Stage 1 input_id contract (Option A).
+
+    Preserves the caller-supplied ``inp-`` prefix convention while rejecting:
+    non-strings, leading/trailing/embedded whitespace, missing ``inp-`` prefix,
+    bare ``"inp-"``, values longer than MAX_INPUT_ID_LENGTH (64), internal error
+    sentinels, colon delimiters, and ASCII control characters.
+    """
+    if not isinstance(value, str):
+        return False
+    if value != value.strip():
+        return False
+    if not value.startswith("inp-") or len(value) <= 4:
+        return False
+    if len(value) > MAX_INPUT_ID_LENGTH:
+        return False
+    if value in _INTERNAL_INPUT_ID_SENTINELS:
+        return False
+    if ":" in value:
+        return False
+    for ch in value:
+        if ch.isspace():
+            return False
+        code = ord(ch)
+        if code < 32 or code == 127:
+            return False
+    return True
+
+
+def _sanitize_source_type(value: object, max_length: int = MAX_SOURCE_TYPE_LENGTH) -> str:
+    """Sanitize and length-bound an untrusted source_type value for logs, events, and audits."""
+    from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        return f"invalid_type_{type(value).__name__}"[:max_length]
+    cleaned = sanitize_diagnostic_text(value).strip()
+    if not cleaned:
+        return "empty"
+    cleaned = re.sub(r"[:\s]+", "_", cleaned)
+    cleaned = cleaned[:max_length]
+    return cleaned or "empty"
+
+
+def build_unsupported_source_result(
+    source_type: object,
+    operating_mode: object = "personal_vault",
+    input_text: object = None,
+    input_id: object = None,
+    run_id: str = "",
+    max_bytes: int = MAX_TEXT_BYTES,
+) -> "InputEvaluationResult":
+    """Construct a fail-closed InputEvaluationResult for an unsupported source_type.
+
+    Never fabricates ``"inp-invalid"``, never leaks raw input text, and only hashes
+    bounded UTF-8 text when within ``max_bytes``.
+    """
+    safe_source = _sanitize_source_type(source_type)
+    content_hash = ""
+    if isinstance(input_text, str) and input_text:
+        try:
+            encoded = input_text.encode("utf-8")
+            if len(encoded) <= max_bytes:
+                content_hash = hashlib.sha256(encoded).hexdigest()
+        except UnicodeEncodeError:
+            content_hash = ""
+
+    cleaned_id = input_id.strip() if isinstance(input_id, str) else ""
+    if cleaned_id and is_valid_input_id(cleaned_id):
+        resolved_input_id = cleaned_id
+    elif content_hash:
+        resolved_input_id = f"inp-{content_hash[:12]}"
+    else:
+        resolved_input_id = ""
+
+    reason = f"unsupported source_type '{safe_source}': only 'chat_input' is currently accepted"
+    return InputEvaluationResult(
+        outcome=InputOutcome.REJECTED,
+        valid=False,
+        can_proceed=False,
+        input_id=resolved_input_id,
+        run_id=run_id,
+        source_type=safe_source,
+        operating_mode=str(operating_mode),
+        validation_status="invalid",
+        classification_category="structural_invalidity",
+        reason=reason,
+        error_code="unsupported_source_type",
+        message_key="input.error.unsupported_source",
+        recovery_options=(),
+        suggested_action="",
+        content_hash=content_hash,
+    )
 
 
 def count_letters(text: str) -> int:
@@ -233,29 +345,22 @@ def process_input(
 
     _emit("source_selection", "started", "selecting input source and validating operating mode")
 
-    if not isinstance(source_type, str) or source_type not in ACCEPTED_SOURCE_TYPES:
+    if not is_supported_source_type(source_type):
+        rej = build_unsupported_source_result(
+            source_type=source_type,
+            operating_mode=source_mode,
+            input_text=input_text,
+            input_id=input_id,
+            run_id=run_id,
+            max_bytes=max_bytes,
+        )
         _emit(
             "source_selection",
             "failed",
-            f"unsupported source_type '{source_type}': only 'chat_input' is currently accepted",
-            extra={"error_code": "unsupported_source_type"},
+            rej.reason,
+            extra={"error_code": rej.error_code, "source_type": rej.source_type},
         )
-        return InputEvaluationResult(
-            outcome=InputOutcome.REJECTED,
-            valid=False,
-            can_proceed=False,
-            input_id=input_id or "inp-invalid",
-            run_id=run_id,
-            source_type=str(source_type),
-            operating_mode=source_mode,
-            validation_status="invalid",
-            classification_category="structural_invalidity",
-            reason=f"unsupported source_type '{source_type}': only 'chat_input' is currently accepted",
-            error_code="unsupported_source_type",
-            message_key="input.error.unsupported_source",
-            recovery_options=(),
-            suggested_action="",
-        )
+        return rej
 
     if not isinstance(source_mode, str) or source_mode not in OPERATING_MODES:
         _emit(
@@ -281,7 +386,12 @@ def process_input(
             suggested_action="",
         )
 
-    _emit("source_selection", "completed", f"source selected: {source_type} (mode: {source_mode})")
+    _emit(
+        "source_selection",
+        "completed",
+        f"source selected: {source_type} (mode: {source_mode})",
+        extra={"source_type": source_type, "operating_mode": source_mode},
+    )
 
     # 2. Substage 2: encoding_boundary
     if _is_canc():
@@ -422,8 +532,9 @@ def process_input(
 
     _emit("provenance_id", "started", "establishing content hash and stable provenance identifier")
     content_hash = hashlib.sha256(encoded_bytes).hexdigest()
-    if isinstance(input_id, str) and input_id.strip().startswith("inp-"):
-        resolved_input_id = input_id.strip()
+    cleaned_input_id = input_id.strip() if isinstance(input_id, str) else ""
+    if cleaned_input_id and is_valid_input_id(cleaned_input_id):
+        resolved_input_id = cleaned_input_id
     else:
         resolved_input_id = f"inp-{content_hash[:12]}"
 
@@ -659,20 +770,31 @@ def record_input_failure_audit(
     Strictly preserves privacy: NEVER persists raw private input text into the audit log.
     """
     from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+    from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
 
+    safe_source = _sanitize_source_type(validation_result.source_type)
     input_hash = validation_result.content_hash
     if not input_hash and isinstance(input_text, str) and input_text:
         try:
-            input_hash = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+            encoded = input_text.encode("utf-8")
+            if len(encoded) <= MAX_TEXT_BYTES:
+                input_hash = hashlib.sha256(encoded).hexdigest()
         except Exception:
             input_hash = ""
 
-    if validation_result.input_id:
-        query_id = validation_result.input_id
+    if is_valid_input_id(validation_result.input_id):
+        real_input_id = validation_result.input_id
     elif input_hash:
-        query_id = f"inp-{input_hash[:12]}"
+        real_input_id = f"inp-{input_hash[:12]}"
     else:
-        query_id = "inp-invalid"
+        real_input_id = ""
+
+    query_source = f"{safe_source}:{real_input_id}" if real_input_id else safe_source
+    provenance = (
+        (f"source_type:{safe_source}", f"input_id:{real_input_id}")
+        if real_input_id
+        else (f"source_type:{safe_source}",)
+    )
 
     if validation_result.outcome == InputOutcome.NEEDS_CLARIFICATION:
         terminal_outcome = "input_clarification_required"
@@ -681,14 +803,15 @@ def record_input_failure_audit(
     else:
         terminal_outcome = "input_validation_failed"
 
-    reason_str = validation_result.reason or "input validation rejected"
+    reason_str = sanitize_diagnostic_text(validation_result.reason or "input validation rejected")
     record = AuditRecord(
         record_id="aud-" + uuid.uuid4().hex[:12],
         run_id=run_id,
         operating_mode=operating_mode,
         input_hash=input_hash,
-        query_unit_id=query_id,
-        query_source=f"chat_input:{query_id}",
+        input_hash_source="",
+        query_unit_id="",
+        query_source=query_source,
         query_position=0,
         proposal_action="",
         terminal_outcome=terminal_outcome,
@@ -700,6 +823,7 @@ def record_input_failure_audit(
         execution_attempted=False,
         execution_executed=False,
         errors=(reason_str,),
+        provenance=provenance,
         resumed_from_run_id=resumed_from_run_id,
     )
     if audit_writer is not None:

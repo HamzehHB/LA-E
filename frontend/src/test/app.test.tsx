@@ -29,7 +29,7 @@ import {
   useStore,
 } from "../state/store";
 import { CurrentAudit, Workflow } from "../components/Workflow";
-import { TranslateAction, Journals, ProcessingResult } from "../components/Panels";
+import { Composer, TranslateAction, Journals, ProcessingResult } from "../components/Panels";
 import { computeSha256 } from "../contracts/crypto";
 import type { RunEvent } from "../contracts/transport";
 import { TopNav } from "../components/TopNav";
@@ -6933,5 +6933,294 @@ describe("Phase 5 Task 6 — TranslateAction Empty Unavailable, Target Toggle & 
     expect(calls[0]).toEqual({ text: "English note text", target: "fa", sourceLang: undefined });
     expect(document.querySelector(".translate-badge.status-unavailable")).toBeInTheDocument();
     expect(screen.getByText(/Translation is unavailable/i)).toBeInTheDocument();
+  });
+});
+
+describe("Stage 1 — Input Source Selection (composer indicator, source_type sync, HTTP 400 EN/FA, retry consistency)", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+    vi.unstubAllGlobals();
+  });
+
+  it("renders a read-only chat_input source indicator in EN and FA, visible while typing, with no file input or source switcher", async () => {
+    const user = userEvent.setup();
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return <Composer />;
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    const indicator = document.querySelector('[data-input-source="chat_input"]') as HTMLElement;
+    expect(indicator).toBeInTheDocument();
+    expect(indicator.tagName).toBe("SPAN");
+    expect(indicator).toHaveTextContent("Source: Chat input (text only)");
+    expect(document.querySelector('.composer-form input[type="file"]')).not.toBeInTheDocument();
+    expect(document.querySelector(".composer-strategy-bar select")).not.toBeInTheDocument();
+
+    const textarea = document.querySelector("#chat-composer-textarea") as HTMLTextAreaElement;
+    await user.type(textarea, "Typing research observation");
+    expect(document.querySelector('[data-input-source="chat_input"]')).toBeVisible();
+
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(document.querySelector('[data-input-source="chat_input"]')).toHaveTextContent(
+      "منبع: ورودی گفتگو (فقط متن)",
+    );
+  });
+
+  it("sends source_type='chat_input', syncs from RunResponse and flat RunEvent.source_type, ignores invalid failed event source_type, and resets on new run", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "stage1-sync-token",
+      instanceId: "inst-stage1-sync",
+      version: "0.1.0",
+    };
+    const postedBodies: Array<Record<string, unknown>> = [];
+    let runCounter = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          runCounter += 1;
+          postedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({
+              run_id: `r-s1-${runCounter}`,
+              accepted: true,
+              reason: "",
+              retrieval_mode: "lexical",
+              source_type: "chat_input",
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ audits: [], staging: [] }),
+        } as Response;
+      }),
+    );
+
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return null;
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: testing Stage 1 source_type synchronization across responses and events.");
+    });
+
+    expect(postedBodies[0].source_type).toBe("chat_input");
+    expect(storeApi.state.run.source_type).toBe("chat_input");
+
+    // run_started resets source_type cleanly before source_selection completes
+    act(() => {
+      storeApi.applyEvent({
+        seq: 1,
+        kind: "run_started",
+        run_id: "r-s1-1",
+        stage: "input",
+        message: "run initiated",
+        timestamp: "2026-12-27T00:00:00Z",
+      });
+    });
+    expect(storeApi.state.run.source_type).toBeUndefined();
+
+    // Failed event carrying unsupported source_type must NOT populate state.run.source_type
+    act(() => {
+      storeApi.applyEvent({
+        seq: 2,
+        kind: "status",
+        run_id: "r-s1-1",
+        stage: "input",
+        operation: "source_selection",
+        phase: "failed",
+        source_type: "pdf_upload",
+        error_code: "unsupported_source_type",
+        message: "unsupported source",
+        timestamp: "2026-12-27T00:00:01Z",
+      });
+    });
+    expect(storeApi.state.run.source_type).toBeUndefined();
+
+    // Flat top-level source_type on completed source_selection populates state.run.source_type
+    act(() => {
+      storeApi.applyEvent({
+        seq: 3,
+        kind: "status",
+        run_id: "r-s1-1",
+        stage: "input",
+        operation: "source_selection",
+        phase: "completed",
+        source_type: "chat_input",
+        message: "source selected: chat_input",
+        timestamp: "2026-12-27T00:00:02Z",
+      });
+    });
+    expect(storeApi.state.run.source_type).toBe("chat_input");
+
+    // Starting a new run resets source_type prior to new response/events
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: second run to verify source_type reset on new submission.");
+    });
+    expect(storeApi.state.run.run_id).toBe("r-s1-2");
+    act(() => {
+      storeApi.applyEvent({
+        seq: 1,
+        kind: "run_started",
+        run_id: "r-s1-2",
+        stage: "input",
+        message: "second run initiated",
+        timestamp: "2026-12-27T00:00:03Z",
+      });
+    });
+    expect(storeApi.state.run.source_type).toBeUndefined();
+
+    act(() => {
+      storeApi.applyEvent({
+        seq: 2,
+        kind: "stage_completed",
+        run_id: "r-s1-2",
+        stage: "input",
+        source_type: "chat_input",
+        input_id: "inp-s1-002",
+        message: "input accepted",
+        timestamp: "2026-12-27T00:00:04Z",
+      });
+    });
+    expect(storeApi.state.run.source_type).toBe("chat_input");
+  });
+
+  it("handles HTTP 400 unsupported_source_type via FetchLiveClient with localized EN/FA messages, Dismiss-only reset, and consistent retryLastInput error state", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "stage1-400-token",
+      instanceId: "inst-stage1-400",
+      version: "0.1.0",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).startsWith("/api/events")) {
+          return {
+            ok: true,
+            body: {
+              getReader: () => ({
+                read: async () => ({ done: true as const, value: undefined }),
+                cancel: async () => undefined,
+              }),
+            } as unknown as ReadableStream<Uint8Array>,
+          } as Response;
+        }
+        if (url === "/api/run") {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({
+              error: {
+                kind: "validation_error",
+                error_code: "unsupported_source_type",
+                message: "unsupported source_type 'pdf_upload': only 'chat_input' is currently accepted",
+              },
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ audits: [], staging: [] }),
+        } as Response;
+      }),
+    );
+
+    const user = userEvent.setup();
+    let storeApi!: ReturnType<typeof useStore>;
+    function Probe() {
+      storeApi = useStore();
+      return <ProcessingResult />;
+    }
+
+    render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    await act(async () => {
+      await storeApi.startLiveRun("Observation: testing HTTP 400 unsupported_source_type localization and Dismiss-only reset.");
+    });
+
+    expect({
+      stopped: storeApi.state.run.stopped,
+      outcome: storeApi.state.inputOutcome,
+      code: storeApi.state.inputErrorCode,
+      status: storeApi.state.run.status,
+      reason: storeApi.state.run.stop_reason,
+    }).toMatchObject({
+      stopped: true,
+      outcome: "REJECTED",
+      code: "unsupported_source_type",
+    });
+    expect(screen.getByText("Unsupported input source. Only chat text is accepted.")).toBeInTheDocument();
+    expect(document.querySelector(".recovery-actions .dismiss-btn")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Fix input$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Retry$/i })).not.toBeInTheDocument();
+
+    act(() => {
+      storeApi.setAppLanguage("fa");
+    });
+    expect(
+      screen.getByText("منبع ورودی پشتیبانی نمی‌شود؛ در حال حاضر فقط متن چت پذیرفته است."),
+    ).toBeInTheDocument();
+
+    // Dismiss resets outcome/error state cleanly
+    await user.click(document.querySelector(".recovery-actions .dismiss-btn") as HTMLButtonElement);
+    expect(storeApi.state.inputOutcome).toBeNull();
+    expect(storeApi.state.inputErrorCode).toBeNull();
+
+    // retryLastInput failure leaves UI in a consistent stopped/error state
+    await act(async () => {
+      await storeApi.retryLastInput();
+    });
+    expect({
+      stopped: storeApi.state.run.stopped,
+      outcome: storeApi.state.inputOutcome,
+      code: storeApi.state.inputErrorCode,
+      status: storeApi.state.run.status,
+      reason: storeApi.state.run.stop_reason,
+    }).toMatchObject({
+      stopped: true,
+      outcome: "REJECTED",
+      code: "unsupported_source_type",
+    });
+    expect(storeApi.state.inputRecoveryOptions).toEqual(["fix_input", "stop"]);
+    expect(storeApi.state.run.source_type).toBeUndefined();
   });
 });

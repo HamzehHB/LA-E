@@ -200,14 +200,18 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     // Ensure title and main components are loaded
     await expect(page).toHaveTitle(/LivingAuthenticity/);
 
-    // Verify chat composer is available
+    // Verify chat composer is available and displays read-only chat_input source indicator
     const composerTextarea = page.locator("#chat-composer-textarea");
     await expect(composerTextarea).toBeVisible();
+    const sourceIndicator = page.locator('[data-input-source="chat_input"]');
+    await expect(sourceIndicator).toBeVisible();
+    await expect(page.locator('.composer-form input[type="file"]')).toHaveCount(0);
 
     // Enter empirical observation designed to trigger CREATE proposal in dynamic E2E synthesis
     const observationText =
       "Observation: People often share calm morning rituals and daily sequence repeats across community notes.";
     await composerTextarea.fill(observationText);
+    await expect(sourceIndicator).toBeVisible();
 
     // Submit the run
     const submitBtn = page.locator("button.submit-btn");
@@ -259,6 +263,9 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     const auditStage = page.locator("ol.timeline li:has-text('Audit')");
     await expect(auditStage).toHaveAttribute("data-state", "completed", { timeout: 15000 });
 
+    const sourceSelectionPill = page.locator('[data-substep="source_selection"]');
+    await expect(sourceSelectionPill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
+
     // Filesystem Invariant: Staged markdown note written to isolated staging directory
     const stagedFiles = fs.readdirSync(info.staging_dir).filter((f: string) => f.endsWith(".md"));
     expect(stagedFiles.length).toBeGreaterThanOrEqual(1);
@@ -291,6 +298,8 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     expect(createRecord.execution_executed).toBe(true);
     expect(createRecord.audit_phase).toBe("post_execution");
     expect(createRecord.storage_category).toBe("passed");
+    expect(String(createRecord.query_source ?? "")).toMatch(/^chat_input:inp-[0-9a-f]{12}$/);
+    expect(String(createRecord.input_hash ?? "")).toMatch(/^[0-9a-f]{64}$/);
 
     // Two-Phase Audit Contract: Pre-execution safety checkpoint in audit/failed/audit.jsonl
     const failedAuditPath = path.join(info.audit_dir, "failed", "audit.jsonl");

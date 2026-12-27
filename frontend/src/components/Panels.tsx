@@ -1304,6 +1304,12 @@ export function Composer() {
           >
             ○ {t("ui.strategy.hybrid")}
           </button>
+          <span
+            className="strategy-label composer-source-indicator"
+            data-input-source="chat_input"
+          >
+            {t("ui.composer.sourceLabel")}: {t("ui.composer.sourceChatTextOnly")}
+          </span>
         </div>
         <div className="composer-input-row">
           <textarea

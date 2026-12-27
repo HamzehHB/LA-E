@@ -364,3 +364,41 @@ class TestPipelineSubstages:
         assert any(
             e.get("operation") == "extraction" and e.get("phase") == "failed" for e in events_ext
         )
+
+    def test_metadata_propagates_or_omits_input_provenance_honestly(self):
+        """With input_provenance, all four provenance fields propagate; without it, they are omitted honestly."""
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        pipe = _pipeline()
+        prov = InputProvenance(
+            input_id="inp-exact-prov-456",
+            input_hash="f" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=42,
+            char_length=42,
+            timestamp="2026-12-27T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-meta-1",
+        )
+        res_prov = pipe.ingest_text(
+            "Observation:\nProvenance propagation verification note.\n",
+            source="chat_input:inp-exact-prov-456",
+            kind="chat_input",
+            input_provenance=prov,
+        )
+        assert res_prov.metadata["source_type"] == "chat_input"
+        assert res_prov.metadata["input_id"] == "inp-exact-prov-456"
+        assert res_prov.metadata["input_hash"] == "f" * 64
+        assert res_prov.metadata["input_hash_source"] == "input_provenance"
+
+        res_unprov = pipe.ingest_text(
+            "Observation:\nUnprovenanced text ingestion note.\n",
+            source="<text-input>",
+            kind="chat_input",
+            input_provenance=None,
+        )
+        assert "source_type" not in res_unprov.metadata
+        assert "input_id" not in res_unprov.metadata
+        assert "input_hash_source" not in res_unprov.metadata
+        assert len(res_unprov.metadata["input_hash"]) == 64

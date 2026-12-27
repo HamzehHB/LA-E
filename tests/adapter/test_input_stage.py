@@ -685,3 +685,427 @@ def test_persist_input_failure_audit_validates_receipt(tmp_path, monkeypatch):
     assert any(e.get("kind") == "audit_failed" for e in events)
     assert not any(e.get("kind") == "audit_persisted" for e in events)
     assert launcher.run_status(run_id)["audit_persisted"] is False
+
+
+def test_is_valid_input_id_option_a_contract_and_fallback():
+    """Option A preserves caller-supplied inp- IDs up to 64 chars while rejecting unsafe forms."""
+    from src.living_authenticity.knowledge.input import (
+        MAX_INPUT_ID_LENGTH,
+        is_valid_input_id,
+    )
+
+    assert MAX_INPUT_ID_LENGTH == 64
+
+    # Preserved legitimate caller-supplied identifiers
+    for valid_id in (
+        "inp-client12345",
+        "inp-provtest123",
+        "inp-test-5stages",
+        "inp-exact-prov-456",
+        "inp-" + "a" * 60,  # exactly 64 chars
+    ):
+        assert is_valid_input_id(valid_id) is True, f"expected valid: {valid_id}"
+
+    # Rejected forms
+    for invalid_id in (
+        None,
+        12345,
+        "",
+        "inp-",
+        "client-12345",
+        "inp-" + "a" * 61,  # 65 chars exceeds MAX_INPUT_ID_LENGTH
+        " inp-abc123",
+        "inp-abc123 ",
+        "inp-abc 123",
+        "inp-abc:123",
+        "inp-abc\n123",
+        "inp-abc\x00123",
+        "inp-abc\x7f123",
+        "inp-invalid",
+        "inp-cancelled",
+        "inp-empty",
+        "inp-encoding-err",
+        "inp-control-err",
+        "inp-oversized",
+    ):
+        assert is_valid_input_id(invalid_id) is False, f"expected invalid: {invalid_id!r}"
+
+    # process_input keeps valid trimmed caller ID and falls back to generated hash ID when invalid
+    valid_text = (
+        "Authentic qualitative research observation exploring lived agency "
+        "and phenomenological meaning across daily reflection."
+    )
+    res_valid = process_input(valid_text, input_id="  inp-client12345  ")
+    assert res_valid.valid is True
+    assert res_valid.input_id == "inp-client12345"
+
+    res_fallback = process_input(valid_text, input_id="inp-invalid")
+    assert res_fallback.valid is True
+    assert res_fallback.input_id == f"inp-{res_fallback.content_hash[:12]}"
+
+    res_too_long = process_input(valid_text, input_id="inp-" + "x" * 61)
+    assert res_too_long.valid is True
+    assert res_too_long.input_id == f"inp-{res_too_long.content_hash[:12]}"
+
+
+def test_record_input_failure_audit_strict_semantics_and_privacy(tmp_path):
+    """Rejection audits preserve sanitized source_type, strict query_unit_id='', and empty input_hash_source."""
+    from dataclasses import fields as dataclass_fields
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
+    from src.living_authenticity.knowledge.input import (
+        build_unsupported_source_result,
+        record_input_failure_audit,
+    )
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    writer = AuditWriter(str(audit_root))
+    expected_keys = {f.name for f in dataclass_fields(AuditRecord)}
+
+    secret_text = "PRIVATE_UNSUPPORTED_SOURCE_TEXT_DO_NOT_LOG_98765"
+    long_source = "file:upload\n" + "z" * 100
+    rej_with_text = build_unsupported_source_result(
+        source_type=long_source,
+        operating_mode="examples",
+        input_text=secret_text,
+        run_id="run-rej-text-1",
+    )
+    assert len(rej_with_text.source_type) == 64
+    assert ":" not in rej_with_text.source_type
+    assert "\n" not in rej_with_text.source_type
+    assert rej_with_text.input_id == f"inp-{rej_with_text.content_hash[:12]}"
+    assert rej_with_text.input_id != "inp-invalid"
+
+    receipt_1 = record_input_failure_audit(
+        writer,
+        run_id="run-rej-text-1",
+        validation_result=rej_with_text,
+        operating_mode="examples",
+        input_text=secret_text,
+    )
+    assert receipt_1 is not None
+    assert receipt_1["persisted"] is True
+
+    rej_no_text = build_unsupported_source_result(
+        source_type="voice_note",
+        operating_mode="examples",
+        input_text=None,
+        input_id=None,
+        run_id="run-rej-notext-2",
+    )
+    assert rej_no_text.input_id == ""
+    assert rej_no_text.content_hash == ""
+    receipt_2 = record_input_failure_audit(
+        writer,
+        run_id="run-rej-notext-2",
+        validation_result=rej_no_text,
+        operating_mode="examples",
+        input_text=None,
+    )
+    assert receipt_2 is not None
+    assert receipt_2["persisted"] is True
+
+    failed_log = audit_root / "failed" / "audit.jsonl"
+    raw_log = failed_log.read_text(encoding="utf-8")
+    assert secret_text not in raw_log
+    assert "inp-invalid" not in raw_log
+
+    rows = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+    assert len(rows) == 2
+    rec1, rec2 = rows
+
+    assert set(rec1.keys()) == expected_keys | {"persistence_timestamp", "record_digest", "storage_category"}
+    assert "source_type" not in rec1
+    assert "input_id" not in rec1
+    assert rec1["query_unit_id"] == ""
+    assert rec1["input_hash_source"] == ""
+    assert rec1["input_hash"] == rej_with_text.content_hash
+    assert rec1["query_source"] == f"{rej_with_text.source_type}:{rej_with_text.input_id}"
+    assert rec1["provenance"] == [
+        f"source_type:{rej_with_text.source_type}",
+        f"input_id:{rej_with_text.input_id}",
+    ]
+
+    assert set(rec2.keys()) == expected_keys | {"persistence_timestamp", "record_digest", "storage_category"}
+    assert "source_type" not in rec2
+    assert "input_id" not in rec2
+    assert rec2["query_unit_id"] == ""
+    assert rec2["input_hash"] == ""
+    assert rec2["input_hash_source"] == ""
+    assert rec2["query_source"] == "voice_note"
+    assert rec2["provenance"] == ["source_type:voice_note"]
+
+
+def test_api_run_unsupported_source_audit_and_failure_isolation(tmp_path, monkeypatch):
+    """Synchronous POST /api/run rejection returns 400 error_code, audits cleanly, emits no SSE, and isolates audit errors."""
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher, server = _server(paths={"audit": {"root": str(audit_root)}})
+    secret_text = "CONFIDENTIAL_SYNC_REJECTION_TEXT_4321"
+    try:
+        # 1. Normal synchronous rejection with audit persistence
+        status, data = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": secret_text,
+                "source_mode": "examples",
+                "source_type": "pdf_upload",
+            },
+            token=launcher.token,
+        )
+        assert status == 400
+        payload = json.loads(data)
+        assert payload["error"]["kind"] == "validation_error"
+        assert payload["error"]["error_code"] == "unsupported_source_type"
+        assert launcher._active_run_id == ""
+        assert launcher.events.since(0) == []
+
+        failed_log = audit_root / "failed" / "audit.jsonl"
+        assert failed_log.is_file()
+        raw_log = failed_log.read_text(encoding="utf-8")
+        assert secret_text not in raw_log
+        records = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+        assert len(records) == 1
+        assert records[0]["query_unit_id"] == ""
+        assert records[0]["input_hash_source"] == ""
+        assert records[0]["query_source"].startswith("pdf_upload:inp-")
+        assert records[0]["terminal_outcome"] == "input_validation_failed"
+
+        # 2. Audit persistence failure must NOT mask the original validation error
+        def failing_append(self, record):
+            raise OSError("Simulated disk full during rejection audit")
+
+        monkeypatch.setattr(AuditWriter, "append", failing_append)
+        status2, data2 = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": secret_text,
+                "source_mode": "examples",
+                "source_type": "audio_upload",
+            },
+            token=launcher.token,
+        )
+        assert status2 == 400
+        payload2 = json.loads(data2)
+        assert payload2["error"]["kind"] == "validation_error"
+        assert payload2["error"]["error_code"] == "unsupported_source_type"
+        assert "audio_upload" in payload2["error"]["message"]
+        assert launcher._active_run_id == ""
+        assert launcher.events.since(0) == []
+    finally:
+        server.shutdown()
+
+
+def test_execute_run_fails_closed_on_invalid_input_provenance(tmp_path):
+    """_execute_run refuses to enter ingestion without valid source_type and input_id."""
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.input.processor import InputProvenance
+    from tests._test_core_helpers import build_test_validated_core
+    from tests.integration.test_run_governance import _core
+
+    launcher = Launcher(
+        paths={"audit": {"root": str(tmp_path / "audit")}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    val_core = build_test_validated_core([_core()], source_path="core", core_hash="hash_fc")
+    import src.living_authenticity.knowledge.vault.core_validator as cv
+    orig_val = cv.validate_and_load_core
+    cv.validate_and_load_core = lambda **kw: val_core
+    try:
+        with pytest.raises(AdapterError) as exc_none:
+            launcher._execute_run("run-fc-1", "Valid note text.", "examples", input_provenance=None)
+        assert exc_none.value.error_code == "unsupported_source_type"
+
+        bad_source_prov = InputProvenance(
+            input_id="inp-valid123",
+            input_hash="a" * 64,
+            source_type="pdf_upload",
+            resolved_type="text",
+            byte_length=16,
+            char_length=16,
+            timestamp="2026-12-27T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-fc-2",
+        )
+        with pytest.raises(AdapterError) as exc_src:
+            launcher._execute_run("run-fc-2", "Valid note text.", "examples", input_provenance=bad_source_prov)
+        assert exc_src.value.error_code == "unsupported_source_type"
+
+        bad_id_prov = InputProvenance(
+            input_id="inp-invalid",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=16,
+            char_length=16,
+            timestamp="2026-12-27T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-fc-3",
+        )
+        with pytest.raises(AdapterError) as exc_id:
+            launcher._execute_run("run-fc-3", "Valid note text.", "examples", input_provenance=bad_id_prov)
+        assert exc_id.value.error_code == "invalid_input_provenance"
+    finally:
+        cv.validate_and_load_core = orig_val
+
+
+def test_runner_run_one_strict_provenance_all_six_cases():
+    """Verify deterministic runner._extract_ingestion_provenance() and _run_one() error audits for all 6 cases."""
+    from types import SimpleNamespace
+    from src.living_authenticity.knowledge.integration.runner import (
+        _extract_ingestion_provenance,
+        _run_one,
+    )
+
+    class FailingPipe:
+        def run_ingestion(self, ingestion, **kwargs):
+            raise RuntimeError("Simulated downstream analysis failure")
+
+    # Case 1: Both valid source_type and input_id + input_provenance hash + genuine KnowledgeUnit
+    ku = SimpleNamespace(id="ku-real-001", source="ignored-source", input_id="inp-meta1234", input_hash="h" * 64)
+    ing_1 = SimpleNamespace(
+        file_path="/should/be/ignored.md",
+        metadata={
+            "source_type": "chat_input",
+            "input_id": "inp-meta1234",
+            "input_hash": "a" * 64,
+            "input_hash_source": "input_provenance",
+        },
+        knowledge_units=[ku],
+    )
+    audits_1 = []
+    outcome_1 = _run_one(
+        "<text-input>", ing_1, FailingPipe(), [], [], None, None, None, None, None,
+        "1.0", None, [], audits_1, False, None, [],
+        operating_mode="examples", run_id="run-prov-1",
+    )
+    assert outcome_1 == "failed_operational"
+    rec_1 = audits_1[0]
+    assert rec_1.query_source == "chat_input:inp-meta1234"
+    assert rec_1.query_unit_id == "ku-real-001"
+    assert rec_1.input_hash == "a" * 64
+    assert rec_1.input_hash_source == "input_provenance"
+    assert rec_1.provenance == ("query:ku-real-001@chat_input", "source_type:chat_input", "input_id:inp-meta1234")
+
+    # Case 2: Only source_type available
+    p2 = _extract_ingestion_provenance(SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[]))
+    assert p2["query_source"] == "chat_input"
+    assert p2["query_unit_id"] == ""
+    assert p2["input_hash_source"] == ""
+    assert p2["provenance"] == ("source_type:chat_input",)
+
+    # Case 3: Only input_id available (no valid source_type)
+    p3 = _extract_ingestion_provenance(SimpleNamespace(metadata={"input_id": "inp-only123"}, knowledge_units=[]))
+    assert p3["query_source"] == "<text-input>"
+    assert p3["query_unit_id"] == ""
+    assert p3["provenance"] == ("input_id:inp-only123",)
+
+    # Case 4: Neither available, but file_path/source/file_name/reader exist -> MUST NOT be inferred
+    p4 = _extract_ingestion_provenance(SimpleNamespace(
+        file_path="chat_input:/tmp/notes.md",
+        metadata={"source": "chat_input:inp-fake999", "file_name": "notes.md", "extension": ".md", "reader": "ChatInputReader"},
+        knowledge_units=[],
+    ))
+    assert p4["source_type"] == ""
+    assert p4["input_id"] == ""
+    assert p4["query_source"] == "<text-input>"
+    assert p4["query_unit_id"] == ""
+    assert p4["provenance"] == ()
+
+    # Case 5: Neither available and no meaningful source metadata
+    p5 = _extract_ingestion_provenance(SimpleNamespace(metadata={}, knowledge_units=[]))
+    assert p5["query_source"] == "<text-input>"
+    assert p5["query_unit_id"] == ""
+    assert p5["input_hash"] == ""
+    assert p5["input_hash_source"] == ""
+    assert p5["provenance"] == ()
+
+    # Case 6: Reject inp-* in query_unit_id even if placed on a unit object
+    bad_ku = SimpleNamespace(id="inp-should-not-be-ku", source="chat_input:inp-abc")
+    p6 = _extract_ingestion_provenance(SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[bad_ku]))
+    assert p6["query_unit_id"] == ""
+    assert p6["provenance"] == ("source_type:chat_input",)
+
+
+def test_extract_ingestion_provenance_strict_query_unit_id_contract():
+    """_extract_ingestion_provenance preserves only genuine ku-... KnowledgeUnit IDs as query_unit_id."""
+    from types import SimpleNamespace
+    from src.living_authenticity.knowledge.integration.runner import (
+        _extract_ingestion_provenance,
+    )
+
+    # 1. Genuine ku-... KnowledgeUnit IDs are preserved
+    for valid_ku_id in ("ku-0123456789ab", "ku-real-001", "ku-core-abcdef12"):
+        ing = SimpleNamespace(
+            metadata={"source_type": "chat_input", "input_id": "inp-valid1234"},
+            knowledge_units=[SimpleNamespace(id=valid_ku_id, source="ignored-source")],
+        )
+        res = _extract_ingestion_provenance(ing)
+        assert res["query_unit_id"] == valid_ku_id
+        assert res["provenance"] == (
+            f"query:{valid_ku_id}@chat_input",
+            "source_type:chat_input",
+            "input_id:inp-valid1234",
+        )
+
+    # 2. An inp-... ID placed on first_unit.id is rejected as query_unit_id
+    res_inp = _extract_ingestion_provenance(
+        SimpleNamespace(
+            metadata={"source_type": "chat_input", "input_id": "inp-valid1234"},
+            knowledge_units=[SimpleNamespace(id="inp-not-a-ku")],
+        )
+    )
+    assert res_inp["query_unit_id"] == ""
+    assert res_inp["provenance"] == ("source_type:chat_input", "input_id:inp-valid1234")
+
+    # 3. Arbitrary non-empty and malformed strings are rejected
+    for bad_id in (
+        "arbitrary-id",
+        "unit-123",
+        "/tmp/note.md",
+        "ku-",
+        " ku-padded ",
+        "ku-has space",
+        "ku-has:colon",
+        "ku-ctrl\n",
+        "ku-ctrl\x7f",
+        12345,
+    ):
+        res_bad = _extract_ingestion_provenance(
+            SimpleNamespace(
+                metadata={"source_type": "chat_input"},
+                knowledge_units=[SimpleNamespace(id=bad_id)],
+            )
+        )
+        assert res_bad["query_unit_id"] == "", f"expected rejected: {bad_id!r}"
+        assert res_bad["provenance"] == ("source_type:chat_input",)
+
+    # 4. Empty, None, missing id attribute, or empty knowledge_units produce ""
+    for ing_empty in (
+        SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[SimpleNamespace(id="")]),
+        SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[SimpleNamespace(id=None)]),
+        SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[SimpleNamespace()]),
+        SimpleNamespace(metadata={"source_type": "chat_input"}, knowledge_units=[]),
+    ):
+        res_empty = _extract_ingestion_provenance(ing_empty)
+        assert res_empty["query_unit_id"] == ""
+        assert res_empty["provenance"] == ("source_type:chat_input",)
+
+    # 5. No fallback to input_id occurs when first_unit.id is missing or invalid
+    res_no_fallback = _extract_ingestion_provenance(
+        SimpleNamespace(
+            metadata={"source_type": "chat_input", "input_id": "inp-valid1234"},
+            knowledge_units=[SimpleNamespace(id="", input_id="inp-valid1234")],
+        )
+    )
+    assert res_no_fallback["query_unit_id"] == ""
+    assert res_no_fallback["input_id"] == "inp-valid1234"
+    assert res_no_fallback["query_source"] == "chat_input:inp-valid1234"
+    assert res_no_fallback["provenance"] == ("source_type:chat_input", "input_id:inp-valid1234")

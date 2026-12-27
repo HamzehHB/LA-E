@@ -7,17 +7,28 @@ import type {
   LocalHistoryTruncationNotice,
   TruncationSequenceDomain,
 } from "../contracts/ui";
-import type {
-  FolderPurpose,
-  PendingSyncApprovalInfo,
-  RunEvent,
-  TranslateResponse,
-  TransportErrorEvent,
-  VaultChangeDiff,
-  VaultSyncStatusResponse,
+import {
+  SUPPORTED_INPUT_SOURCES,
+  type FolderPurpose,
+  type InputSourceType,
+  type PendingSyncApprovalInfo,
+  type RunEvent,
+  type TranslateResponse,
+  type TransportErrorEvent,
+  type VaultChangeDiff,
+  type VaultSyncStatusResponse,
 } from "../contracts/transport";
 import { FIXTURE_AUDITS, FIXTURE_RUN, FIXTURE_STAGING, IDLE_RUN } from "../fixtures/demo";
 import { createLiveClient, type LiveClient } from "../live/client";
+
+const ACTIVE_INPUT_SOURCE: InputSourceType = SUPPORTED_INPUT_SOURCES[0];
+
+function isSupportedInputSource(value: unknown): value is InputSourceType {
+  return (
+    typeof value === "string" &&
+    (SUPPORTED_INPUT_SOURCES as readonly string[]).includes(value)
+  );
+}
 
 
 function readBool(key: string): boolean {
@@ -1141,6 +1152,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (s.run.stopped && (!runId || runId === s.run.run_id)) {
           return s;
         }
+        const validEventSourceType =
+          event.kind === "status" &&
+          stage === "input" &&
+          event.operation === "source_selection" &&
+          event.phase === "completed" &&
+          isSupportedInputSource(event.source_type)
+            ? event.source_type
+            : event.kind === "stage_completed" &&
+                stage === "input" &&
+                isSupportedInputSource(event.source_type)
+              ? event.source_type
+              : undefined;
         return {
           ...s,
           run: {
@@ -1157,6 +1180,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   confidence_level: "" as CurrentRunView["confidence_level"],
                   confidence_score: undefined,
                   confidence_score_band: "",
+                  source_type: undefined,
                   input_id: undefined,
                   input_hash: undefined,
                   snapshot_stale: undefined,
@@ -1165,6 +1189,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   sync_authorized: undefined,
                 }
               : {}),
+            ...(validEventSourceType ? { source_type: validEventSourceType } : {}),
             ...(typeof extra.input_id === "string" && extra.input_id ? { input_id: extra.input_id } : {}),
             ...(typeof extra.input_hash === "string" && extra.input_hash ? { input_hash: extra.input_hash } : {}),
             ...(typeof extra.snapshot_stale === "boolean" ? { snapshot_stale: extra.snapshot_stale } : {}),
@@ -1401,6 +1426,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         confidence_level: "" as CurrentRunView["confidence_level"],
         confidence_score: undefined,
         confidence_score_band: "",
+        source_type: undefined,
         input_id: undefined,
         input_hash: undefined,
         snapshot_stale: undefined,
@@ -1417,7 +1443,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         app_language: state.appLanguage,
         staging_language: state.stagingLanguage,
         audit_language: state.auditLanguage,
-        source_type: "chat_input",
+        source_type: ACTIVE_INPUT_SOURCE,
       });
       if (res.run_id) {
         if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
@@ -1435,6 +1461,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           run: {
             ...s.run,
             run_id: res.run_id,
+            ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
             ...(res.input_id ? { input_id: res.input_id } : {}),
             current_stage: alreadyAdvanced ? s.run.current_stage : "input",
             status: alreadyAdvanced
@@ -1669,8 +1696,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         currentRunIdRef.current = "";
         isStoppedRef.current = false;
+        deduplicatorRef.current.reset();
+        seenEventRunIdRef.current = "";
         if (!live.available) {
           setLiveError("connection_unavailable");
+          setState((s) => ({
+            ...s,
+            run: {
+              ...IDLE_RUN,
+              current_stage: "input",
+              stopped: true,
+              stop_reason: "Backend connection is unavailable",
+              status: "Backend not connected",
+            },
+            inputOutcome: "ERROR",
+            inputErrorCode: "connection_unavailable",
+          }));
           return;
         }
         setLiveError(null);
@@ -1679,6 +1720,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((s) => ({
           ...s,
           runEvents: [],
+          transportEviction: null,
+          localHistoryTruncation: null,
           inputOutcome: null,
           inputErrorCode: null,
           run: {
@@ -1690,6 +1733,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             stop_reason: "",
             review_state: "awaiting_review",
             error: null,
+            classification_type: "",
+            confidence_level: "" as CurrentRunView["confidence_level"],
+            confidence_score: undefined,
+            confidence_score_band: "",
+            source_type: undefined,
+            input_id: undefined,
+            input_hash: undefined,
+            snapshot_stale: undefined,
+            index_fresh: undefined,
+            snapshot_verified: undefined,
+            sync_authorized: undefined,
           },
         }));
         try {
@@ -1700,8 +1754,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             app_language: state.appLanguage,
             staging_language: state.stagingLanguage,
             audit_language: state.auditLanguage,
-            source_type: "chat_input",
+            source_type: ACTIVE_INPUT_SOURCE,
           });
+          if (res.run_id) {
+            if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
+              retireRunId(currentRunIdRef.current);
+            }
+            currentRunIdRef.current = res.run_id;
+            isStoppedRef.current = false;
+          }
           setState((s) => {
             const matchingEvents = s.runEvents.filter((ev) => !ev.run_id || ev.run_id === res.run_id);
             const alreadyAdvanced = s.run.run_id === res.run_id && s.run.current_stage !== "input";
@@ -1713,6 +1774,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               run: {
                 ...s.run,
                 run_id: res.run_id,
+                ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
+                ...(res.input_id ? { input_id: res.input_id } : {}),
                 current_stage: alreadyAdvanced ? s.run.current_stage : "input",
                 status: alreadyAdvanced ? s.run.status : "submitted retry — validating input",
                 stopped: s.run.run_id === res.run_id ? s.run.stopped : false,
@@ -1723,8 +1786,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             };
           });
         } catch (e) {
-          const errMsg = (e as Error)?.message ?? "backend_error";
-          setLiveError(errMsg);
+          const rawMsg = (e as Error)?.message ?? "backend_error";
+          const apiKind = (e as { kind?: string })?.kind ?? rawMsg;
+          const apiCode = (e as { errorCode?: string })?.errorCode;
+          const apiDetail = (e as { detail?: string })?.detail;
+          const displayMsg = apiDetail || rawMsg;
+          const isValidation = apiKind === "validation_error";
+          setLiveError(displayMsg);
+          setState((s) => ({
+            ...s,
+            inputOutcome: isValidation ? "REJECTED" : "ERROR",
+            inputErrorCode: apiCode || apiKind || "backend_error",
+            inputRecoveryOptions: isValidation ? ["fix_input", "stop"] : ["retry", "stop"],
+            run: {
+              ...s.run,
+              stopped: true,
+              stop_reason: displayMsg,
+              status: displayMsg,
+            },
+          }));
         }
       },
       dismissRunOutcome: () => {
@@ -2418,9 +2498,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                       current_stage: s.run.current_stage || "input",
                       stopped: false,
                     }
-                  : !s.run.run_id || s.run.run_id.startsWith("run-fixture")
-                    ? { ...IDLE_RUN }
-                    : s.run,
+                  : !s.run.run_id && (s.run.stopped || s.inputOutcome !== null || s.inputErrorCode !== null)
+                    ? s.run
+                    : !s.run.run_id || s.run.run_id.startsWith("run-fixture")
+                      ? { ...IDLE_RUN }
+                      : s.run,
             };
           });
         } catch {

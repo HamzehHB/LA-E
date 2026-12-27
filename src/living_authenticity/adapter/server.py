@@ -653,12 +653,15 @@ def _make_handler(launcher: Launcher):
                 raw_input = data.get("input_text")
                 raw_source = data.get("source_mode")
                 raw_retrieval = data.get("retrieval_mode")
-                result = launcher.fix_paused_run(
-                    run_id=run_id,
-                    input_text=str(raw_input) if raw_input is not None else None,
-                    source_mode=str(raw_source) if raw_source is not None else None,
-                    retrieval_mode=str(raw_retrieval) if raw_retrieval is not None else None,
-                )
+                kwargs = {
+                    "run_id": run_id,
+                    "input_text": str(raw_input) if raw_input is not None else None,
+                    "source_mode": str(raw_source) if raw_source is not None else None,
+                    "retrieval_mode": str(raw_retrieval) if raw_retrieval is not None else None,
+                }
+                if "source_type" in data:
+                    kwargs["source_type"] = data["source_type"]
+                result = launcher.fix_paused_run(**kwargs)
             except AdapterError as exc:
                 self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return

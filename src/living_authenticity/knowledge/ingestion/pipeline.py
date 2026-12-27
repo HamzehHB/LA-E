@@ -580,10 +580,23 @@ class IngestionPipeline:
 
         # Sub-stage 7: Metadata Extraction
         reader_name = type(reader).__name__ if reader is not None else ""
+        prov_source_type = (
+            getattr(input_provenance, "source_type", "") if input_provenance else ""
+        )
         input_id = getattr(input_provenance, "input_id", "") if input_provenance else ""
-        input_hash = getattr(input_provenance, "input_hash", "") if input_provenance else ""
+        prov_input_hash = (
+            getattr(input_provenance, "input_hash", "") if input_provenance else ""
+        )
+        input_hash = prov_input_hash
+        input_hash_source = "input_provenance" if prov_input_hash else ""
         if not input_hash and raw_text:
             input_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+        extra_meta: dict[str, Any] = {}
+        if prov_source_type:
+            extra_meta["source_type"] = prov_source_type
+        if input_hash_source:
+            extra_meta["input_hash_source"] = input_hash_source
 
         if is_phased:
             self._emit(
@@ -603,6 +616,7 @@ class IngestionPipeline:
                 chunk_count=len(chunks),
                 input_id=input_id,
                 input_hash=input_hash,
+                **extra_meta,
             )
         except Exception as exc:
             if is_phased:

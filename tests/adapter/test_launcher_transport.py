@@ -21,6 +21,30 @@ def _launcher(**kwargs):
     return Launcher(**kwargs)
 
 
+def _make_test_input_provenance(
+    text: str,
+    *,
+    operating_mode: str = "examples",
+    run_id: str = "",
+):
+    import hashlib
+    from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+    encoded = text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return InputProvenance(
+        input_id=f"inp-{digest[:12]}",
+        input_hash=digest,
+        source_type="chat_input",
+        resolved_type="text",
+        byte_length=len(encoded),
+        char_length=len(text),
+        timestamp="2026-12-27T00:00:00Z",
+        operating_mode=operating_mode,
+        run_id=run_id,
+    )
+
+
 def _server(**kwargs):
     launcher = _launcher(**kwargs)
     server = LauncherServer(launcher)
@@ -269,9 +293,16 @@ def test_session_destination_flows_from_pick_to_run(tmp_path):
         )
         launcher._pipeline_factory = lambda sink: EvidenceFirstPipeline(
             stage_observer=sink)
-        launcher._execute_run("run-test-001",
-                              "synthetic portable probe text",
-                              "examples")
+        launcher._execute_run(
+            "run-test-001",
+            "synthetic portable probe text",
+            "examples",
+            input_provenance=_make_test_input_provenance(
+                "synthetic portable probe text",
+                operating_mode="examples",
+                run_id="run-test-001",
+            ),
+        )
     finally:
         integration.run_bounded_integration = real
     assert seen["staging_arg"] == outside
@@ -538,9 +569,18 @@ def test_execute_run_records_requested_languages_without_translation(tmp_path):
         )
         launcher._pipeline_factory = lambda sink: EvidenceFirstPipeline(
             stage_observer=sink)
-        launcher._execute_run("run-lang-001", "synthetic probe text",
-                              "examples", staging_language="fa",
-                              audit_language="en")
+        launcher._execute_run(
+            "run-lang-001",
+            "synthetic probe text",
+            "examples",
+            staging_language="fa",
+            audit_language="en",
+            input_provenance=_make_test_input_provenance(
+                "synthetic probe text",
+                operating_mode="examples",
+                run_id="run-lang-001",
+            ),
+        )
     finally:
         integration.run_bounded_integration = real
 
@@ -593,6 +633,11 @@ def test_localization_status_reflects_configured_ollama_and_cloud_providers(tmp_
         launcher_ollama._execute_run(
             "run-lang-ollama", "synthetic probe text", "examples",
             staging_language="fa", audit_language="fa",
+            input_provenance=_make_test_input_provenance(
+                "synthetic probe text",
+                operating_mode="examples",
+                run_id="run-lang-ollama",
+            ),
         )
         loc_ollama = [e for e in launcher_ollama.events.since(0) if e.get("stage") == "localization"]
         assert len(loc_ollama) == 1
@@ -616,6 +661,11 @@ def test_localization_status_reflects_configured_ollama_and_cloud_providers(tmp_
         launcher_cloud._execute_run(
             "run-lang-cloud", "synthetic probe text", "examples",
             staging_language="en", audit_language="fa",
+            input_provenance=_make_test_input_provenance(
+                "synthetic probe text",
+                operating_mode="examples",
+                run_id="run-lang-cloud",
+            ),
         )
         loc_cloud = [e for e in launcher_cloud.events.since(0) if e.get("stage") == "localization"]
         assert len(loc_cloud) == 1
@@ -646,6 +696,11 @@ def test_execute_run_emits_single_localization_event_with_real_runner_and_persia
         "examples",
         staging_language="fa",
         audit_language="fa",
+        input_provenance=_make_test_input_provenance(
+            "Synthetic English observation about longitudinal qualitative study protocols and evidence traceability.",
+            operating_mode="examples",
+            run_id="run-lang-nodup",
+        ),
     )
     loc_events = [
         e for e in launcher.events.since(0)
@@ -4073,6 +4128,9 @@ def test_fix_paused_run_prevalidates_and_preserves_paused_state_on_invalid_input
     launcher._paused_run = {
         "run_id": paused_id,
         "input_text": "Original broken text",
+        "source_type": "chat_input",
+        "input_id": "inp-testfix1",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "SyntaxError",
@@ -4508,6 +4566,9 @@ def test_duplicate_recovery_attempts_fail_closed_without_duplicate_audits(tmp_pa
     launcher._paused_run = {
         "run_id": paused_id,
         "input_text": "Observation: testing duplicate recovery attempts guard.",
+        "source_type": "chat_input",
+        "input_id": "inp-testdup1",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "ConnectionError",
@@ -5024,6 +5085,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_1,
         "input_text": "Sample text 1",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0001",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5071,6 +5135,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_2,
         "input_text": "Sample text 2",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0002",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5117,6 +5184,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_3,
         "input_text": "Sample text 3",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0003",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5163,6 +5233,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_4,
         "input_text": "Sample text 4",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0004",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5210,6 +5283,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_5,
         "input_text": "Sample text 5",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0005",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5304,6 +5380,9 @@ def test_p4_inc1_t7_stop_paused_run_finalization(monkeypatch):
     launcher._paused_run = {
         "run_id": run_id_7,
         "input_text": "Sample text 7",
+        "source_type": "chat_input",
+        "input_id": "inp-pair0007",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "IOError",
@@ -5370,6 +5449,9 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
     launcher._paused_run = {
         "run_id": prev_id,
         "input_text": "Initial text",
+        "source_type": "chat_input",
+        "input_id": "inp-prev0001",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "ValidationError",
@@ -5451,6 +5533,9 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
     launcher._paused_run = {
         "run_id": retry_disp_prev,
         "input_text": "Retry dispatch fail text",
+        "source_type": "chat_input",
+        "input_id": "inp-retdisp1",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "OperationalError",
@@ -5497,6 +5582,9 @@ def test_p4_inc1_t8_recovery_quiescence_and_sealing(monkeypatch):
     launcher._paused_run = {
         "run_id": fix_disp_prev,
         "input_text": "Fix dispatch fail text",
+        "source_type": "chat_input",
+        "input_id": "inp-fixdisp1",
+        "input_provenance_stage": "post_input_validated",
         "source_mode": "examples",
         "retrieval_mode": "lexical",
         "error": "OperationalError",

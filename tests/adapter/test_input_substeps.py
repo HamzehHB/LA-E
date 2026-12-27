@@ -331,3 +331,198 @@ def test_at_most_once_substage_lifecycle_invariant_on_retry_and_recovery(tmp_pat
         for op in canonical_ops:
             starts = [e for e in run_events if e.get("operation") == op and e.get("phase") == "started"]
             assert len(starts) <= 1, f"Run {r_id} violated at-most-once for {op}"
+
+
+def test_source_selection_emits_flat_top_level_source_type_events():
+    """source_selection completed/failed and input stage_completed carry flat top-level source_type."""
+    from src.living_authenticity.knowledge.input.processor import process_input
+
+    ok_events = []
+    valid_text = (
+        "Authentic qualitative observation describing lived meaning "
+        "and reflective autonomy in everyday research practice."
+    )
+    res_ok = process_input(valid_text, source_type="chat_input", observer=ok_events.append)
+    assert res_ok.valid is True
+    sel_ok = [e for e in ok_events if e.get("operation") == "source_selection" and e.get("phase") == "completed"]
+    assert len(sel_ok) == 1
+    assert sel_ok[0]["source_type"] == "chat_input"
+
+    bad_events = []
+    res_bad = process_input(valid_text, source_type="pdf_upload", observer=bad_events.append)
+    assert res_bad.valid is False
+    sel_bad = [e for e in bad_events if e.get("operation") == "source_selection" and e.get("phase") == "failed"]
+    assert len(sel_bad) == 1
+    assert sel_bad[0]["source_type"] == "pdf_upload"
+    assert sel_bad[0]["error_code"] == "unsupported_source_type"
+
+
+def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
+    """Verify all 5 paused-run historical provenance matrix cases, Path 4 removal, and no duplicate audits."""
+    import json
+    import urllib.error
+    import urllib.request
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.adapter.server import LauncherServer
+    from tests._test_core_helpers import build_test_validated_core
+    from tests.integration.test_run_governance import _core
+
+    audit_root = tmp_path / "audit"
+    audit_root.mkdir()
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    val_core = build_test_validated_core([_core()], source_path="core", core_hash="hash_matrix")
+    monkeypatch.setattr(
+        "src.living_authenticity.knowledge.vault.core_validator.validate_and_load_core",
+        lambda *args, **kwargs: val_core,
+    )
+    dispatched = []
+
+    def fake_dispatch(self, **kwargs):
+        dispatched.append(kwargs)
+        return {"run_id": kwargs["run_id"], "accepted": True, "source_type": kwargs["source_type"]}
+
+    monkeypatch.setattr(Launcher, "_dispatch_run", fake_dispatch)
+
+    # Case 1a: Valid historical (source_type, input_id) -> retry preserves both
+    launcher._paused_run = {
+        "run_id": "run-m-1a",
+        "input_text": "Original text",
+        "source_type": "chat_input",
+        "input_id": "inp-orig1234",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    launcher.retry_paused_run(run_id="run-m-1a")
+    assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_id"] == "inp-orig1234"
+
+    # Case 1b: fix with unchanged text preserves both
+    launcher._paused_run = {
+        "run_id": "run-m-1b",
+        "input_text": "Original text",
+        "source_type": "chat_input",
+        "input_id": "inp-orig1234",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    launcher.fix_paused_run(run_id="run-m-1b", input_text="Original text")
+    assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_id"] == "inp-orig1234"
+
+    # Case 1c: fix with modified text preserves source_type and clears input_id (generates fresh ID)
+    launcher._paused_run = {
+        "run_id": "run-m-1c",
+        "input_text": "Original text",
+        "source_type": "chat_input",
+        "input_id": "inp-orig1234",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    launcher.fix_paused_run(run_id="run-m-1c", input_text="Modified text")
+    assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_id"] is None
+
+    # Case 2: input_id=None allowed ONLY when input_provenance_stage == "pre_input_dispatch"
+    launcher._paused_run = {
+        "run_id": "run-m-2",
+        "input_text": "Pre-dispatch text",
+        "source_type": "chat_input",
+        "input_id": None,
+        "input_provenance_stage": "pre_input_dispatch",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    launcher.retry_paused_run(run_id="run-m-2")
+    assert dispatched[-1]["source_type"] == "chat_input"
+    assert dispatched[-1]["input_id"] is None
+
+    # Cases 3, 4, 5: invalid/missing historical provenance fails closed on BOTH retry and fix
+    # (no orphan SSE, no failed/audit.jsonl record, recovering reset to False, Path 4 removed)
+    invalid_cases = [
+        ("run-m-3", {"source_type": "chat_input", "input_id": None, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4a", {"source_type": "chat_input", "input_id": "", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4b", {"source_type": "chat_input", "input_id": "inp-invalid", "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-4c", {"source_type": "chat_input", "input_id": "inp-" + "a" * 61, "input_provenance_stage": "post_input_validated"}, "invalid_input_provenance"),
+        ("run-m-5a", {"source_type": "pdf_upload", "input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
+        ("run-m-5b", {"input_id": "inp-orig1234", "input_provenance_stage": "post_input_validated"}, "unsupported_source_type"),
+    ]
+    before_events = len(launcher.events.since(0))
+    for rid, prov_fields, expected_code in invalid_cases:
+        launcher._paused_run = {
+            "run_id": rid,
+            "input_text": "Historical text",
+            "source_mode": "examples",
+            "retrieval_mode": "lexical",
+            **prov_fields,
+        }
+        with pytest.raises(AdapterError) as exc_r:
+            launcher.retry_paused_run(run_id=rid)
+        assert exc_r.value.error_code == expected_code
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+
+        # Path 4 removed: even supplying new input_text AND source_type="chat_input" fails closed
+        with pytest.raises(AdapterError) as exc_f:
+            launcher.fix_paused_run(run_id=rid, input_text="Brand new text", source_type="chat_input")
+        assert exc_f.value.error_code == expected_code
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+
+    assert len(launcher.events.since(0)) == before_events
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+
+    # stop_paused_run safely terminates malformed paused run
+    stop_res = launcher.stop_paused_run(run_id="run-m-5b")
+    assert stop_res["stopped"] is True
+    assert launcher._paused_run is None
+
+    # POST /api/run/fix rejects explicit unsupported source_type on valid paused run
+    failed_log = audit_root / "failed" / "audit.jsonl"
+    failed_lines_before = (
+        failed_log.read_text(encoding="utf-8").splitlines()
+        if failed_log.exists()
+        else []
+    )
+    launcher._paused_run = {
+        "run_id": "run-m-http-fix",
+        "input_text": "Original text",
+        "source_type": "chat_input",
+        "input_id": "inp-orig9999",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+    }
+    server = LauncherServer(launcher)
+    server.serve_in_thread()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/api/run/fix",
+            data=json.dumps({
+                "run_id": "run-m-http-fix",
+                "input_text": "Updated text",
+                "source_type": "voice_note",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-LAE-Token": launcher.token},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as http_err:
+            urllib.request.urlopen(req, timeout=5)
+        assert http_err.value.code == 400
+        err_payload = json.loads(http_err.value.read().decode("utf-8"))
+        assert err_payload["error"]["error_code"] == "unsupported_source_type"
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+        failed_lines_after = (
+            failed_log.read_text(encoding="utf-8").splitlines()
+            if failed_log.exists()
+            else []
+        )
+        assert len(failed_lines_after) == len(failed_lines_before)
+    finally:
+        server.shutdown()

@@ -38,6 +38,30 @@ from src.living_authenticity.knowledge.vault.core_validator import (
     CoreResolutionError,
     validate_and_load_core,
 )
+
+
+def _make_test_input_provenance(
+    text: str,
+    *,
+    operating_mode: str = "personal_vault",
+    run_id: str = "",
+):
+    import hashlib
+    from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+    encoded = text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return InputProvenance(
+        input_id=f"inp-{digest[:12]}",
+        input_hash=digest,
+        source_type="chat_input",
+        resolved_type="text",
+        byte_length=len(encoded),
+        char_length=len(text),
+        timestamp="2026-12-27T00:00:00Z",
+        operating_mode=operating_mode,
+        run_id=run_id,
+    )
 from src.living_authenticity.knowledge.vault.identity import (
     compute_vault_id,
     resolve_vault_index_dir,
@@ -191,6 +215,11 @@ def test_normal_and_canonicalized_paths_inside_boundary_accepted(tmp_path: Path)
         input_text="Observation: Canonicalized non-symlink Vault paths must allow read-only retrieval cleanly.",
         mode_value="personal_vault",
         retrieval_mode="semantic",
+        input_provenance=_make_test_input_provenance(
+            "Observation: Canonicalized non-symlink Vault paths must allow read-only retrieval cleanly.",
+            operating_mode="personal_vault",
+            run_id="run-normal-non-symlink",
+        ),
     )
     assert report is not None
     assert embedder.embed_calls >= 1
@@ -2695,6 +2724,11 @@ def test_d4_post_restart_read_only_semantic_run_keeps_sync_session_unset(tmp_pat
             input_text="Observation: Post-restart read-only semantic retrieval must not eagerly instantiate VaultSyncSession.",
             mode_value="personal_vault",
             retrieval_mode="semantic",
+            input_provenance=_make_test_input_provenance(
+                "Observation: Post-restart read-only semantic retrieval must not eagerly instantiate VaultSyncSession.",
+                operating_mode="personal_vault",
+                run_id="run-d4-unset",
+            ),
         )
         assert report is not None
         assert launcher._vault_sync_run_info["run-d4-unset"]["sync_authorized"] is False
