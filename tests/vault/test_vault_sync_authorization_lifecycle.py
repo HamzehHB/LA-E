@@ -479,23 +479,25 @@ def test_monitor_observation_only_never_calls_reconcile(tmp_path: Path):
     events = []
     session = VaultSyncSession(stage_observer=lambda e: events.append(e))
     session.authorize(vault_root=str(vault), vector_db_root=str(vdb), embedder=DummyEmbedder(), auto_watch=True)
+    try:
+        mgr = LanceDBManager(db_path=str(session.index_dir))
+        initial_vectors = len(mgr.show_all())
 
-    mgr = LanceDBManager(db_path=str(session.index_dir))
-    initial_vectors = len(mgr.show_all())
+        # Add note2 while monitor is running
+        (vault / "note2.md").write_text("# Note 2\nUnindexed note.", encoding="utf-8")
 
-    # Add note2 while monitor is running
-    (vault / "note2.md").write_text("# Note 2\nUnindexed note.", encoding="utf-8")
+        # Wait for monitor to observe drift (1.5s poll interval; bounded wait avoids load flake)
+        deadline = time.monotonic() + 10.0
+        while session.is_fresh and time.monotonic() < deadline:
+            time.sleep(0.05)
 
-    # Wait for monitor check cycle
-    time.sleep(2.0)
-
-    # Monitor must NOT have reconciled: vector count unchanged, fresh is False
-    assert len(mgr.show_all()) == initial_vectors
-    assert session.is_fresh is False
-    assert session.status == SYNC_STATE_STALE
-
-    # Clean shutdown
-    session.close()
+        # Monitor must NOT have reconciled: vector count unchanged, fresh is False
+        assert len(mgr.show_all()) == initial_vectors
+        assert session.is_fresh is False
+        assert session.status == SYNC_STATE_STALE
+    finally:
+        # Clean shutdown
+        session.close()
 
 
 # ==============================================================================
