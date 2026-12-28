@@ -87,26 +87,36 @@ def tkinter_pick(purpose: str):
     return (STATUS_CONFIGURED, str(result["path"]), "")
 
 
-def validate_purpose(purpose: str, path: str,
-                     paths=None, allow_test_output: bool = False,
-                     source_mode: str = "",
-                     session_destinations: dict | None = None) -> tuple:
-    """Backend-authoritative validation of one selected path.
+def _lookup_path(mapping: dict | None, section: str, key: str) -> str:
+    if not isinstance(mapping, dict):
+        return ""
+    sub = mapping.get(section)
+    if not isinstance(sub, dict):
+        return ""
+    val = sub.get(key)
+    return val.strip() if isinstance(val, str) else ""
 
-    Returns ``(status, display, reason)``. Reuses the existing guards:
-    ``check_staging_eligible``, ``check_audit_eligible``,
-    ``check_vector_store_eligible``; other purposes get the established
-    basic directory/containment validation used by the CLI.
+
+def validate_purpose_detailed(
+    purpose: str,
+    path: str,
+    paths=None,
+    allow_test_output: bool = False,
+    source_mode: str = "",
+    session_destinations: dict | None = None,
+    configured_paths: dict | None = None,
+) -> dict:
+    """Backend-authoritative validation returning structured rejection metadata.
+
+    Returns ``{"status", "display", "reason", "error_code", "conflict_folders"}``.
     """
     from src.living_authenticity.knowledge.integration.guard import (
+        _resolves_identically,
         check_audit_eligible,
-        check_roots_disjoint,
         check_staging_eligible,
         is_test_mode_authorized,
-        resolve_authorized_audit_failed,
-        resolve_authorized_audit_passed,
-        resolve_authorized_audit_root,
-        resolve_authorized_staging_root,
+        resolve_audit_guarded_roots,
+        resolve_data_root,
         resolve_guarded_roots,
     )
     from src.living_authenticity.security.path_boundary import (
@@ -115,112 +125,272 @@ def validate_purpose(purpose: str, path: str,
     )
 
     if not isinstance(path, str) or not path.strip():
-        return (STATUS_INVALID, "", "empty path")
-    symlink_part = find_symlink_component(path)
+        return {
+            "status": STATUS_INVALID,
+            "display": "",
+            "reason": "empty path",
+            "error_code": "folder_empty_path",
+            "conflict_folders": [],
+        }
+    clean_selected = path.strip()
+    symlink_part = find_symlink_component(clean_selected)
     if symlink_part is not None:
-        return (STATUS_INVALID, "", f"selected path is a symlink or junction: {symlink_part}")
-    candidate = Path(path.strip()).expanduser()
+        return {
+            "status": STATUS_INVALID,
+            "display": "",
+            "reason": f"selected path is a symlink or junction: {symlink_part}",
+            "error_code": "folder_symlink_rejected",
+            "conflict_folders": [],
+        }
+    candidate = Path(clean_selected).expanduser()
     if candidate.is_symlink():
-        return (STATUS_INVALID, "", "selected path is a symlink")
+        return {
+            "status": STATUS_INVALID,
+            "display": "",
+            "reason": "selected path is a symlink",
+            "error_code": "folder_symlink_rejected",
+            "conflict_folders": [],
+        }
     if not candidate.is_dir():
-        return (STATUS_INVALID, "",
-                "selected path is not an existing directory")
+        return {
+            "status": STATUS_INVALID,
+            "display": "",
+            "reason": "selected path is not an existing directory",
+            "error_code": "folder_not_directory",
+            "conflict_folders": [],
+        }
+    display = display_for(clean_selected)
     test_output_root = (REPOSITORY_ROOT / "tests" / "output").resolve()
     candidate_resolved = candidate.expanduser().resolve()
-    is_inside_repo = PathBoundary(str(REPOSITORY_ROOT)).is_allowed(path)
+    is_inside_repo = PathBoundary(str(REPOSITORY_ROOT)).is_allowed(clean_selected)
     is_strict_descendant = (
         test_output_root in candidate_resolved.parents
         and candidate_resolved != test_output_root
     )
     is_test_auth = bool(allow_test_output) and is_test_mode_authorized(allow_test_output)
-    if is_inside_repo:
-        if not (is_test_auth and is_strict_descendant):
-            return (STATUS_INVALID, "",
-                    "selected path is inside the repository workspace")
+    if is_inside_repo and not (is_test_auth and is_strict_descendant):
+        return {
+            "status": STATUS_INVALID,
+            "display": display,
+            "reason": "selected path is inside the repository workspace",
+            "error_code": "folder_inside_repository",
+            "conflict_folders": [purpose, "repository"],
+        }
 
-    guarded = resolve_guarded_roots(paths)
     data = paths if isinstance(paths, dict) else {}
+    cfg_src = configured_paths if isinstance(configured_paths, dict) else data
     sess = session_destinations if isinstance(session_destinations, dict) else {}
 
-    def _sess_or(key: str, fallback) -> str:
+    def _sess_or(key: str, fallback: str) -> str:
         s_val = sess.get(key)
         if isinstance(s_val, str) and s_val.strip():
             return s_val.strip()
         return fallback.strip() if isinstance(fallback, str) else ""
 
-    raw_vault = _sess_or(
-        "vault",
-        (
-            data.get("obsidian", {}).get("vault", "")
-            if isinstance(data.get("obsidian"), dict) else ""
-        ) or (
-            data.get("vault", {}).get("root", "")
-            if isinstance(data.get("vault"), dict) else ""
+    selected_roles = {
+        "vault": _sess_or(
+            "vault",
+            _lookup_path(cfg_src, "obsidian", "vault")
+            or _lookup_path(cfg_src, "vault", "root"),
         ),
-    )
-    raw_staging = _sess_or("staging", resolve_authorized_staging_root(data))
-    raw_audit = _sess_or("audit", resolve_authorized_audit_root(data))
-    raw_vdb = _sess_or(
-        "vector_db",
-        (
-            data.get("vector_db", {}).get("lancedb", "")
-            if isinstance(data.get("vector_db"), dict) else ""
-        ) or (
-            data.get("vector_db", {}).get("root", "")
-            if isinstance(data.get("vector_db"), dict) else ""
+        "staging": _sess_or("staging", _lookup_path(cfg_src, "staging", "root")),
+        "audit": _sess_or("audit", _lookup_path(cfg_src, "audit", "root")),
+        "vector_db": _sess_or(
+            "vector_db",
+            _lookup_path(cfg_src, "vector_db", "lancedb")
+            or _lookup_path(cfg_src, "vector_db", "root"),
         ),
-    )
-    if purpose in ("vault", "staging", "audit", "vector_db"):
-        clean_selected = path.strip()
-        disjoint_ok, disjoint_reason, _disjoint_check = check_roots_disjoint(
-            staging_root=clean_selected if purpose == "staging" else raw_staging,
-            audit_root=clean_selected if purpose == "audit" else raw_audit,
-            vector_db_path=clean_selected if purpose == "vector_db" else raw_vdb,
-            vault_root=clean_selected if purpose == "vault" else raw_vault,
-        )
-        if not disjoint_ok:
-            return (STATUS_INVALID, display_for(path), disjoint_reason)
+        "embedding_model": _sess_or(
+            "embedding_model",
+            _lookup_path(cfg_src, "models", "bge_m3"),
+        ),
+        "local_llm": _sess_or(
+            "local_llm",
+            _lookup_path(cfg_src, "models", "local_llm"),
+        ),
+    }
 
+    # 1. Pairwise disjointness across all six user-selectable folders.
+    if purpose in selected_roles:
+        for other_role, other_path in selected_roles.items():
+            if other_role == purpose or not other_path:
+                continue
+            try:
+                overlaps = (
+                    PathBoundary(clean_selected).is_allowed(other_path)
+                    or PathBoundary(other_path).is_allowed(clean_selected)
+                )
+            except Exception:
+                continue
+            if overlaps:
+                return {
+                    "status": STATUS_INVALID,
+                    "display": display,
+                    "reason": f"{purpose} overlaps {other_role}",
+                    "error_code": "folder_overlap",
+                    "conflict_folders": [purpose, other_role],
+                }
+
+    # 2. Reject data.root itself (or any folder enclosing data.root).
+    data_root = resolve_data_root(data)
+    if data_root:
+        try:
+            is_data_root_conflict = (
+                _resolves_identically(clean_selected, data_root)
+                or PathBoundary(clean_selected).is_allowed(data_root)
+            )
+        except Exception:
+            is_data_root_conflict = False
+        if is_data_root_conflict:
+            return {
+                "status": STATUS_INVALID,
+                "display": display,
+                "reason": f"{purpose} overlaps data_root",
+                "error_code": "folder_overlap",
+                "conflict_folders": [purpose, "data_root"],
+            }
+
+    # 3. Reject overlap with non-selectable guarded roots (memory, zotero, exports, cache, models).
+    other_guarded: list[tuple[str, str]] = [
+        ("memory", _lookup_path(data, "memory", "root")),
+        ("zotero", _lookup_path(data, "zotero", "library")),
+        ("exports", _lookup_path(data, "exports", "root")),
+        ("cache", _lookup_path(data, "cache", "root")),
+    ]
+    models_root = _lookup_path(data, "models", "root")
+    if models_root:
+        other_guarded.append(("models", models_root))
+    if purpose != "embedding_model":
+        bge_path = _lookup_path(data, "models", "bge_m3")
+        if bge_path:
+            other_guarded.append(("models", bge_path))
+    if purpose != "local_llm":
+        llm_path = _lookup_path(data, "models", "local_llm")
+        if llm_path:
+            other_guarded.append(("models", llm_path))
+
+    for g_role, g_path in other_guarded:
+        if not g_path:
+            continue
+        try:
+            overlaps = (
+                PathBoundary(clean_selected).is_allowed(g_path)
+                or PathBoundary(g_path).is_allowed(clean_selected)
+            )
+        except Exception:
+            continue
+        if overlaps:
+            return {
+                "status": STATUS_INVALID,
+                "display": display,
+                "reason": f"{purpose} overlaps {g_role}",
+                "error_code": "folder_overlap",
+                "conflict_folders": [purpose, g_role],
+            }
+
+    # 4. Purpose-specific eligibility guards.
+    # For staging and audit, picking a new folder authorizes ONLY that exact
+    # folder once persisted (data.root itself and all guarded/selected overlaps
+    # were already rejected above). Execution-time guards stay strictly fail-closed.
     if purpose == "staging":
         eligible, reason, _check = check_staging_eligible(
-            path, guarded, resolve_authorized_staging_root(paths),
-            allow_test_output=allow_test_output)
-        return ((STATUS_CONFIGURED if eligible else STATUS_INVALID),
-                display_for(path), reason)
+            clean_selected,
+            guarded_roots=resolve_guarded_roots(data),
+            authorized_staging_root=clean_selected,
+            allow_test_output=allow_test_output,
+            data_root=data_root,
+        )
+        return {
+            "status": STATUS_CONFIGURED if eligible else STATUS_INVALID,
+            "display": display,
+            "reason": reason,
+            "error_code": "" if eligible else "folder_ineligible",
+            "conflict_folders": [],
+        }
     if purpose == "audit":
         eligible, reason, _check = check_audit_eligible(
-            path, guarded,
-            resolve_authorized_audit_root(paths),
-            resolve_authorized_audit_passed(paths),
-            resolve_authorized_audit_failed(paths),
-            allow_test_output=allow_test_output)
-        return ((STATUS_CONFIGURED if eligible else STATUS_INVALID),
-                display_for(path), reason)
+            clean_selected,
+            guarded_roots=resolve_audit_guarded_roots(data),
+            authorized_audit_root=clean_selected,
+            authorized_passed="",
+            authorized_failed="",
+            allow_test_output=allow_test_output,
+            data_root=data_root,
+        )
+        return {
+            "status": STATUS_CONFIGURED if eligible else STATUS_INVALID,
+            "display": display,
+            "reason": reason,
+            "error_code": "" if eligible else "folder_ineligible",
+            "conflict_folders": [],
+        }
     if purpose == "vector_db":
         from src.living_authenticity.knowledge.integration.vector import (
             check_vector_store_eligible,
             resolve_production_vector_db,
         )
-        data = paths if isinstance(paths, dict) else {}
-        vault_value = data.get("obsidian", {}).get("vault", "")
-        vault = vault_value if isinstance(vault_value, str) else ""
         prod_vdb = (
             resolve_production_vector_db(data)
             if (allow_test_output or source_mode == "examples")
             else ""
         )
         eligible, reason, _check = check_vector_store_eligible(
-            path,
+            clean_selected,
             prod_vdb,
-            vault,
-            resolve_authorized_audit_root(data),
-            resolve_authorized_staging_root(data),
-            allow_test_output=allow_test_output)
-        return ((STATUS_CONFIGURED if eligible else STATUS_INVALID),
-                display_for(path), reason)
+            selected_roles["vault"],
+            selected_roles["audit"],
+            selected_roles["staging"],
+            allow_test_output=allow_test_output,
+        )
+        error_code = ""
+        conflict_folders: list[str] = []
+        if not eligible:
+            if "production vector database" in reason.lower():
+                error_code = "folder_overlap"
+                conflict_folders = ["vector_db", "production_vector_db"]
+            else:
+                error_code = "folder_ineligible"
+        return {
+            "status": STATUS_CONFIGURED if eligible else STATUS_INVALID,
+            "display": display,
+            "reason": reason,
+            "error_code": error_code,
+            "conflict_folders": conflict_folders,
+        }
+
     # vault / local_llm / embedding_model: validated as a usable external
-    # directory (existence, non-symlink, containment) — backend-owned.
-    return (STATUS_CONFIGURED, display_for(path), "")
+    # non-symlink directory disjoint from all other folders.
+    return {
+        "status": STATUS_CONFIGURED,
+        "display": display,
+        "reason": "",
+        "error_code": "",
+        "conflict_folders": [],
+    }
+
+
+def validate_purpose(purpose: str, path: str,
+                     paths=None, allow_test_output: bool = False,
+                     source_mode: str = "",
+                     session_destinations: dict | None = None,
+                     configured_paths: dict | None = None) -> tuple:
+    """Backend-authoritative validation of one selected path.
+
+    Returns ``(status, display, reason)``. Reuses the existing guards:
+    ``check_staging_eligible``, ``check_audit_eligible``,
+    ``check_vector_store_eligible``; other purposes get the established
+    basic directory/containment validation.
+    """
+    res = validate_purpose_detailed(
+        purpose,
+        path,
+        paths=paths,
+        allow_test_output=allow_test_output,
+        source_mode=source_mode,
+        session_destinations=session_destinations,
+        configured_paths=configured_paths,
+    )
+    return (res["status"], res["display"], res["reason"])
 
 
 def pick_and_validate(purpose: str, picker=None,
@@ -244,6 +414,7 @@ __all__ = [
     "normalize_purpose",
     "display_for",
     "tkinter_pick",
+    "validate_purpose_detailed",
     "validate_purpose",
     "pick_and_validate",
 ]

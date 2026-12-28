@@ -472,6 +472,15 @@ export function TopNav() {
               >
                 ● {t("ui.ai.cloudLlm")}
               </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                className={state.llmMode === "disabled" ? "selected" : ""}
+                aria-checked={state.llmMode === "disabled"}
+                onClick={() => setLlmMode("disabled")}
+              >
+                ● {t("ui.ai.disabledLlm")}
+              </button>
               {state.llmMode === "local" ? (
                 <>
                   <button type="button" role="menuitem" onClick={() => { if (liveAvailable) void pickLiveFolder("local_llm"); }}>
@@ -489,9 +498,9 @@ export function TopNav() {
                     {t("ui.nav.downloadGgufModels")}
                   </a>
                 </>
-              ) : (
+              ) : state.llmMode === "cloud" ? (
                 <span role="note" className="note">{t("ui.ai.cloudUnsupported")}</span>
-              )}
+              ) : null}
             </div>
           )}
         </div>

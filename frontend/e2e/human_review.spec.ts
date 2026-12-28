@@ -618,18 +618,20 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       localStorage.setItem("lae-welcome-dismissed", "1");
     });
 
+    const statePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+      { timeout: 15000 }
+    );
     await page.goto(info.url);
+    await statePromise;
     await expect(page).toHaveTitle(/LivingAuthenticity/);
     await expect(page.locator("#chat-composer-textarea")).toBeVisible();
 
     // Ensure application is connected and in Vault Mode
     await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
     const vaultBtn = page.locator("button.tab-vault");
-    if (!await vaultBtn.isVisible()) {
-      const testBtn = page.locator("button.tab-test");
-      if (await testBtn.isVisible()) {
-        await testBtn.click();
-      }
+    if (!(await vaultBtn.isVisible())) {
+      await page.locator("button.tab-test").click();
     }
     await expect(vaultBtn).toBeVisible({ timeout: 15000 });
 
@@ -739,6 +741,20 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     await expect(noiseDefensePill).toHaveAttribute("data-status", "completed", { timeout: 15000 });
     await expect(ingestionStage).toHaveAttribute("data-state", "completed", { timeout: 15000 });
     await expect(page.locator(".proposal-title")).toBeVisible({ timeout: 15000 });
+
+    // Cleanly cancel the open review run so later tests on the shared server start idle
+    await page.evaluate(async () => {
+      const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+      const hdr = { "X-LAE-Token": boot?.token || "", "Content-Type": "application/json" };
+      for (let i = 0; i < 30; i++) {
+        const st = await fetch("/api/state", { headers: hdr }).then((r) => r.json());
+        if (!st?.active_run_id) break;
+        if (i === 0) {
+          await fetch("/api/cancel", { method: "POST", headers: hdr, body: JSON.stringify({ run_id: st.active_run_id }) });
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    });
   });
 
   test("VAULT MODE: Authorize Sync from UI -> real POST /api/vault/sync/authorize with {} -> status fresh & Revoke", async ({ page }) => {
@@ -969,6 +985,137 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       }
     } finally {
       restoreCore();
+    }
+  });
+});
+
+test.describe("Folder Persistence Across Restart (Isolated Config)", () => {
+  async function spawnWithDataDir(dataDir: string, unconfigured: boolean): Promise<{
+    proc: child_process.ChildProcess;
+    info: ServerInfo & { vector_db_dir?: string; config_dir?: string };
+  }> {
+    const harnessScript = path.resolve(WORKSPACE_ROOT, "tests/e2e/e2e_server_harness.py");
+    const webRoot = path.resolve(WORKSPACE_ROOT, "frontend/dist");
+    const args = [harnessScript, "--web-root", webRoot, "--data-dir", dataDir];
+    if (unconfigured) args.push("--unconfigured");
+
+    const proc = child_process.spawn(PYTHON_PATH, args, {
+      cwd: WORKSPACE_ROOT,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const info = await new Promise<ServerInfo & { vector_db_dir?: string; config_dir?: string }>((resolve, reject) => {
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        void terminateProcess(proc).finally(() =>
+          reject(new Error(`Timeout waiting for isolated E2E server. Stderr: ${stderr}`))
+        );
+      }, 20000);
+      proc.stdout?.on("data", (chunk: { toString(enc?: string): string }) => {
+        stdout += chunk.toString("utf-8");
+        for (const line of stdout.split("\n")) {
+          if (line.startsWith("READY:")) {
+            clearTimeout(timer);
+            resolve(JSON.parse(line.slice(6)));
+            return;
+          }
+        }
+      });
+      proc.stderr?.on("data", (chunk: { toString(enc?: string): string }) => {
+        stderr += chunk.toString("utf-8");
+      });
+      proc.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Isolated E2E server exited prematurely (${code}). Stderr: ${stderr}`));
+      });
+    });
+    return { proc, info };
+  }
+
+  test("select vault, staging, audit, vector_db -> saves to isolated paths.local.yaml -> restart keeps all four", async ({ browser }) => {
+    const dataDir = path.resolve(
+      AUTHORIZED_TEST_OUTPUT_DIR,
+      `.e2e_persist_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    );
+    fs.mkdirSync(dataDir, { recursive: true });
+    let activeProc: child_process.ChildProcess | null = null;
+    try {
+      // 1. Start fresh unconfigured server backed by isolated _e2e_config/paths.local.yaml
+      const run1 = await spawnWithDataDir(dataDir, true);
+      activeProc = run1.proc;
+      expect(run1.info.config_dir).toBeTruthy();
+
+      const ctx1 = await browser.newContext();
+      await ctx1.addInitScript(() => {
+        localStorage.setItem("lae-welcomed", "1");
+        localStorage.setItem("lae-first-vault", "1");
+        localStorage.setItem("lae-first-staging", "1");
+        localStorage.setItem("lae-first-audit", "1");
+        localStorage.setItem("lae-first-db", "1");
+      });
+      const page1 = await ctx1.newPage();
+      await page1.goto(run1.info.url);
+
+      // Initially unconfigured
+      await expect(page1.locator("button.tab-staging")).toContainText("Not configured");
+      await expect(page1.locator("button.tab-audits")).toContainText("Not configured");
+
+      // Select all 4 folders via real UI controls
+      await page1.locator("button.tab-test").click();
+      await expect(page1.locator("button.tab-vault")).toContainText("synthetic_vault", { timeout: 10000 });
+
+      await page1.locator("button.tab-staging").click();
+      await expect(page1.locator("button.tab-staging")).toContainText("staging", { timeout: 10000 });
+
+      await page1.locator("button.tab-audits").click();
+      await expect(page1.locator("button.tab-audits")).toContainText("audit", { timeout: 10000 });
+
+      await page1.locator("button.menu-btn", { hasText: /Database/i }).click();
+      await page1.locator('button[role="menuitem"]', { hasText: /Database location/i }).click();
+      await expect(page1.locator('button[role="menuitem"]', { hasText: /Database location/i })).toContainText("vector_db", { timeout: 10000 });
+
+      await ctx1.close();
+
+      // Verify isolated paths.local.yaml really saved all four entries
+      const savedYamlPath = path.join(run1.info.config_dir!, "paths.local.yaml");
+      expect(fs.existsSync(savedYamlPath)).toBe(true);
+      const savedYaml = fs.readFileSync(savedYamlPath, "utf-8");
+      expect(savedYaml).toContain("synthetic_vault");
+      expect(savedYaml).toContain("staging");
+      expect(savedYaml).toContain("audit");
+      expect(savedYaml).toContain("vector_db");
+
+      // 2. Restart server using the same isolated dataDir (keeps saved paths.local.yaml)
+      await terminateProcess(run1.proc);
+      activeProc = null;
+
+      const run2 = await spawnWithDataDir(dataDir, true);
+      activeProc = run2.proc;
+
+      const ctx2 = await browser.newContext();
+      await ctx2.addInitScript(() => {
+        localStorage.setItem("lae-welcomed", "1");
+        localStorage.setItem("lae-first-vault", "1");
+        localStorage.setItem("lae-first-staging", "1");
+        localStorage.setItem("lae-first-audit", "1");
+        localStorage.setItem("lae-first-db", "1");
+      });
+      const page2 = await ctx2.newPage();
+      await page2.goto(run2.info.url);
+
+      // All four folders must reload from isolated paths.local.yaml after restart
+      await expect(page2.locator("button.tab-vault")).toContainText("synthetic_vault", { timeout: 10000 });
+      await expect(page2.locator("button.tab-staging")).toContainText("staging", { timeout: 10000 });
+      await expect(page2.locator("button.tab-audits")).toContainText("audit", { timeout: 10000 });
+      await page2.locator("button.menu-btn", { hasText: /Database/i }).click();
+      await expect(page2.locator('button[role="menuitem"]', { hasText: /Database location/i })).toContainText("vector_db", { timeout: 10000 });
+
+      await ctx2.close();
+    } finally {
+      if (activeProc) {
+        await terminateProcess(activeProc);
+      }
+      await removeDirSafely(dataDir);
     }
   });
 });

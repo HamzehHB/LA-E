@@ -8,7 +8,7 @@ import uuid
 import lancedb
 import pyarrow as pa
 
-from Config.settings import PATHS
+from Config.settings import load_paths
 from src.living_authenticity.database.schema import KNOWLEDGE_VECTOR_SCHEMA
 from src.living_authenticity.security.path_boundary import (
     PathOutsideBoundaryError,
@@ -43,7 +43,7 @@ class VaultMetadataCorruptionError(VaultMetadataError):
 
 class LanceDBManager:
     def __init__(self, db_path=None):
-        target = db_path if db_path is not None else PATHS["vector_db"]["lancedb"]
+        target = db_path if db_path is not None else load_paths()["vector_db"]["lancedb"]
         try:
             validated_target = validate_no_symlink_path(
                 target,

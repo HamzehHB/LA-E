@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 
@@ -23,7 +24,12 @@ if str(WORKSPACE_ROOT) not in sys.path:
 
 import Config.settings as _cfg_settings
 
-# Isolate local config files so E2E runs deterministically in EN and never mutates Config/*.local.yaml
+# Isolate local config files so E2E runs deterministically in EN and never mutates Config/*.local.yaml.
+# Individual runs redirect CONFIG_DIR into their own data_dir/_e2e_config and enable real saves there.
+_REAL_CONFIG_DIR = (WORKSPACE_ROOT / "Config").resolve()
+_ORIG_SAVE_PATHS_LOCAL = _cfg_settings.save_paths_local
+_ORIG_SAVE_LLM_LOCAL = _cfg_settings.save_llm_local
+_ORIG_SAVE_LOC_LOCAL = _cfg_settings.save_localization_local
 _cfg_settings.load_languages = lambda *a, **k: {"language": {"app": "en", "staging": "en", "audit": "en"}}
 _cfg_settings.save_localization_local = lambda *a, **k: None
 _cfg_settings.save_paths_local = lambda *a, **k: None
@@ -96,6 +102,8 @@ def main() -> None:
                         help="Path to built frontend dist directory")
     parser.add_argument("--data-dir", type=str, default="",
                         help="Path to temporary data directory for staging and audit")
+    parser.add_argument("--unconfigured", action="store_true",
+                        help="Boot Launcher from isolated _e2e_config/paths.local.yaml only")
     args = parser.parse_args()
 
     web_root = Path(args.web_root).resolve()
@@ -134,6 +142,32 @@ def main() -> None:
     data_dir = real_data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create an isolated Config directory inside data_dir so real saves work
+    # in E2E tests (including restart persistence) without ever touching Config/*.local.yaml.
+    e2e_config_dir = data_dir / "_e2e_config"
+    e2e_config_dir.mkdir(parents=True, exist_ok=True)
+    assert e2e_config_dir.resolve() != _REAL_CONFIG_DIR, "Refusing to use real Config dir in E2E"
+    for tmpl in (
+        _cfg_settings.PATHS_EXAMPLE_FILE,
+        _cfg_settings.LLM_EXAMPLE_FILE,
+        _cfg_settings.LOCALIZATION_EXAMPLE_FILE,
+        _cfg_settings.MODELS_FILE,
+    ):
+        src = _REAL_CONFIG_DIR / tmpl
+        dst = e2e_config_dir / tmpl
+        if src.is_file() and not dst.is_file():
+            shutil.copy2(src, dst)
+    _cfg_settings.CONFIG_DIR = e2e_config_dir
+    _cfg_settings.save_paths_local = lambda updates, config_dir=None: _ORIG_SAVE_PATHS_LOCAL(
+        updates, config_dir=e2e_config_dir
+    )
+    _cfg_settings.save_llm_local = lambda updates, config_dir=None: _ORIG_SAVE_LLM_LOCAL(
+        updates, config_dir=e2e_config_dir
+    )
+    _cfg_settings.save_localization_local = lambda updates, config_dir=None: _ORIG_SAVE_LOC_LOCAL(
+        updates, config_dir=e2e_config_dir
+    )
+
     staging_dir = data_dir / "staging"
     staging_dir.mkdir(parents=True, exist_ok=True)
     audit_dir = data_dir / "audit"
@@ -164,18 +198,20 @@ def main() -> None:
             return ("configured", str(embedding_model_dir), "")
         return ("cancelled", "", "cancelled")
 
+    launcher_paths = None if args.unconfigured else {
+        "staging": {"root": str(staging_dir)},
+        "audit": {
+            "root": str(audit_dir),
+            "passed": str(passed_dir),
+            "failed": str(failed_dir),
+        },
+        "vector_db": {"lancedb": str(vector_db_dir)},
+        "models": {"bge_m3": str(embedding_model_dir)},
+    }
+
     launcher = Launcher(
         web_root=str(web_root),
-        paths={
-            "staging": {"root": str(staging_dir)},
-            "audit": {
-                "root": str(audit_dir),
-                "passed": str(passed_dir),
-                "failed": str(failed_dir),
-            },
-            "vector_db": {"lancedb": str(vector_db_dir)},
-            "models": {"bge_m3": str(embedding_model_dir)},
-        },
+        paths=launcher_paths,
         pipeline_factory=None,
         synthesis_factory=lambda confirm=None, config=None: DynamicE2ESynthesis(),
         picker=test_picker,
@@ -196,6 +232,8 @@ def main() -> None:
         "staging_dir": str(staging_dir),
         "audit_dir": str(audit_dir),
         "vault_dir": str(vault_dir),
+        "vector_db_dir": str(vector_db_dir),
+        "config_dir": str(e2e_config_dir),
     }
     # Print unambiguous ready signal to stdout for Playwright runner
     print("READY:" + json.dumps(info), flush=True)

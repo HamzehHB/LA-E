@@ -270,6 +270,21 @@ GUARDED_PATH_KEYS = (
     "audit.root",
 )
 
+# Guarded roots checked against audit.root (excludes data.root itself so a
+# strict child of data.root can be authorized as audit.root while data.root
+# equality/enclosure and all sibling persistent roots remain rejected).
+AUDIT_GUARDED_PATH_KEYS = (
+    "models.bge_m3",
+    "models.local_llm",
+    "vector_db.lancedb",
+    "memory.root",
+    "obsidian.vault",
+    "zotero.library",
+    "exports.root",
+    "cache.root",
+    "audit.root",
+)
+
 # The single configuration key that may authorize a staging destination
 # inside guarded persistent data.
 STAGING_PATH_KEY = "staging.root"
@@ -302,6 +317,24 @@ def resolve_guarded_roots(config=None) -> tuple:
     data = config if isinstance(config, dict) else load_paths()
     roots = []
     for key in GUARDED_PATH_KEYS:
+        value = _lookup(data, key)
+        if isinstance(value, str) and value.strip():
+            roots.append(value)
+    return tuple(roots)
+
+
+def resolve_data_root(config=None) -> str:
+    """Return the configured ``data.root`` path, or ``""``."""
+    data = config if isinstance(config, dict) else load_paths()
+    value = _lookup(data, "data.root")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def resolve_audit_guarded_roots(config=None) -> tuple:
+    """Return guarded roots checked against ``audit.root`` (excluding ``data.root``)."""
+    data = config if isinstance(config, dict) else load_paths()
+    roots = []
+    for key in AUDIT_GUARDED_PATH_KEYS:
         value = _lookup(data, key)
         if isinstance(value, str) and value.strip():
             roots.append(value)
@@ -364,14 +397,16 @@ def _subroot_inside_audit(sub_root: str, authorized: str) -> tuple:
 def check_audit_eligible(audit_root, guarded_roots=(),
                          authorized_audit_root="", authorized_passed="",
                          authorized_failed="",
-                         allow_test_output: bool = False) -> tuple:
+                         allow_test_output: bool = False,
+                         data_root: str = "") -> tuple:
     """Return ``(eligible, reason, check)`` for one audit candidate.
 
     The candidate must be explicitly supplied, outside the repository,
     and resolve identically to the single config-declared ``audit.root``.
-    Overlap with any other guarded root (vault, staging, vector db) is
-    rejected so audit records can never share storage with source,
-    staging, or index data.
+    Overlap with ``data.root`` itself (equal or enclosing) or with any
+    other guarded root (vault, staging, vector db, memory, zotero,
+    exports, cache, models) is rejected so audit records can never share
+    storage with source, staging, model, or index data.
 
     If ``authorized_passed`` or ``authorized_failed`` are provided, they
     are also validated to resolve inside the audit root (not equal to it).
@@ -394,6 +429,9 @@ def check_audit_eligible(audit_root, guarded_roots=(),
     if is_inside_repo:
         if not (is_test_auth and is_strict_descendant):
             return (False, "audit inside repository workspace", "audit")
+    if isinstance(data_root, str) and data_root.strip():
+        if _resolves_identically(audit_root, data_root) or PathBoundary(audit_root).is_allowed(data_root):
+            return (False, "audit overlaps data_root", "audit")
     authorized = (
         authorized_audit_root.strip()
         if isinstance(authorized_audit_root, str) else ""
@@ -419,39 +457,62 @@ def check_audit_eligible(audit_root, guarded_roots=(),
     guarded = tuple(guarded_roots) if guarded_roots is not None else ()
     others = [root for root in guarded
               if not _resolves_identically(root, authorized)]
-    if others and PathBoundary(*others).is_allowed(audit_root):
-        return (False, "audit overlaps another guarded root", "audit")
+    for other in others:
+        try:
+            overlaps = (
+                PathBoundary(other).is_allowed(audit_root)
+                or PathBoundary(audit_root).is_allowed(other)
+            )
+        except Exception:
+            continue
+        if overlaps:
+            return (False, "audit overlaps another guarded root", "audit")
     return (True, "", "")
 
 
+def find_disjoint_conflict(roles: dict[str, str]) -> tuple[str, str] | None:
+    """Return the first ``(role_a, role_b)`` pair whose paths overlap.
+
+    Uses resolved-path bidirectional containment so equal, parent, and
+    child relationships (including via symlinks/junctions) are all caught.
+    """
+    items = [
+        (name, value.strip())
+        for name, value in roles.items()
+        if isinstance(value, str) and value.strip()
+    ]
+    for idx in range(len(items)):
+        first_name, first = items[idx]
+        for second_name, second in items[idx + 1:]:
+            try:
+                first_allows = PathBoundary(first).is_allowed(second)
+                second_allows = PathBoundary(second).is_allowed(first)
+            except Exception:
+                continue
+            if first_allows or second_allows:
+                return (first_name, second_name)
+    return None
+
+
 def check_roots_disjoint(staging_root="", audit_root="",
-                         vector_db_path="", vault_root="") -> tuple:
+                         vector_db_path="", vault_root="",
+                         embedding_model_root="",
+                         local_llm_root="") -> tuple:
     """Return ``(disjoint, reason, check)`` for configured persistent roots.
 
     Uses resolved-path comparison in both directions; any identical or
     containing relationship between distinct roots is rejected.
     """
-    pairs = (
-        ("staging", staging_root, "audit", audit_root),
-        ("staging", staging_root, "vector_db", vector_db_path),
-        ("staging", staging_root, "vault", vault_root),
-        ("audit", audit_root, "vector_db", vector_db_path),
-        ("audit", audit_root, "vault", vault_root),
-        ("vector_db", vector_db_path, "vault", vault_root),
-    )
-    for first_name, first, second_name, second in pairs:
-        if not (isinstance(first, str) and first.strip()):
-            continue
-        if not (isinstance(second, str) and second.strip()):
-            continue
-        try:
-            first_allows = PathBoundary(first).is_allowed(second)
-            second_allows = PathBoundary(second).is_allowed(first)
-        except Exception:
-            continue
-        if first_allows or second_allows:
-            return (False, first_name + " overlaps " + second_name,
-                    "paths")
+    conflict = find_disjoint_conflict({
+        "staging": staging_root,
+        "audit": audit_root,
+        "vector_db": vector_db_path,
+        "vault": vault_root,
+        "embedding_model": embedding_model_root,
+        "local_llm": local_llm_root,
+    })
+    if conflict is not None:
+        return (False, conflict[0] + " overlaps " + conflict[1], "paths")
     return (True, "", "")
 
 
@@ -469,13 +530,15 @@ def _resolves_identically(first, second) -> bool:
 
 def check_staging_eligible(staging_root, guarded_roots=(),
                            authorized_staging_root="",
-                           allow_test_output: bool = False) -> tuple:
+                           allow_test_output: bool = False,
+                           data_root: str = "") -> tuple:
     """Return ``(eligible, reason, check)`` for one staging candidate.
 
     ``staging_root`` must be explicitly supplied, exist, be a real
     directory, not be a symlink, and resolve outside the repository.
-    Inside guarded persistent data it is eligible only when it resolves
-    identically to the single config-declared ``staging.root``.
+    ``data.root`` itself (or any ancestor enclosing it) is always
+    rejected. Inside guarded persistent data it is eligible only when
+    it resolves identically to the single config-declared ``staging.root``.
     """
     if not isinstance(staging_root, str) or not staging_root.strip():
         return (False, "staging root missing", "destination")
@@ -495,6 +558,9 @@ def check_staging_eligible(staging_root, guarded_roots=(),
     if is_inside_repo:
         if not (is_test_auth and is_strict_descendant):
             return (False, "staging inside repository workspace", "destination")
+    if isinstance(data_root, str) and data_root.strip():
+        if _resolves_identically(staging_root, data_root) or PathBoundary(staging_root).is_allowed(data_root):
+            return (False, "staging overlaps data_root", "destination")
     guarded = tuple(guarded_roots) if guarded_roots is not None else ()
     if not guarded or not PathBoundary(*guarded).is_allowed(staging_root):
         return (True, "", "")

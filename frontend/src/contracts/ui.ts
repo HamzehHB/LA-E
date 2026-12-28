@@ -58,7 +58,7 @@ export type AppLanguage = "en" | "fa";
 export type RetrievalType = "lexical" | "semantic";
 
 /** @category ui-model */
-export type LlmMode = "local" | "cloud";
+export type LlmMode = "local" | "cloud" | "disabled";
 
 /** @category ui-model */
 export type StageVisualState =

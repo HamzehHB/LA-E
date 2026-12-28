@@ -165,7 +165,7 @@ def _derived_repository_paths() -> dict:
     }
 
 
-def load_paths(config_dir: Path | str = CONFIG_DIR) -> dict:
+def load_paths(config_dir: Path | str | None = None) -> dict:
     """Load the paths configuration for ``config_dir``.
 
     ``paths.example.yaml`` provides the defaults, an optional
@@ -173,7 +173,8 @@ def load_paths(config_dir: Path | str = CONFIG_DIR) -> dict:
     repository-internal locations (``project``, ``logs`` and
     ``prompts``) are always derived from the repository root.
     """
-
+    if config_dir is None:
+        config_dir = CONFIG_DIR
     config_dir = Path(config_dir)
 
     data = _load_yaml(config_dir / PATHS_EXAMPLE_FILE)
@@ -190,9 +191,25 @@ def load_paths(config_dir: Path | str = CONFIG_DIR) -> dict:
     return data
 
 
-def load_models(config_dir: Path | str = CONFIG_DIR) -> dict:
-    """Load and validate ``models.yaml`` from ``config_dir``."""
+def load_paths_local_raw(config_dir: Path | str | None = None) -> dict:
+    """Load only ``paths.local.yaml`` without merging ``paths.example.yaml``.
 
+    Returns an empty mapping when ``paths.local.yaml`` does not exist.
+    Used to determine which keys the user has actually configured,
+    without inspecting placeholder values from ``paths.example.yaml``.
+    """
+    if config_dir is None:
+        config_dir = CONFIG_DIR
+    local = Path(config_dir) / PATHS_LOCAL_FILE
+    if not local.is_file():
+        return {}
+    return _load_yaml(local)
+
+
+def load_models(config_dir: Path | str | None = None) -> dict:
+    """Load and validate ``models.yaml`` from ``config_dir``."""
+    if config_dir is None:
+        config_dir = CONFIG_DIR
     source = Path(config_dir) / MODELS_FILE
     data = _load_yaml(source)
 
@@ -235,7 +252,7 @@ def load_models(config_dir: Path | str = CONFIG_DIR) -> dict:
     return data
 
 
-def load_llm(config_dir: Path | str = CONFIG_DIR) -> dict:
+def load_llm(config_dir: Path | str | None = None) -> dict:
     """Load and validate ``llm.example.yaml`` with local overrides.
 
     Follows the same contract as :func:`load_paths`: the committed
@@ -244,7 +261,8 @@ def load_llm(config_dir: Path | str = CONFIG_DIR) -> dict:
     is a formal workflow component; ``provider`` selects only the
     implementation behind it.
     """
-
+    if config_dir is None:
+        config_dir = CONFIG_DIR
     config_dir = Path(config_dir)
     source = config_dir / LLM_EXAMPLE_FILE
     data = _load_yaml(source)
@@ -350,8 +368,13 @@ def save_paths_local(updates: dict, config_dir: Path | str | None = None) -> dic
     return PATHS
 
 
+_LLM_SUPPORTED_PROVIDERS = ("disabled", "ollama", "cloud")
+
+
 def save_llm_local(updates: dict, config_dir: Path | str | None = None) -> dict:
-    """Save updates to llm.local.yaml and reload."""
+    """Save updates to llm.local.yaml and reload (fail closed on unsupported provider)."""
+    if not isinstance(updates, dict):
+        raise ConfigError("llm updates must be a mapping.")
     if config_dir is None:
         config_dir = CONFIG_DIR
     config_dir = Path(config_dir)
@@ -361,6 +384,16 @@ def save_llm_local(updates: dict, config_dir: Path | str | None = None) -> dict:
         merged = _deep_merge(existing, updates)
     else:
         merged = _deep_merge(existing, {"llm": updates})
+    llm_section = merged.get("llm")
+    if isinstance(llm_section, dict) and "provider" in llm_section:
+        raw_provider = llm_section.get("provider")
+        normalized = raw_provider.strip().lower() if isinstance(raw_provider, str) else ""
+        if normalized not in _LLM_SUPPORTED_PROVIDERS:
+            raise ConfigError(
+                f"Unsupported llm.provider: {raw_provider!r} "
+                f"(supported: {', '.join(_LLM_SUPPORTED_PROVIDERS)})"
+            )
+        llm_section["provider"] = normalized
     with target.open("w", encoding="utf-8") as f:
         yaml.safe_dump(merged, f, sort_keys=False, allow_unicode=True)
     return load_llm(config_dir)
@@ -384,8 +417,10 @@ def save_localization_local(updates: dict, config_dir: Path | str | None = None)
     return LANGUAGES
 
 
-def reload_settings(config_dir: Path | str = CONFIG_DIR) -> tuple:
+def reload_settings(config_dir: Path | str | None = None) -> tuple:
     """Reload PATHS, MODELS, and LANGUAGES from disk."""
+    if config_dir is None:
+        config_dir = CONFIG_DIR
     global PATHS, MODELS, LANGUAGES
     PATHS = load_paths(config_dir)
     MODELS = load_models(config_dir)

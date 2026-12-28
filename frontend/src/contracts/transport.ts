@@ -35,6 +35,8 @@ export interface FolderPickResponse {
   /** Backend-computed safe display label; never an authority signal. */
   display: string;
   reason: string;
+  error_code?: string;
+  conflict_folders?: string[];
   validated_at: string;
 }
 
@@ -193,6 +195,8 @@ export interface StateResponse {
     status: FolderPickStatus;
     display: string;
     configured: boolean;
+    reason?: string;
+    error_code?: string;
   }>;
   llm: {
     provider: string;
@@ -200,6 +204,7 @@ export interface StateResponse {
     endpoint: string;
     local_available: boolean;
     cloud_available: boolean;
+    supported_providers?: string[];
   };
   active_run_id: string;
   paused_run: {

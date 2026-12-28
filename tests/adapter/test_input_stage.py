@@ -398,7 +398,8 @@ def test_load_knowledge_corpus_vault_mode_configured(tmp_path):
 
 
 def test_load_knowledge_corpus_vault_mode_unconfigured():
-    """When vault is not configured, Vault Mode reports honest status and returns empty baseline."""
+    """When vault is not configured in personal_vault mode, fail closed (no silent fallback)."""
+    from src.living_authenticity.adapter.app import AdapterError
     from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
 
     launcher = Launcher(
@@ -406,15 +407,10 @@ def test_load_knowledge_corpus_vault_mode_unconfigured():
         llm_config={"llm": {"provider": "disabled"}},
     )
     pipe = EvidenceFirstPipeline()
-    corpus_units, core_units, vault_ctx = launcher._load_knowledge_corpus("personal_vault", pipe, launcher.paths(), run_id="run-test-unconf")
+    with pytest.raises(AdapterError) as exc_info:
+        launcher._load_knowledge_corpus("personal_vault", pipe, launcher.paths(), run_id="run-test-unconf")
 
-    assert corpus_units == []
-    assert core_units == []
-    assert vault_ctx is None
-
-    events = launcher.events.since(0)
-    retrieval_ev = next(e for e in events if e.get("stage") == "retrieval" and "Vault Mode" in e.get("message", ""))
-    assert "not configured" in retrieval_ev["message"]
+    assert exc_info.value.error_code == "missing_vault_root"
 
 
 def test_count_letters_and_tokens_accuracy():

@@ -388,7 +388,7 @@ def _make_handler(launcher: Launcher):
                 return
             purpose = data.get("purpose")
             try:
-                status, display, reason = launcher.pick_folder(purpose)
+                res = launcher.pick_folder_detailed(purpose)
             except ValueError:
                 self._error(422, "validation_error",
                             "purpose must be a known folder purpose")
@@ -397,9 +397,14 @@ def _make_handler(launcher: Launcher):
                 self._error(400, exc.kind, exc.message, error_code=exc.error_code)
                 return
             self._send_json(200, {
-                "purpose": purpose, "status": status,
-                "display": display, "reason": reason,
-                "validated_at": _utcnow()})
+                "purpose": purpose,
+                "status": res["status"],
+                "display": res["display"],
+                "reason": res["reason"],
+                "error_code": res["error_code"],
+                "conflict_folders": res["conflict_folders"],
+                "validated_at": _utcnow(),
+            })
 
         def _handle_run(self):
             data = self._read_json()

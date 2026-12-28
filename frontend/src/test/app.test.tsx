@@ -8475,4 +8475,219 @@ describe("Part D — Current Audit readability (single stop reason, enlarged tog
     expect(enLines[4]).toContain("[input] input accepted (id=inp-123456abcdef, type=text, bytes=103)");
     enRender.unmount();
   });
+
+  it("localizes folder overlap pick rejections in en and fa naming both conflicting folders", async () => {
+    vi.stubGlobal("__LAE_BOOTSTRAP__", { token: "tok-folder-ov", instanceId: "inst-fo", version: "0.1.0" });
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "tok-folder-ov",
+      instanceId: "inst-fo",
+      version: "0.1.0",
+    };
+
+    const fetchSpy = vi.spyOn(window, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/folders/pick")) {
+        return new Response(
+          JSON.stringify({
+            purpose: "staging",
+            status: "invalid",
+            display: "vault",
+            reason: "staging overlaps vault",
+            error_code: "folder_overlap",
+            conflict_folders: ["staging", "vault"],
+            validated_at: new Date().toISOString(),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "living-authenticity",
+            version: "0.1.0",
+            instance_id: "inst-fo",
+            modes: {
+              source_mode: "personal_vault",
+              retrieval_mode: "lexical",
+              app_language: "fa",
+              staging_language: "en",
+              audit_language: "en",
+            },
+            folders: {
+              vault: { status: "invalid", display: "deleted_vault", configured: false, reason: "missing", error_code: "folder_not_directory" },
+              staging: { status: "unavailable", display: "", configured: false },
+              audit: { status: "unavailable", display: "", configured: false },
+              vector_db: { status: "unavailable", display: "", configured: false },
+              embedding_model: { status: "unavailable", display: "", configured: false },
+              local_llm: { status: "unavailable", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-fo" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return (
+        <div>
+          <span data-testid="vault-validity">{ctx.state.resources.vault.validity}</span>
+          <span data-testid="staging-reason">{ctx.state.resources.staging.reason}</span>
+          <span data-testid="live-error">{ctx.liveError || ""}</span>
+        </div>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Capture />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vault-validity").textContent).toBe("configured_invalid");
+    });
+
+    // In FA (hydrated from /api/state)
+    await act(async () => {
+      await ctx!.pickLiveFolder("staging");
+    });
+    expect(screen.getByTestId("staging-reason").textContent).toContain("استیجینگ");
+    expect(screen.getByTestId("staging-reason").textContent).toContain("مخزن");
+
+    // In EN
+    await act(async () => {
+      ctx!.setAppLanguage("en");
+    });
+    await act(async () => {
+      await ctx!.pickLiveFolder("staging");
+    });
+    expect(screen.getByTestId("staging-reason").textContent).toContain("Staging");
+    expect(screen.getByTestId("staging-reason").textContent).toContain("Vault");
+    expect(screen.getByTestId("live-error").textContent).toContain("Staging");
+    expect(screen.getByTestId("live-error").textContent).toContain("Vault");
+
+    fetchSpy.mockRestore();
+  });
+
+  it("hydrates llmMode from /api/state without writing and sends only supported providers", async () => {
+    vi.stubGlobal("__LAE_BOOTSTRAP__", { token: "tok-llm-prov", instanceId: "inst-llm", version: "0.1.0" });
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "tok-llm-prov",
+      instanceId: "inst-llm",
+      version: "0.1.0",
+    };
+
+    const configWrites: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(window, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/config")) {
+        configWrites.push(JSON.parse(String(init?.body || "{}")));
+        return new Response(JSON.stringify({ success: true, modes: {} }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "living-authenticity",
+            version: "0.1.0",
+            instance_id: "inst-llm",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "en",
+              staging_language: "en",
+              audit_language: "en",
+            },
+            folders: {
+              vault: { status: "unavailable", display: "", configured: false },
+              staging: { status: "unavailable", display: "", configured: false },
+              audit: { status: "unavailable", display: "", configured: false },
+              vector_db: { status: "unavailable", display: "", configured: false },
+              embedding_model: { status: "unavailable", display: "", configured: false },
+              local_llm: { status: "unavailable", display: "", configured: false },
+            },
+            llm: {
+              provider: "disabled",
+              model: "",
+              endpoint: "",
+              local_available: false,
+              cloud_available: false,
+              supported_providers: ["disabled", "ollama", "cloud"],
+            },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-llm" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return <span data-testid="llm-mode">{ctx.state.llmMode}</span>;
+    }
+
+    render(
+      <StoreProvider>
+        <Capture />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("llm-mode").textContent).toBe("disabled");
+    });
+    expect(configWrites).toEqual([]);
+
+    // Redundant click on already-selected mode sends no write
+    await act(async () => {
+      ctx!.setLlmMode("disabled");
+    });
+    expect(configWrites).toEqual([]);
+
+    // Switching sends strictly supported provider names (never llama_cpp)
+    await act(async () => {
+      ctx!.setLlmMode("local");
+    });
+    await act(async () => {
+      ctx!.setLlmMode("cloud");
+    });
+    await act(async () => {
+      ctx!.setLlmMode("disabled");
+    });
+    expect(configWrites).toEqual([
+      { llm: { provider: "ollama" } },
+      { llm: { provider: "cloud" } },
+      { llm: { provider: "disabled" } },
+    ]);
+
+    fetchSpy.mockRestore();
+  });
 });

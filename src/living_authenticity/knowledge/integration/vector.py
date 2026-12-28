@@ -15,11 +15,6 @@ from typing import Any
 
 from Config.settings import ROOT as REPOSITORY_ROOT
 from Config.settings import load_paths
-from src.living_authenticity.database.lancedb_manager import LanceDBManager
-from src.living_authenticity.embedding.service import EmbeddingService
-from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
-    LanceDBVectorRetriever,
-)
 from src.living_authenticity.security.path_boundary import (
     PathBoundary,
     PathOutsideBoundaryError,
@@ -133,6 +128,11 @@ def build_vector_components(vector_db_path, embedder=None, model_path=None,
     ``model_path``; tests inject a deterministic stub embedder instead
     so the tracked suite needs no model files.
     """
+    from src.living_authenticity.database.lancedb_manager import LanceDBManager
+    from src.living_authenticity.embedding.service import EmbeddingService
+    from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
+        LanceDBVectorRetriever,
+    )
     try:
         validated_db_path = validate_no_symlink_path(
             vector_db_path,

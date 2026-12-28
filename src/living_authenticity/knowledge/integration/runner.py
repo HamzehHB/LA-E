@@ -649,9 +649,11 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
     from src.living_authenticity.knowledge.governance.approval.explicit_gate import (
         ExplicitApprovalGate,
     )
-    from .guard import (check_audit_eligible, resolve_authorized_audit_root,
+    from .guard import (check_audit_eligible, resolve_audit_guarded_roots,
+                        resolve_authorized_audit_root,
                         resolve_authorized_audit_passed,
-                        resolve_authorized_audit_failed)
+                        resolve_authorized_audit_failed,
+                        resolve_data_root)
 
     guarded = tuple(guarded_roots) if guarded_roots is not None else resolve_guarded_roots()
     authorized = (
@@ -678,10 +680,25 @@ def run_bounded_integration(source_root, staging_root, pipeline=None,
     elif isinstance(audit_root, str) and audit_root.strip():
         if audit_requested is None:
             audit_requested = True
+        # Guard audit_root against non-data.root guarded roots and data.root equality/enclosure
+        # so an explicitly authorized strict child of data.root works without bypassing guards.
+        audit_data_root = resolve_data_root() if guarded_roots is None else ""
+        if guarded_roots is None:
+            audit_guarded = resolve_audit_guarded_roots()
+        else:
+            configured_data_root = resolve_data_root()
+            if configured_data_root:
+                audit_guarded = tuple(
+                    r for r in guarded if r != configured_data_root
+                )
+                audit_data_root = configured_data_root
+            else:
+                audit_guarded = guarded
         audit_ok, audit_reason, _audit_check = check_audit_eligible(
-            audit_root, guarded, authorized_audit,
+            audit_root, audit_guarded, authorized_audit,
             authorized_passed, authorized_failed,
-            allow_test_output=is_test)
+            allow_test_output=is_test,
+            data_root=audit_data_root)
         if not audit_ok:
             return IntegrationRunReport(
                 source_root=source_root if isinstance(source_root, str) else "",

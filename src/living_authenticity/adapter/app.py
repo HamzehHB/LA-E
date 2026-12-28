@@ -312,6 +312,7 @@ class Launcher:
         # keyed by the superseded proposal hash. Memory only; consumed once.
         self._pending_edits: dict = {}
         self._paths = paths
+        self._explicit_paths_provided = paths is not None
         self._llm_config = llm_config
         self._web_root = web_root
         self._synthesis_factory = synthesis_factory
@@ -365,43 +366,86 @@ class Launcher:
     def _vault_sync_session(self, value: Any) -> None:
         self._vault_sync_session_instance = value
 
-    def _bootstrap_from_paths(self) -> None:
-        """Initialize session destinations from valid configured paths if present on disk."""
+    def _configured_paths_source(self) -> dict:
+        """Return only user-configured paths (local YAML or explicit test paths).
+
+        When ``paths`` was not explicitly injected, reads ONLY
+        ``Config/paths.local.yaml`` without merging ``paths.example.yaml``.
+        An absent key means unconfigured — no placeholder string matching.
+        """
+        if self._explicit_paths_provided:
+            return self._paths if isinstance(self._paths, dict) else {}
         try:
-            paths = self.paths()
+            from Config.settings import load_paths_local_raw
+
+            raw = load_paths_local_raw()
+            return raw if isinstance(raw, dict) else {}
         except Exception:
-            return
-        if not isinstance(paths, dict):
+            return {}
+
+    @staticmethod
+    def _cfg_str(source: dict, section: str, key: str) -> str:
+        if not isinstance(source, dict):
+            return ""
+        sub = source.get(section)
+        if not isinstance(sub, dict):
+            return ""
+        val = sub.get(key)
+        return val.strip() if isinstance(val, str) else ""
+
+    def _configured_path_for(self, purpose: str, source: dict | None = None) -> str:
+        """Return session destination or user-configured path for ``purpose``."""
+        sess = self.session_destination(purpose)
+        if sess:
+            return sess
+        cfg = source if isinstance(source, dict) else self._configured_paths_source()
+        if purpose == "vault":
+            return self._cfg_str(cfg, "obsidian", "vault") or self._cfg_str(cfg, "vault", "root")
+        if purpose == "staging":
+            return self._cfg_str(cfg, "staging", "root")
+        if purpose == "audit":
+            return self._cfg_str(cfg, "audit", "root")
+        if purpose == "vector_db":
+            return self._cfg_str(cfg, "vector_db", "lancedb") or self._cfg_str(cfg, "vector_db", "root")
+        if purpose == "embedding_model":
+            return self._cfg_str(cfg, "models", "bge_m3")
+        if purpose == "local_llm":
+            return self._cfg_str(cfg, "models", "local_llm")
+        return ""
+
+    def _bootstrap_from_paths(self) -> None:
+        """Initialize session destinations from valid user-configured paths."""
+        local_cfg = self._configured_paths_source()
+        if not isinstance(local_cfg, dict):
             return
         from src.living_authenticity.security.path_boundary import (
             find_symlink_component,
         )
-        vault = paths.get("obsidian", {}).get("vault", "")
-        if isinstance(vault, str) and vault.strip():
-            candidate = Path(vault.strip())
+        vault = self._cfg_str(local_cfg, "obsidian", "vault") or self._cfg_str(local_cfg, "vault", "root")
+        if vault:
+            # Stay in personal_vault mode even if the configured folder was
+            # deleted or became invalid — never fall back silently to examples.
+            self._active_source_mode = "personal_vault"
+            candidate = Path(vault)
             if find_symlink_component(candidate) is None and candidate.is_dir():
                 self._session_destinations["vault"] = str(candidate)
-                self._active_source_mode = "personal_vault"
-        staging = paths.get("staging", {}).get("root", "")
-        if isinstance(staging, str) and staging.strip():
-            candidate = Path(staging.strip())
-            if find_symlink_component(candidate) is None and candidate.is_dir():
-                self._session_destinations["staging"] = str(candidate)
-        audit = paths.get("audit", {}).get("root", "")
-        if isinstance(audit, str) and audit.strip():
-            candidate = Path(audit.strip())
-            if find_symlink_component(candidate) is None and candidate.is_dir():
-                self._session_destinations["audit"] = str(candidate)
-        vector_db = paths.get("vector_db", {}).get("lancedb", "")
-        if isinstance(vector_db, str) and vector_db.strip():
-            candidate = Path(vector_db.strip())
-            if find_symlink_component(candidate) is None and candidate.is_dir():
-                self._session_destinations["vector_db"] = str(candidate)
-        bge_m3 = paths.get("models", {}).get("bge_m3", "")
-        if isinstance(bge_m3, str) and bge_m3.strip():
-            candidate = Path(bge_m3.strip())
-            if find_symlink_component(candidate) is None and candidate.exists():
-                self._session_destinations["embedding_model"] = str(candidate)
+        for purpose, path_str in (
+            ("staging", self._cfg_str(local_cfg, "staging", "root")),
+            ("audit", self._cfg_str(local_cfg, "audit", "root")),
+            (
+                "vector_db",
+                self._cfg_str(local_cfg, "vector_db", "lancedb")
+                or self._cfg_str(local_cfg, "vector_db", "root"),
+            ),
+            ("embedding_model", self._cfg_str(local_cfg, "models", "bge_m3")),
+            ("local_llm", self._cfg_str(local_cfg, "models", "local_llm")),
+        ):
+            if not path_str:
+                continue
+            candidate = Path(path_str)
+            exists_ok = candidate.exists() if purpose == "embedding_model" else candidate.is_dir()
+            if find_symlink_component(candidate) is None and exists_ok:
+                self._session_destinations[purpose] = str(candidate)
         try:
             from Config.settings import load_languages
             langs = load_languages()
@@ -781,30 +825,23 @@ class Launcher:
         return hist_source, hist_input_type, hist_input_id
 
     def _resolve_configured_roots(self, paths: dict | None = None) -> dict[str, str]:
-        """Resolve non-empty configured roots (session destination takes precedence)."""
-        from src.living_authenticity.knowledge.integration.guard import (
-            resolve_authorized_audit_root,
-            resolve_authorized_staging_root,
-        )
+        """Resolve non-empty configured roots (session destination takes precedence).
 
-        cfg = paths if isinstance(paths, dict) else self.paths()
-        vault_val = (
-            self.session_destination("vault")
-            or (cfg.get("obsidian", {}).get("vault", "") if isinstance(cfg.get("obsidian"), dict) else "")
-            or (cfg.get("vault", {}).get("root", "") if isinstance(cfg.get("vault"), dict) else "")
-        )
-        staging_val = self.session_destination("staging") or resolve_authorized_staging_root(cfg)
-        audit_val = self.session_destination("audit") or resolve_authorized_audit_root(cfg)
-        vdb_val = (
-            self.session_destination("vector_db")
-            or (cfg.get("vector_db", {}).get("lancedb", "") if isinstance(cfg.get("vector_db"), dict) else "")
-            or (cfg.get("vector_db", {}).get("root", "") if isinstance(cfg.get("vector_db"), dict) else "")
+        When ``paths`` was not explicitly injected (real app runtime), falls back
+        ONLY to ``Config/paths.local.yaml`` rather than ``paths.example.yaml``.
+        """
+        cfg = (
+            paths
+            if (isinstance(paths, dict) and self._explicit_paths_provided)
+            else self._configured_paths_source()
         )
         return {
-            "vault": vault_val.strip() if isinstance(vault_val, str) else "",
-            "staging": staging_val.strip() if isinstance(staging_val, str) else "",
-            "audit": audit_val.strip() if isinstance(audit_val, str) else "",
-            "vector_db": vdb_val.strip() if isinstance(vdb_val, str) else "",
+            "vault": self._configured_path_for("vault", cfg),
+            "staging": self._configured_path_for("staging", cfg),
+            "audit": self._configured_path_for("audit", cfg),
+            "vector_db": self._configured_path_for("vector_db", cfg),
+            "embedding_model": self._configured_path_for("embedding_model", cfg),
+            "local_llm": self._configured_path_for("local_llm", cfg),
         }
 
     def _run_path_boundary_safety_checks(self, mode_value: str, paths: dict) -> dict:
@@ -814,12 +851,13 @@ class Launcher:
         never returns raw absolute filesystem paths.
         """
         from src.living_authenticity.knowledge.integration.guard import (
-            resolve_authorized_staging_root,
+            resolve_data_root,
             resolve_guarded_roots,
         )
 
         roots = self._resolve_configured_roots(paths)
-        configured_roles = [role for role in ("vault", "staging", "audit", "vector_db") if roots[role]]
+        all_roles = ("vault", "staging", "audit", "vector_db", "embedding_model", "local_llm")
+        configured_roles = [role for role in all_roles if roots[role]]
         if mode_value == "personal_vault":
             if not roots["audit"]:
                 raise AdapterError(
@@ -845,6 +883,8 @@ class Launcher:
                 audit_root=roots["audit"],
                 vector_db_path=roots["vector_db"],
                 vault_root=roots["vault"],
+                embedding_model_root=roots["embedding_model"],
+                local_llm_root=roots["local_llm"],
             )
             if not disjoint_ok:
                 raise AdapterError(
@@ -852,6 +892,7 @@ class Launcher:
                     f"unsafe path boundary: {disjoint_reason}",
                     error_code="unsafe_path_boundary",
                 )
+        data_root = resolve_data_root(paths)
         audit_checked = False
         if roots["audit"]:
             audit_checked = True
@@ -877,15 +918,13 @@ class Launcher:
                     self._test_authorizer_factory("validate_staging_root")
                 )
             with st_auth_ctx:
-                authorized_staging = (
-                    self.session_destination("staging")
-                    or resolve_authorized_staging_root(paths)
-                )
+                authorized_staging = roots["staging"]
                 staging_ok, staging_reason, _scheck = check_staging_eligible(
                     roots["staging"],
                     guarded_roots=resolve_guarded_roots(paths),
                     authorized_staging_root=authorized_staging,
                     allow_test_output=self._is_test_mode,
+                    data_root=data_root,
                 )
             if not staging_ok:
                 raise AdapterError(
@@ -920,9 +959,10 @@ class Launcher:
             authorized_test_mode,
             check_audit_eligible,
             check_roots_disjoint,
+            resolve_audit_guarded_roots,
             resolve_authorized_audit_failed,
             resolve_authorized_audit_passed,
-            resolve_guarded_roots,
+            resolve_data_root,
         )
 
         auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
@@ -934,15 +974,16 @@ class Launcher:
         with auth_ctx:
             ok, reason, _check = check_audit_eligible(
                 clean_audit,
-                guarded_roots=resolve_guarded_roots(cfg),
+                guarded_roots=resolve_audit_guarded_roots(cfg),
                 authorized_audit_root=clean_audit,
                 authorized_passed=resolve_authorized_audit_passed(cfg),
                 authorized_failed=resolve_authorized_audit_failed(cfg),
                 allow_test_output=self._is_test_mode,
+                data_root=resolve_data_root(cfg),
             )
             if not ok:
                 return (False, reason)
-            for other_name in ("staging", "vault", "vector_db"):
+            for other_name in ("staging", "vault", "vector_db", "embedding_model", "local_llm"):
                 other_val = roots[other_name]
                 if not other_val:
                     continue
@@ -951,6 +992,8 @@ class Launcher:
                     staging_root=other_val if other_name == "staging" else "",
                     vault_root=other_val if other_name == "vault" else "",
                     vector_db_path=other_val if other_name == "vector_db" else "",
+                    embedding_model_root=other_val if other_name == "embedding_model" else "",
+                    local_llm_root=other_val if other_name == "local_llm" else "",
                 )
                 if not disjoint_ok:
                     return (False, disjoint_reason)
@@ -2216,19 +2259,11 @@ class Launcher:
                     error_code="snapshot_integrity_failure",
                 )
         if not vault_root or not Path(vault_root).is_dir():
-            self._sink({
-                "kind": "status",
-                "stage": "retrieval",
-                "run_id": run_id,
-                "message": "Vault Mode: Vault root is not configured or not a directory; evaluated against empty baseline corpus.",
-            })
-            self._sink({
-                "kind": "warning",
-                "stage": "retrieval",
-                "run_id": run_id,
-                "message": "Vault path is unconfigured or not found. Select your Vault folder via the top menu.",
-            })
-            return [], [], None
+            raise AdapterError(
+                "validation_error",
+                "Vault Mode: configured Vault folder is missing or not a directory",
+                error_code="missing_vault_root",
+            )
 
         try:
             scan = scan_vault_files(vault_root)
@@ -3743,8 +3778,8 @@ class Launcher:
 
     # ---- folder selection -----------------------------------------------
 
-    def pick_folder(self, purpose):
-        """Native dialog + backend validation; returns a typed result.
+    def pick_folder_detailed(self, purpose) -> dict:
+        """Native dialog + backend validation; returns structured result dict.
 
         A validated selection is remembered as this launch's session
         destination, and persisted to Config/paths.local.yaml.
@@ -3753,14 +3788,20 @@ class Launcher:
             STATUS_CONFIGURED,
             normalize_purpose,
             tkinter_pick,
-            validate_purpose,
+            validate_purpose_detailed,
         )
 
         canonical = normalize_purpose(purpose)
         choose = self._picker if self._picker is not None else tkinter_pick
         status, path, reason = choose(canonical)
         if status != STATUS_CONFIGURED:
-            return (status, "", reason)
+            return {
+                "status": status,
+                "display": "",
+                "reason": reason,
+                "error_code": "",
+                "conflict_folders": [],
+            }
         from contextlib import nullcontext
         from src.living_authenticity.knowledge.integration.guard import (
             TestOutputAuthorizationToken,
@@ -3775,15 +3816,16 @@ class Launcher:
         with self._lock:
             session_snapshot = dict(self._session_destinations)
         with auth_ctx:
-            result = validate_purpose(
+            result = validate_purpose_detailed(
                 canonical,
                 path,
                 self.paths(),
                 allow_test_output=self._is_test_mode,
                 source_mode=self._active_source_mode,
                 session_destinations=session_snapshot,
+                configured_paths=self._configured_paths_source(),
             )
-        if (result[0] == STATUS_CONFIGURED
+        if (result["status"] == STATUS_CONFIGURED
                 and isinstance(path, str) and path.strip()):
             clean_path = path.strip()
             with self._lock:
@@ -3826,12 +3868,20 @@ class Launcher:
                     mapping = {"vector_db": {"lancedb": clean_path}}
                 elif canonical == "embedding_model":
                     mapping = {"models": {"bge_m3": clean_path}}
+                elif canonical == "local_llm":
+                    mapping = {"models": {"local_llm": clean_path}}
                 if mapping:
                     save_paths_local(mapping)
-                    self._paths = None
+                    if not self._explicit_paths_provided:
+                        self._paths = None
             except Exception:
                 pass
         return result
+
+    def pick_folder(self, purpose):
+        """Native dialog + backend validation; returns a typed tuple result."""
+        res = self.pick_folder_detailed(purpose)
+        return (res["status"], res["display"], res["reason"])
 
     def session_destination(self, purpose):
         """Return this launch's UI-validated destination, or ``""``."""
@@ -3843,23 +3893,51 @@ class Launcher:
 
     def state(self) -> dict:
         """Return the comprehensive active state of all folders, modes, and LLM."""
-        from .picker import STATUS_CONFIGURED, STATUS_UNAVAILABLE, display_for
+        from .picker import STATUS_CONFIGURED, STATUS_INVALID, STATUS_UNAVAILABLE, display_for
+        from src.living_authenticity.security.path_boundary import find_symlink_component
 
+        local_cfg = self._configured_paths_source()
         folders = {}
         for purpose in ("vault", "staging", "audit", "vector_db", "embedding_model", "local_llm"):
-            configured_path = self.session_destination(purpose)
-            if configured_path and Path(configured_path).exists():
-                folders[purpose] = {
-                    "status": STATUS_CONFIGURED,
-                    "display": display_for(configured_path),
-                    "configured": True,
-                }
-            else:
+            configured_path = self._configured_path_for(purpose, local_cfg)
+            if not configured_path:
                 folders[purpose] = {
                     "status": STATUS_UNAVAILABLE,
                     "display": "",
                     "configured": False,
+                    "reason": "",
+                    "error_code": "",
                 }
+                continue
+            candidate = Path(configured_path)
+            if find_symlink_component(configured_path) is not None or candidate.is_symlink():
+                folders[purpose] = {
+                    "status": STATUS_INVALID,
+                    "display": display_for(configured_path),
+                    "configured": False,
+                    "reason": "configured folder is a symlink or junction",
+                    "error_code": "folder_symlink_rejected",
+                }
+                continue
+            exists_ok = candidate.exists() if purpose == "embedding_model" else candidate.is_dir()
+            if exists_ok:
+                folders[purpose] = {
+                    "status": STATUS_CONFIGURED,
+                    "display": display_for(configured_path),
+                    "configured": True,
+                    "reason": "",
+                    "error_code": "",
+                }
+            else:
+                folders[purpose] = {
+                    "status": STATUS_INVALID,
+                    "display": display_for(configured_path),
+                    "configured": False,
+                    "reason": "configured folder is missing or no longer a directory",
+                    "error_code": "folder_not_directory",
+                }
+
+        from src.living_authenticity.llm.registry import KNOWN_PROVIDERS
 
         llm_cfg = self.llm_config()
         raw_sub = llm_cfg.get("llm") if isinstance(llm_cfg, dict) else None
@@ -3868,7 +3946,12 @@ class Launcher:
             if isinstance(raw_sub, dict)
             else (llm_cfg if isinstance(llm_cfg, dict) else {})
         )
-        provider = str(llm_section.get("provider", "local") or "local")
+        raw_provider = llm_section.get("provider", "disabled")
+        provider = (
+            raw_provider.strip().lower()
+            if isinstance(raw_provider, str) and raw_provider.strip()
+            else "disabled"
+        )
         model_name = ""
         endpoint = ""
         provider_cfg = llm_section.get(provider, {})
@@ -3896,8 +3979,9 @@ class Launcher:
                 "provider": provider,
                 "model": model_name,
                 "endpoint": endpoint,
-                "local_available": bool(self.session_destination("local_llm") or provider == "local"),
+                "local_available": bool(self.session_destination("local_llm") or provider == "ollama"),
                 "cloud_available": bool(provider == "cloud" and endpoint),
+                "supported_providers": list(KNOWN_PROVIDERS),
             },
             "active_run_id": self._active_run_id,
             "paused_run": self._paused_run,
@@ -3946,13 +4030,48 @@ class Launcher:
             except Exception:
                 pass
 
-        if "llm" in updates and isinstance(updates["llm"], dict):
+        if "llm" in updates:
+            raw_llm_updates = updates["llm"]
+            if not isinstance(raw_llm_updates, dict):
+                raise AdapterError(
+                    "validation_error",
+                    "llm updates must be a JSON object",
+                    error_code="invalid_llm_config",
+                )
+            from Config.settings import ConfigError, save_llm_local
+            from src.living_authenticity.llm.registry import KNOWN_PROVIDERS
+
+            is_nested = isinstance(raw_llm_updates.get("llm"), dict)
+            llm_payload = dict(raw_llm_updates["llm"]) if is_nested else dict(raw_llm_updates)
+            if "provider" in llm_payload:
+                raw_provider = llm_payload.get("provider")
+                norm_provider = (
+                    raw_provider.strip().lower()
+                    if isinstance(raw_provider, str)
+                    else ""
+                )
+                if norm_provider not in KNOWN_PROVIDERS:
+                    raise AdapterError(
+                        "validation_error",
+                        f"unsupported llm.provider: {raw_provider!r} "
+                        f"(supported: {', '.join(KNOWN_PROVIDERS)})",
+                        error_code="unsupported_llm_provider",
+                    )
+                llm_payload["provider"] = norm_provider
+            normalized_llm = (
+                {**raw_llm_updates, "llm": llm_payload}
+                if is_nested
+                else llm_payload
+            )
             try:
-                from Config.settings import save_llm_local
-                save_llm_local(updates["llm"])
+                save_llm_local(normalized_llm)
                 self._llm_config = None
-            except Exception:
-                pass
+            except ConfigError as exc:
+                raise AdapterError(
+                    "validation_error",
+                    str(exc),
+                    error_code="invalid_llm_config",
+                ) from exc
 
         return {"success": True, "modes": {
             "source_mode": self._active_source_mode,

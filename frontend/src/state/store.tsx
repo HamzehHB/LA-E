@@ -22,6 +22,7 @@ import {
   type VaultSyncStatusResponse,
 } from "../contracts/transport";
 import { FIXTURE_AUDITS, FIXTURE_RUN, FIXTURE_STAGING, IDLE_RUN } from "../fixtures/demo";
+import { translate } from "../i18n/resources";
 import { createLiveClient, type LiveClient } from "../live/client";
 
 const ACTIVE_INPUT_SOURCE: InputSourceType = SUPPORTED_INPUT_SOURCES[0];
@@ -1664,11 +1665,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
       },
       setLlmMode: (llmMode) => {
+        const prevLlmMode = stateRef.current.llmMode;
+        if (llmMode === prevLlmMode) return;
+        const providerMap: Record<AppState["llmMode"], "ollama" | "cloud" | "disabled"> = {
+          local: "ollama",
+          cloud: "cloud",
+          disabled: "disabled",
+        };
         setState((s) => ({ ...s, llmMode }));
         if (live.available) {
-          live.updateConfig({ llm: { provider: llmMode === "local" ? "llama_cpp" : "disabled" } })
+          live.updateConfig({ llm: { provider: providerMap[llmMode] } })
             .then(() => setLiveError(null))
-            .catch((e) => setLiveError((e as Error)?.message || "connection_unavailable"));
+            .catch((e) => {
+              setState((s) => ({ ...s, llmMode: prevLlmMode }));
+              setLiveError((e as Error)?.message || "connection_unavailable");
+            });
         }
       },
       // Mock-only transitions, clearly prefixed.
@@ -2435,6 +2446,45 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
         try {
           const res = await live.pickFolder(purpose);
+          const roleLabel = (lang: "en" | "fa", role: string): string => {
+            const key = `ui.folder.role.${role}` as Parameters<typeof translate>[1];
+            const translated = translate(lang, key);
+            return translated && translated !== key ? translated : role;
+          };
+          const formatFolderReason = (lang: "en" | "fa"): string => {
+            const code = res.error_code || "";
+            const conflicts = Array.isArray(res.conflict_folders) ? res.conflict_folders : [];
+            if (code === "folder_overlap" && conflicts.length >= 2) {
+              return translate(lang, "ui.folder.error.overlap", {
+                first: roleLabel(lang, conflicts[0]),
+                second: roleLabel(lang, conflicts[1]),
+              });
+            }
+            if (code === "folder_inside_repository" && conflicts.length >= 2) {
+              return translate(lang, "ui.folder.error.inside_repository", {
+                first: roleLabel(lang, conflicts[0]),
+                second: roleLabel(lang, conflicts[1]),
+              });
+            }
+            if (code === "folder_symlink_rejected") {
+              return translate(lang, "ui.folder.error.symlink");
+            }
+            if (code === "folder_not_directory") {
+              return translate(lang, "ui.folder.error.not_directory");
+            }
+            if (code === "folder_empty_path") {
+              return translate(lang, "ui.folder.error.empty");
+            }
+            if (code === "folder_ineligible") {
+              return res.reason || translate(lang, "ui.folder.error.ineligible");
+            }
+            return res.reason;
+          };
+          const isPickValid = res.status === "configured";
+          const isPickInvalid = res.status === "invalid";
+          const invalidReasonToSurface = isPickInvalid
+            ? formatFolderReason(stateRef.current.appLanguage)
+            : "";
           setState((s) => {
             const wasValid = prevRes.validity === "configured_valid";
             if (res.status === "cancelled") {
@@ -2469,13 +2519,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               }
             }
 
-            const isValid = res.status === "configured";
-            const isInvalid = res.status === "invalid";
+            const isValid = isPickValid;
+            const isInvalid = isPickInvalid;
             const newValidity = isValid
               ? "configured_valid"
               : isInvalid
                 ? "configured_invalid"
                 : "configured_unavailable";
+
+            const displayReason = isValid ? "" : formatFolderReason(s.appLanguage);
 
             const nextSourceMode =
               res.purpose === "vault"
@@ -2491,11 +2543,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   ...s.resources[res.purpose],
                   validity: newValidity,
                   display: res.display || (isValid ? "" : (wasValid ? prevRes.display : "")),
-                  reason: res.reason,
+                  reason: displayReason,
                 },
               },
             };
           });
+          if (invalidReasonToSurface) {
+            setLiveError(invalidReasonToSurface);
+          }
           void refreshJournalsQuiet();
         } catch (e) {
           const errMsg = (e as Error)?.message ?? "backend_error";
@@ -2553,19 +2608,41 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               for (const [purpose, info] of Object.entries(st.folders)) {
                 const p = purpose as FolderPurpose;
                 if (res[p]) {
+                  const mappedValidity =
+                    info.configured || info.status === "configured"
+                      ? "configured_valid"
+                      : info.status === "invalid"
+                        ? "configured_invalid"
+                        : "not_configured";
+                  const mappedReason =
+                    info.error_code === "folder_symlink_rejected"
+                      ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.symlink")
+                      : info.error_code === "folder_not_directory"
+                        ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.not_directory")
+                        : (info.reason ?? res[p].reason);
                   res[p] = {
                     ...res[p],
-                    validity: info.configured ? "configured_valid" : "not_configured",
+                    validity: mappedValidity,
                     display: info.display,
+                    reason: mappedReason,
                   };
                 }
               }
             }
+            const hydratedLlmMode: AppState["llmMode"] =
+              st?.llm?.provider === "ollama"
+                ? "local"
+                : st?.llm?.provider === "cloud"
+                  ? "cloud"
+                  : st?.llm?.provider === "disabled"
+                    ? "disabled"
+                    : s.llmMode;
             return {
               ...s,
               resources: res,
               sourceMode: st?.modes?.source_mode ? (st.modes.source_mode === "personal_vault" ? "vault" : "test") : s.sourceMode,
               retrievalType: st?.modes?.retrieval_mode ?? s.retrievalType,
+              llmMode: hydratedLlmMode,
               appLanguage: st?.modes?.app_language ?? s.appLanguage,
               stagingLanguage: st?.modes?.staging_language ?? s.stagingLanguage,
               auditLanguage: st?.modes?.audit_language ?? s.auditLanguage,
@@ -2637,10 +2714,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               for (const [purpose, info] of Object.entries(st.folders)) {
                 const p = purpose as FolderPurpose;
                 if (res[p]) {
+                  const mappedValidity =
+                    info.configured || info.status === "configured"
+                      ? "configured_valid"
+                      : info.status === "invalid"
+                        ? "configured_invalid"
+                        : "not_configured";
+                  const mappedReason =
+                    info.error_code === "folder_symlink_rejected"
+                      ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.symlink")
+                      : info.error_code === "folder_not_directory"
+                        ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.not_directory")
+                        : (info.reason ?? res[p].reason);
                   res[p] = {
                     ...res[p],
-                    validity: info.configured ? "configured_valid" : "not_configured",
+                    validity: mappedValidity,
                     display: info.display,
+                    reason: mappedReason,
                   };
                 }
               }
@@ -2648,11 +2738,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (st?.paused_run?.run_id) {
               currentRunIdRef.current = st.paused_run.run_id;
             }
+            const hydratedLlmMode: AppState["llmMode"] =
+              st?.llm?.provider === "ollama"
+                ? "local"
+                : st?.llm?.provider === "cloud"
+                  ? "cloud"
+                  : st?.llm?.provider === "disabled"
+                    ? "disabled"
+                    : s.llmMode;
             return {
               ...s,
               resources: res,
               sourceMode: st?.modes?.source_mode ? (st.modes.source_mode === "personal_vault" ? "vault" : "test") : s.sourceMode,
               retrievalType: st?.modes?.retrieval_mode ?? s.retrievalType,
+              llmMode: hydratedLlmMode,
               appLanguage: st?.modes?.app_language ?? s.appLanguage,
               stagingLanguage: st?.modes?.staging_language ?? s.stagingLanguage,
               auditLanguage: st?.modes?.audit_language ?? s.auditLanguage,
