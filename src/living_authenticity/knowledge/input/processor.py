@@ -458,6 +458,26 @@ def _is_ambiguous_single_token(text: str) -> bool:
     return False
 
 
+def _max_consecutive_char_run(text: str) -> int:
+    """Return the length of the longest run of identical non-whitespace characters."""
+    best = 0
+    cur = 0
+    prev = ""
+    for ch in text:
+        if ch.isspace():
+            cur = 0
+            prev = ""
+            continue
+        if ch == prev:
+            cur += 1
+        else:
+            prev = ch
+            cur = 1
+        if cur > best:
+            best = cur
+    return best
+
+
 def _contains_disallowed_control_chars(text: str) -> bool:
     """Check for null bytes, ASCII DEL (0x7F), or raw non-whitespace ASCII control characters."""
     for ch in text:
@@ -537,7 +557,48 @@ def process_input(
             recovery_options=("fix_input", "stop"),
         )
 
-    _emit("source_selection", "started", "selecting input source and validating operating mode")
+    def _trace(
+        checked: str,
+        observed: str,
+        rule: str,
+        result: str,
+        reason: str,
+        next_step: str,
+        trace_key: str,
+        trace_data: dict | None = None,
+        **extra_fields,
+    ) -> dict:
+        out: dict = {
+            "checked": checked,
+            "observed": observed,
+            "rule": rule,
+            "result": result,
+            "reason": reason,
+            "next_step": next_step,
+            "trace_key": trace_key,
+        }
+        if trace_data is not None:
+            out["trace_data"] = {
+                k: (sanitize_diagnostic_text(v) if isinstance(v, str) else v)
+                for k, v in trace_data.items()
+            }
+        out.update(extra_fields)
+        return out
+
+    _emit(
+        "source_selection",
+        "started",
+        "selecting input source and validating operating mode",
+        extra=_trace(
+            checked="source_type_and_operating_mode",
+            observed="evaluating",
+            rule="source_type=chat_input; operating_mode in {personal_vault, examples}",
+            result="in_progress",
+            reason="verifying requested source whitelist and operating mode",
+            next_step="",
+            trace_key="source_selection.started",
+        ),
+    )
 
     if not is_supported_source_type(source_type):
         rej = build_unsupported_source_result(
@@ -552,16 +613,39 @@ def process_input(
             "source_selection",
             "failed",
             rej.reason,
-            extra={"error_code": rej.error_code, "source_type": rej.source_type},
+            extra=_trace(
+                checked="source_type",
+                observed=f"source_type={rej.source_type}",
+                rule="source_type in {chat_input}",
+                result="failed",
+                reason=rej.reason,
+                next_step="stop_rejected",
+                trace_key="source_selection.failed.unsupported_source",
+                trace_data={"source_type": rej.source_type, "error_code": rej.error_code},
+                error_code=rej.error_code,
+                source_type=rej.source_type,
+            ),
         )
         return rej
 
     if not isinstance(source_mode, str) or source_mode not in OPERATING_MODES:
+        safe_mode = sanitize_diagnostic_text(str(source_mode))
+        mode_reason = f"invalid source_mode '{source_mode}': must be one of {', '.join(sorted(OPERATING_MODES))}"
         _emit(
             "source_selection",
             "failed",
-            f"invalid source_mode '{source_mode}': must be one of {', '.join(sorted(OPERATING_MODES))}",
-            extra={"error_code": "invalid_source_mode"},
+            mode_reason,
+            extra=_trace(
+                checked="operating_mode",
+                observed=f"source_type={source_type}, mode={safe_mode}",
+                rule="operating_mode in {personal_vault, examples}",
+                result="failed",
+                reason=mode_reason,
+                next_step="stop_rejected",
+                trace_key="source_selection.failed.invalid_mode",
+                trace_data={"source_type": source_type, "operating_mode": safe_mode, "error_code": "invalid_source_mode"},
+                error_code="invalid_source_mode",
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
@@ -574,7 +658,7 @@ def process_input(
             content_type="",
             validation_status="invalid",
             classification_category="structural_invalidity",
-            reason=f"invalid source_mode '{source_mode}': must be one of {', '.join(sorted(OPERATING_MODES))}",
+            reason=mode_reason,
             error_code="invalid_source_mode",
             message_key="input.error.invalid_mode",
             recovery_options=(),
@@ -585,7 +669,18 @@ def process_input(
         "source_selection",
         "completed",
         f"source selected: {source_type} (mode: {source_mode})",
-        extra={"source_type": source_type, "operating_mode": source_mode},
+        extra=_trace(
+            checked="source_type_and_operating_mode",
+            observed=f"source_type={source_type}, mode={source_mode}",
+            rule="source_type in {chat_input}; operating_mode in {personal_vault, examples}",
+            result="passed",
+            reason="source is whitelisted and operating mode is valid",
+            next_step="encoding_boundary",
+            trace_key="source_selection.completed",
+            trace_data={"source_type": source_type, "operating_mode": source_mode},
+            source_type=source_type,
+            operating_mode=source_mode,
+        ),
     )
 
     # 2. Substage 2: encoding_boundary
@@ -607,7 +702,21 @@ def process_input(
             recovery_options=("fix_input", "stop"),
         )
 
-    _emit("encoding_boundary", "started", "verifying input type, encoding boundaries, character structure, and size limits")
+    _emit(
+        "encoding_boundary",
+        "started",
+        "verifying input type, encoding boundaries, character structure, and size limits",
+        extra=_trace(
+            checked="input_type_encoding_control_chars_size",
+            observed="evaluating",
+            rule=f"input_type=text; non-empty UTF-8; no disallowed control chars; bytes <= {max_bytes}",
+            result="in_progress",
+            reason="checking input type declaration and structural text boundaries",
+            next_step="",
+            trace_key="encoding_boundary.started",
+            trace_data={"max_bytes": max_bytes},
+        ),
+    )
 
     if not is_supported_input_type(input_type) or not is_input_type_allowed_for_source(source_type, input_type):
         rej = build_unsupported_input_type_result(
@@ -623,12 +732,40 @@ def process_input(
             "encoding_boundary",
             "failed",
             rej.reason,
-            extra={"error_code": rej.error_code, "input_type": rej.content_type},
+            extra=_trace(
+                checked="input_type",
+                observed=f"input_type={rej.content_type}",
+                rule="input_type=text allowed for chat_input",
+                result="failed",
+                reason=rej.reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.unsupported_input_type",
+                trace_data={"input_type": rej.content_type, "source_type": source_type, "error_code": rej.error_code},
+                error_code=rej.error_code,
+                input_type=rej.content_type,
+            ),
         )
         return rej
 
     if not isinstance(input_text, str):
-        _emit("encoding_boundary", "failed", f"input must be a text string, got {type(input_text).__name__}", extra={"error_code": "invalid_input_type"})
+        got_type = type(input_text).__name__
+        t_reason = f"input must be a text string, got {got_type}"
+        _emit(
+            "encoding_boundary",
+            "failed",
+            t_reason,
+            extra=_trace(
+                checked="payload_python_type",
+                observed=f"payload_type={got_type}",
+                rule="payload must be str",
+                result="failed",
+                reason=t_reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.invalid_input_type",
+                trace_data={"payload_type": got_type, "error_code": "invalid_input_type"},
+                error_code="invalid_input_type",
+            ),
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -640,7 +777,7 @@ def process_input(
             content_type="",
             validation_status="invalid",
             classification_category="structural_invalidity",
-            reason=f"input must be a text string, got {type(input_text).__name__}",
+            reason=t_reason,
             error_code="invalid_input_type",
             message_key="input.error.invalid_type",
             recovery_options=(),
@@ -648,7 +785,23 @@ def process_input(
         )
 
     if not input_text.strip():
-        _emit("encoding_boundary", "failed", "input text is required and cannot be empty or whitespace-only", extra={"error_code": "empty_input"})
+        empty_reason = "input text is required and cannot be empty or whitespace-only"
+        _emit(
+            "encoding_boundary",
+            "failed",
+            empty_reason,
+            extra=_trace(
+                checked="non_empty_text",
+                observed="empty_or_whitespace",
+                rule="non_empty_text_required",
+                result="failed",
+                reason=empty_reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.empty_input",
+                trace_data={"error_code": "empty_input"},
+                error_code="empty_input",
+            ),
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -659,7 +812,7 @@ def process_input(
             operating_mode=source_mode,
             validation_status="invalid",
             classification_category="structural_invalidity",
-            reason="input text is required and cannot be empty or whitespace-only",
+            reason=empty_reason,
             error_code="empty_input",
             message_key="input.error.empty",
             recovery_options=(),
@@ -669,7 +822,23 @@ def process_input(
     try:
         encoded_bytes = input_text.encode("utf-8")
     except UnicodeEncodeError as exc:
-        _emit("encoding_boundary", "failed", f"input contains invalid character encoding: {exc}", extra={"error_code": "encoding_error"})
+        enc_reason = f"input contains invalid character encoding: {exc}"
+        _emit(
+            "encoding_boundary",
+            "failed",
+            enc_reason,
+            extra=_trace(
+                checked="utf8_encoding",
+                observed="invalid_utf8",
+                rule="valid UTF-8 encoding required",
+                result="failed",
+                reason=enc_reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.encoding_error",
+                trace_data={"error_code": "encoding_error"},
+                error_code="encoding_error",
+            ),
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -680,7 +849,7 @@ def process_input(
             operating_mode=source_mode,
             validation_status="invalid",
             classification_category="structural_invalidity",
-            reason=f"input contains invalid character encoding: {exc}",
+            reason=enc_reason,
             error_code="encoding_error",
             message_key="input.error.encoding",
             recovery_options=(),
@@ -688,7 +857,23 @@ def process_input(
         )
 
     if _contains_disallowed_control_chars(input_text):
-        _emit("encoding_boundary", "failed", "input contains unsupported control characters or null bytes", extra={"error_code": "unsupported_control_chars"})
+        ctrl_reason = "input contains unsupported control characters or null bytes"
+        _emit(
+            "encoding_boundary",
+            "failed",
+            ctrl_reason,
+            extra=_trace(
+                checked="control_chars",
+                observed="disallowed_control_chars_found",
+                rule="no NUL, DEL, or raw non-whitespace ASCII control chars",
+                result="failed",
+                reason=ctrl_reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.unsupported_control_chars",
+                trace_data={"error_code": "unsupported_control_chars"},
+                error_code="unsupported_control_chars",
+            ),
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -699,15 +884,32 @@ def process_input(
             operating_mode=source_mode,
             validation_status="invalid",
             classification_category="structural_invalidity",
-            reason="input contains unsupported control characters or null bytes",
+            reason=ctrl_reason,
             error_code="unsupported_control_chars",
             message_key="input.error.control_chars",
             recovery_options=(),
             suggested_action="",
         )
 
-    if len(encoded_bytes) > max_bytes:
-        _emit("encoding_boundary", "failed", f"input text size ({len(encoded_bytes)} bytes) exceeds maximum limit ({max_bytes} bytes)", extra={"error_code": "size_limit_exceeded"})
+    byte_len = len(encoded_bytes)
+    if byte_len > max_bytes:
+        sz_reason = f"input text size ({byte_len} bytes) exceeds maximum limit ({max_bytes} bytes)"
+        _emit(
+            "encoding_boundary",
+            "failed",
+            sz_reason,
+            extra=_trace(
+                checked="size_limit",
+                observed=f"bytes={byte_len}",
+                rule=f"bytes <= {max_bytes}",
+                result="failed",
+                reason=sz_reason,
+                next_step="stop_rejected",
+                trace_key="encoding_boundary.failed.size_limit_exceeded",
+                trace_data={"bytes": byte_len, "max_bytes": max_bytes, "error_code": "size_limit_exceeded"},
+                error_code="size_limit_exceeded",
+            ),
+        )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
             valid=False,
@@ -718,7 +920,7 @@ def process_input(
             operating_mode=source_mode,
             validation_status="invalid",
             classification_category="resource_boundary_exceeded",
-            reason=f"input text size ({len(encoded_bytes)} bytes) exceeds maximum limit ({max_bytes} bytes)",
+            reason=sz_reason,
             error_code="size_limit_exceeded",
             message_key="input.error.oversized",
             recovery_options=(),
@@ -728,8 +930,18 @@ def process_input(
     _emit(
         "encoding_boundary",
         "completed",
-        f"input type verified ({input_type}); encoding verified: valid UTF-8, {len(encoded_bytes)} bytes",
-        extra={"input_type": input_type},
+        f"input type verified ({input_type}); encoding verified: valid UTF-8, control_chars=0, {byte_len}/{max_bytes} bytes",
+        extra=_trace(
+            checked="input_type_encoding_control_chars_size",
+            observed=f"type={input_type}, utf8=valid, control_chars=0, bytes={byte_len}",
+            rule=f"input_type=text; valid UTF-8; control_chars=0; bytes <= {max_bytes}",
+            result="passed",
+            reason="declared type, UTF-8 encoding, control characters, and size limit all passed",
+            next_step="provenance_id",
+            trace_key="encoding_boundary.completed",
+            trace_data={"input_type": input_type, "bytes": byte_len, "max_bytes": max_bytes},
+            input_type=input_type,
+        ),
     )
 
     # 3. Substage 3: provenance_id
@@ -750,19 +962,41 @@ def process_input(
             recovery_options=("fix_input", "stop"),
         )
 
-    _emit("provenance_id", "started", "establishing content hash and stable provenance identifier")
+    _emit(
+        "provenance_id",
+        "started",
+        "establishing content hash and stable provenance identifier",
+        extra=_trace(
+            checked="sha256_and_input_id",
+            observed="computing",
+            rule="input_id=inp-<sha256[:12]> derived from UTF-8 bytes",
+            result="in_progress",
+            reason="computing backend-authoritative content digest and provenance ID",
+            next_step="",
+            trace_key="provenance_id.started",
+        ),
+    )
     content_hash = hashlib.sha256(encoded_bytes).hexdigest()
-    resolved_input_id = f"inp-{content_hash[:12]}"
+    short_hash = content_hash[:12]
+    resolved_input_id = f"inp-{short_hash}"
 
     _emit(
         "provenance_id",
         "completed",
-        f"provenance established: {resolved_input_id}",
-        extra={
-            "input_id": resolved_input_id,
-            "input_hash": content_hash,
-            "content_hash": content_hash,
-        },
+        f"provenance established: {resolved_input_id} (sha256:{short_hash})",
+        extra=_trace(
+            checked="sha256_and_input_id",
+            observed=f"input_id={resolved_input_id}, sha256={short_hash}",
+            rule="input_id=inp-<sha256[:12]> derived by backend",
+            result="passed",
+            reason="SHA-256 content hash and input ID derived from UTF-8 payload",
+            next_step="letter_count_check",
+            trace_key="provenance_id.completed",
+            trace_data={"input_id": resolved_input_id, "short_hash": short_hash},
+            input_id=resolved_input_id,
+            input_hash=content_hash,
+            content_hash=content_hash,
+        ),
     )
 
     # 4. Substage 4: letter_count_check
@@ -785,14 +1019,40 @@ def process_input(
         )
 
     effective_min_letters = min_letters
-    _emit("letter_count_check", "started", f"evaluating authentic letter count (threshold: {effective_min_letters} letters)")
+    _emit(
+        "letter_count_check",
+        "started",
+        f"evaluating authentic letter count (threshold: {effective_min_letters} letters)",
+        extra=_trace(
+            checked="unicode_letter_count",
+            observed="counting",
+            rule=f"non-punctuation content; letters >= {effective_min_letters}",
+            result="in_progress",
+            reason="counting Unicode letters excluding Tatweel, digits, punctuation, and whitespace",
+            next_step="",
+            trace_key="letter_count_check.started",
+            trace_data={"min_letters": effective_min_letters},
+        ),
+    )
 
     if _is_punctuation_or_symbol_only(input_text):
+        punct_reason = "input contains only punctuation or symbols without textual research content"
         _emit(
             "letter_count_check",
             "failed",
             "input contains only punctuation or symbols without authentic letters",
-            extra={"error_code": "punctuation_only", "letter_count": 0},
+            extra=_trace(
+                checked="punctuation_only_check",
+                observed="letters=0 (punctuation/symbols only)",
+                rule="must contain alphanumeric content beyond punctuation/symbols",
+                result="failed",
+                reason=punct_reason,
+                next_step="stop_rejected",
+                trace_key="letter_count_check.failed.punctuation_only",
+                trace_data={"letters": 0, "min_letters": effective_min_letters, "error_code": "punctuation_only"},
+                error_code="punctuation_only",
+                letter_count=0,
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
@@ -805,7 +1065,7 @@ def process_input(
             content_hash=content_hash,
             validation_status="invalid",
             classification_category="punctuation_only_noise",
-            reason="input contains only punctuation or symbols without textual research content",
+            reason=punct_reason,
             error_code="punctuation_only",
             message_key="input.error.punctuation_only",
             recovery_options=(),
@@ -816,11 +1076,23 @@ def process_input(
     token_count = count_tokens(input_text)
 
     if _is_ambiguous_single_token(input_text):
+        amb_reason = "input is ambiguous or too brief; please provide additional context"
         _emit(
             "letter_count_check",
             "failed",
             f"ambiguous single token requires clarification (letters: {letter_count})",
-            extra={"error_code": "clarification_needed", "letter_count": letter_count},
+            extra=_trace(
+                checked="single_token_ambiguity",
+                observed=f"letters={letter_count}, words={token_count}",
+                rule="must not be an isolated single character token",
+                result="clarification_required",
+                reason=amb_reason,
+                next_step="stop_for_clarification",
+                trace_key="letter_count_check.failed.clarification_needed",
+                trace_data={"letters": letter_count, "tokens": token_count, "error_code": "clarification_needed"},
+                error_code="clarification_needed",
+                letter_count=letter_count,
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.NEEDS_CLARIFICATION,
@@ -833,7 +1105,7 @@ def process_input(
             content_hash=content_hash,
             validation_status="clarification_required",
             classification_category="ambiguous_input",
-            reason="input is ambiguous or too brief; please provide additional context",
+            reason=amb_reason,
             error_code="clarification_needed",
             message_key="input.error.clarification_needed",
             recovery_options=(),
@@ -841,11 +1113,31 @@ def process_input(
         )
 
     if letter_count < effective_min_letters:
+        short_reason = (
+            f"more data is needed for evaluation: minimum {effective_min_letters} authentic letters required "
+            f"(found {letter_count} letters, {token_count} tokens)"
+        )
         _emit(
             "letter_count_check",
             "failed",
             f"insufficient letter count: {letter_count} < {effective_min_letters}",
-            extra={"error_code": "insufficient_letter_count", "letter_count": letter_count},
+            extra=_trace(
+                checked="unicode_letter_count",
+                observed=f"letters={letter_count}, words={token_count}",
+                rule=f"letters >= {effective_min_letters}",
+                result="clarification_required",
+                reason=short_reason,
+                next_step="stop_for_clarification",
+                trace_key="letter_count_check.failed.insufficient_letter_count",
+                trace_data={
+                    "letters": letter_count,
+                    "tokens": token_count,
+                    "min_letters": effective_min_letters,
+                    "error_code": "insufficient_letter_count",
+                },
+                error_code="insufficient_letter_count",
+                letter_count=letter_count,
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.NEEDS_CLARIFICATION,
@@ -858,10 +1150,7 @@ def process_input(
             content_hash=content_hash,
             validation_status="clarification_required",
             classification_category="insufficient_content",
-            reason=(
-                f"more data is needed for evaluation: minimum {effective_min_letters} authentic letters required "
-                f"(found {letter_count} letters, {token_count} tokens)"
-            ),
+            reason=short_reason,
             error_code="insufficient_letter_count",
             message_key="input.error.insufficient_letters",
             recovery_options=(),
@@ -872,7 +1161,17 @@ def process_input(
         "letter_count_check",
         "completed",
         f"letter count verified: {letter_count} authentic letters (threshold: {effective_min_letters})",
-        extra={"letter_count": letter_count},
+        extra=_trace(
+            checked="unicode_letter_count",
+            observed=f"letters={letter_count}, words={token_count}",
+            rule=f"letters >= {effective_min_letters}",
+            result="passed",
+            reason="letter count meets minimum threshold",
+            next_step="noise_defense",
+            trace_key="letter_count_check.completed",
+            trace_data={"letters": letter_count, "tokens": token_count, "min_letters": effective_min_letters},
+            letter_count=letter_count,
+        ),
     )
 
     # 5. Substage 5: noise_defense
@@ -894,14 +1193,40 @@ def process_input(
             recovery_options=("fix_input", "stop"),
         )
 
-    _emit("noise_defense", "started", "analyzing text for repetitive spam and non-research noise patterns")
+    _emit(
+        "noise_defense",
+        "started",
+        "checking for repeated-character and repeated-fragment noise",
+        extra=_trace(
+            checked="repeated_char_and_fragment_noise",
+            observed="scanning",
+            rule="no repeated-char spam; no repeated-fragment noise",
+            result="in_progress",
+            reason="checking repetition heuristics on non-whitespace characters",
+            next_step="",
+            trace_key="noise_defense.started",
+        ),
+    )
+
+    max_char_run = _max_consecutive_char_run(input_text)
 
     if _is_repeated_char_spam(input_text):
+        rep_reason = "input contains repetitive character sequences without meaningful textual content"
         _emit(
             "noise_defense",
             "failed",
             "repetitive character noise detected",
-            extra={"error_code": "repeated_char_noise"},
+            extra=_trace(
+                checked="repeated_char_spam",
+                observed=f"max_char_run={max_char_run}",
+                rule="no repeated-character spam heuristic match",
+                result="failed",
+                reason=rep_reason,
+                next_step="stop_rejected",
+                trace_key="noise_defense.failed.repeated_char_noise",
+                trace_data={"max_char_run": max_char_run, "error_code": "repeated_char_noise"},
+                error_code="repeated_char_noise",
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
@@ -914,7 +1239,7 @@ def process_input(
             content_hash=content_hash,
             validation_status="invalid",
             classification_category="repetition_noise",
-            reason="input contains repetitive character sequences without meaningful textual content",
+            reason=rep_reason,
             error_code="repeated_char_noise",
             message_key="input.error.repeated_chars",
             recovery_options=(),
@@ -922,11 +1247,22 @@ def process_input(
         )
 
     if _is_repeated_fragment_noise(input_text):
+        frag_reason = "input contains repetitive fragment noise without meaningful textual content"
         _emit(
             "noise_defense",
             "failed",
             "repetitive fragment noise detected",
-            extra={"error_code": "repeated_fragment_noise"},
+            extra=_trace(
+                checked="repeated_fragment_noise",
+                observed=f"max_char_run={max_char_run}",
+                rule="no repeated 2..8-char fragment covering >=80% of compact text",
+                result="failed",
+                reason=frag_reason,
+                next_step="stop_rejected",
+                trace_key="noise_defense.failed.repeated_fragment_noise",
+                trace_data={"max_char_run": max_char_run, "error_code": "repeated_fragment_noise"},
+                error_code="repeated_fragment_noise",
+            ),
         )
         return InputEvaluationResult(
             outcome=InputOutcome.REJECTED,
@@ -939,14 +1275,28 @@ def process_input(
             content_hash=content_hash,
             validation_status="invalid",
             classification_category="fragment_noise",
-            reason="input contains repetitive fragment noise without meaningful textual content",
+            reason=frag_reason,
             error_code="repeated_fragment_noise",
             message_key="input.error.repeated_fragment",
             recovery_options=(),
             suggested_action="",
         )
 
-    _emit("noise_defense", "completed", "noise defense passed: authentic research text structure confirmed")
+    _emit(
+        "noise_defense",
+        "completed",
+        f"noise defense passed: no repeated-character or repeated-fragment noise detected (max_char_run={max_char_run})",
+        extra=_trace(
+            checked="repeated_char_and_fragment_noise",
+            observed=f"max_char_run={max_char_run}, repeated_char_spam=false, repeated_fragment_noise=false",
+            rule="no repeated-char spam; no repeated-fragment noise",
+            result="passed",
+            reason="repetition heuristics found no repeated-character or repeated-fragment noise",
+            next_step="safety_checks",
+            trace_key="noise_defense.completed",
+            trace_data={"max_char_run": max_char_run},
+        ),
+    )
 
     # Valid research content: establish provenance and authorize entry
     provenance = InputProvenance(

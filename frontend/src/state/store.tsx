@@ -913,6 +913,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       currentRunIdRef.current = runId;
       isStoppedRef.current = false;
+      setLiveApproval(null);
+      setPendingSyncApproval(null);
     } else if (
       event.kind === "stopped" ||
       event.kind === "run_rejected" ||
@@ -1234,10 +1236,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             audit_status: event.kind === "run_started" ? "pending" : s.run.audit_status,
             ...(event.kind === "run_started"
               ? {
+                  proposal_action: "" as CurrentRunView["proposal_action"],
                   classification_type: "",
+                  proposal_title: "",
+                  proposal_body: "",
+                  proposal_hash: "",
                   confidence_level: "" as CurrentRunView["confidence_level"],
                   confidence_score: undefined,
                   confidence_score_band: "",
+                  filter_verdict: "" as CurrentRunView["filter_verdict"],
+                  review_state: "awaiting_review" as CurrentRunView["review_state"],
+                  is_executable: undefined,
                   source_type: undefined,
                   input_type: undefined,
                   input_id: undefined,
@@ -1343,12 +1352,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       setPendingSyncApproval(null);
       setLiveApproval(null);
+      const isPausedRun = event.kind === "run_rejected" && stage === "paused";
       const outcome = (event.outcome as AppState["inputOutcome"]) ||
         (event.kind === "stopped" ? "STOPPED" : "REJECTED");
       setState((s) => {
         const sIsFixture = !s.run.run_id || s.run.run_id.startsWith("run-fixture");
         if (!sIsFixture && (!runId || runId !== s.run.run_id)) {
           return s;
+        }
+        if (isPausedRun) {
+          return {
+            ...s,
+            inputOutcome: null,
+            inputErrorCode: event.error_code ?? null,
+            inputRecoveryOptions: event.recovery_options ?? ["retry", "fix_input", "stop"],
+            safeStop: null,
+            run: {
+              ...s.run,
+              run_id: runId || s.run.run_id,
+              current_stage: "paused",
+              stopped: true,
+              stop_reason: message,
+              status: message || s.run.status,
+              ...(typeof event.input_id === "string" && event.input_id ? { input_id: event.input_id } : {}),
+              ...(typeof event.input_hash === "string" && event.input_hash ? { input_hash: event.input_hash } : {}),
+            },
+          };
         }
         const restoreDraft =
           outcome === "NEEDS_CLARIFICATION" &&
@@ -1494,10 +1523,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         stop_reason: "",
         review_state: "awaiting_review",
         error: null,
+        proposal_action: "" as CurrentRunView["proposal_action"],
         classification_type: "",
+        proposal_title: "",
+        proposal_body: "",
+        proposal_hash: "",
         confidence_level: "" as CurrentRunView["confidence_level"],
         confidence_score: undefined,
         confidence_score_band: "",
+        filter_verdict: "" as CurrentRunView["filter_verdict"],
+        is_executable: undefined,
         source_type: undefined,
         input_type: undefined,
         input_id: undefined,
@@ -2062,12 +2097,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!live.available) return;
         setLiveError(null);
         try {
-          const res = await live.fixPausedRun({
+          const trimmedInput = typeof inputText === "string" ? inputText.trim() : "";
+          const payload: { run_id?: string; input_text?: string; source_mode?: string; retrieval_mode?: string } = {
             run_id: state.run.run_id,
-            input_text: inputText ?? state.composerText,
             source_mode: state.sourceMode === "vault" ? "personal_vault" : "examples",
             retrieval_mode: state.retrievalType,
-          });
+          };
+          if (trimmedInput) {
+            payload.input_text = inputText;
+          }
+          const res = await live.fixPausedRun(payload);
           if (res && res.run_id) {
             if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
               retireRunId(currentRunIdRef.current);
@@ -2080,9 +2119,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             runEvents: [],
             inputOutcome: null,
             inputErrorCode: null,
+            inputRecoveryOptions: [],
+            safeStop: null,
             run: {
               ...s.run,
               run_id: res.run_id,
+              proposal_action: "" as CurrentRunView["proposal_action"],
+              classification_type: "",
+              proposal_title: "",
+              proposal_body: "",
+              proposal_hash: "",
+              confidence_level: "" as CurrentRunView["confidence_level"],
+              confidence_score: undefined,
+              confidence_score_band: "",
+              review_state: "awaiting_review",
+              is_executable: undefined,
               source_type: undefined,
               input_type: undefined,
               input_id: undefined,
@@ -2106,21 +2157,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         try {
           const res = await live.retryPausedRun(state.run.run_id);
           if (res && res.run_id) {
+            if (currentRunIdRef.current && currentRunIdRef.current !== res.run_id) {
+              retireRunId(currentRunIdRef.current);
+            }
             currentRunIdRef.current = res.run_id;
             isStoppedRef.current = false;
             setState((s) => ({
               ...s,
               runEvents: [],
+              inputOutcome: null,
+              inputErrorCode: null,
+              inputRecoveryOptions: [],
+              safeStop: null,
               run: {
                 ...s.run,
                 run_id: res.run_id,
+                proposal_action: "" as CurrentRunView["proposal_action"],
+                classification_type: "",
+                proposal_title: "",
+                proposal_body: "",
+                proposal_hash: "",
+                confidence_level: "" as CurrentRunView["confidence_level"],
+                confidence_score: undefined,
+                confidence_score_band: "",
+                review_state: "awaiting_review",
+                is_executable: undefined,
                 source_type: undefined,
                 input_type: undefined,
                 input_id: undefined,
                 input_hash: undefined,
                 ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
                 ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
-                current_stage: "core_preflight",
+                current_stage: "input",
                 status: "retrying run after core resolution",
                 stopped: false,
                 stop_reason: "",
@@ -2148,6 +2216,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           await live.stopPausedRun(state.run.run_id);
           setState((s) => ({
             ...s,
+            inputErrorCode: null,
+            inputRecoveryOptions: [],
+            safeStop: {
+              runId: s.run.run_id,
+              stage: s.run.current_stage || "paused",
+              reason: s.run.stop_reason || "stopped by user",
+              fixTarget: "",
+              fixLabelKey: "ui.safestop.fix",
+              userChoice: "stop",
+              resumed: false,
+            },
             run: {
               ...s.run,
               stopped: true,
@@ -2566,6 +2645,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 }
               }
             }
+            if (st?.paused_run?.run_id) {
+              currentRunIdRef.current = st.paused_run.run_id;
+            }
             return {
               ...s,
               resources: res,
@@ -2574,10 +2656,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               appLanguage: st?.modes?.app_language ?? s.appLanguage,
               stagingLanguage: st?.modes?.staging_language ?? s.stagingLanguage,
               auditLanguage: st?.modes?.audit_language ?? s.auditLanguage,
+              ...(st?.paused_run
+                ? {
+                    inputOutcome: null,
+                    inputErrorCode: st.paused_run.error_code ?? null,
+                    inputRecoveryOptions: st.paused_run.recovery_options ?? ["retry", "fix_input", "stop"],
+                  }
+                : {}),
               run: st?.paused_run
                 ? {
                     ...s.run,
                     run_id: st.paused_run.run_id,
+                    current_stage: "paused",
                     stopped: true,
                     stop_reason: st.paused_run.error_message,
                   }

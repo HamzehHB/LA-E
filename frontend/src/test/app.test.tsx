@@ -1,6 +1,6 @@
 import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   deriveWorkflow,
   isTerminalSuccess,
@@ -4200,6 +4200,7 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
         "provenance_id",
         "letter_count_check",
         "noise_defense",
+        "safety_checks",
       ]);
       expect(INGESTION_SUBSTAGES.map((s) => s.key)).toEqual([
         "reader_selection",
@@ -4221,19 +4222,20 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
       ]);
     });
 
-    it("derives all 5 Input substages correctly with phased events", () => {
+    it("derives all 6 Input substages correctly with phased events", () => {
       const events: RunEvent[] = [
         { kind: "status", run_id: "r-in", stage: "input", operation: "source_selection", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-in", stage: "input", operation: "encoding_boundary", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-in", stage: "input", operation: "provenance_id", phase: "started", message: "", timestamp: "" },
       ];
       const substeps = deriveStageSubsteps("input", events, "r-in");
-      expect(substeps).toHaveLength(5);
+      expect(substeps).toHaveLength(6);
       expect(substeps[0]).toMatchObject({ key: "source_selection", status: "completed", evidence: "direct_stream" });
       expect(substeps[1]).toMatchObject({ key: "encoding_boundary", status: "completed", evidence: "direct_stream" });
       expect(substeps[2]).toMatchObject({ key: "provenance_id", status: "running", evidence: "direct_stream" });
       expect(substeps[3]).toMatchObject({ key: "letter_count_check", status: "unknown", evidence: "none" });
       expect(substeps[4]).toMatchObject({ key: "noise_defense", status: "unknown", evidence: "none" });
+      expect(substeps[5]).toMatchObject({ key: "safety_checks", status: "unknown", evidence: "none" });
     });
 
     it("derives all 8 Ingestion substages correctly with phased events", () => {
@@ -7813,5 +7815,664 @@ describe("Stage 1 — Initial Safety Checks (authorizeVaultSync sends empty payl
       expect(translate("en", key)).not.toBe(key);
       expect(translate("fa", key)).not.toBe(key);
     }
+  });
+});
+
+describe("Part A — Paused-run recovery shows Retry / Fix / Stop (not Dismiss-only)", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+    vi.unstubAllGlobals();
+  });
+
+  it("renders Retry, Fix & Resume, and Stop Run for a paused run while keeping NEEDS_CLARIFICATION Dismiss-only", async () => {
+    const encoder = new TextEncoder();
+    const queue: Uint8Array[] = [];
+    let pendingResolve: ((res: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    let streamClosed = false;
+    const pushSse = (frame: string) => {
+      const chunk = encoder.encode(frame);
+      if (pendingResolve) {
+        const r = pendingResolve;
+        pendingResolve = null;
+        r({ done: false, value: chunk });
+      } else {
+        queue.push(chunk);
+      }
+    };
+    const sseBody = {
+      getReader: () => ({
+        read: () => {
+          if (queue.length > 0) {
+            return Promise.resolve({ done: false as const, value: queue.shift()! });
+          }
+          if (streamClosed) {
+            return Promise.resolve({ done: true as const, value: undefined });
+          }
+          return new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            pendingResolve = resolve;
+          });
+        },
+        cancel: async () => {
+          streamClosed = true;
+          if (pendingResolve) {
+            const r = pendingResolve;
+            pendingResolve = null;
+            r({ done: true, value: undefined });
+          }
+        },
+      }),
+    } as unknown as ReadableStream<Uint8Array>;
+
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "pause-tok",
+      instanceId: "inst-pause",
+      version: "0.1.0",
+    };
+
+    let fixBody: Record<string, unknown> | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/events")) {
+        return { ok: true, body: sseBody } as Response;
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-pause" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/state")) {
+        return new Response(JSON.stringify({
+          app: "living-authenticity",
+          version: "0.1.0",
+          instance_id: "inst-pause",
+          modes: { source_mode: "personal_vault", retrieval_mode: "lexical", app_language: "en", staging_language: "en", audit_language: "en" },
+          folders: {
+            vault: { status: "configured", display: "vault", configured: true },
+            staging: { status: "configured", display: "staging", configured: true },
+            audit: { status: "configured", display: "audit", configured: true },
+            vector_db: { status: "not_configured", display: "", configured: false },
+            local_llm: { status: "not_configured", display: "", configured: false },
+            embedding_model: { status: "not_configured", display: "", configured: false },
+          },
+          llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+          active_run_id: "",
+          paused_run: {
+            run_id: "run-paused-ui-1",
+            input_text: "Observation: Sufficient text for paused recovery verification test.",
+            source_mode: "personal_vault",
+            retrieval_mode: "lexical",
+            error: "CoreResolutionError",
+            error_code: "core_directory_empty",
+            error_message: "Core directory '01 Core' contains no active markdown notes",
+            recovery_options: ["retry", "fix_core", "stop"],
+            timestamp: "2026-12-28T00:00:00Z",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/run/fix")) {
+        fixBody = JSON.parse(String(init?.body || "{}"));
+        return new Response(JSON.stringify({ run_id: "run-fixed-ui-2", accepted: true, reason: "", source_type: "chat_input", input_type: "text" }), { status: 202, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/journals")) {
+        return new Response(JSON.stringify({ audits: [], staging: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    const { getByRole, queryByRole } = render(
+      <StoreProvider>
+        <ProcessingResult />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(getByRole("button", { name: "Retry" })).toBeInTheDocument();
+      expect(getByRole("button", { name: "Fix & Resume" })).toBeInTheDocument();
+      expect(getByRole("button", { name: "Stop Run" })).toBeInTheDocument();
+    });
+    expect(queryByRole("button", { name: "Dismiss" })).toBeNull();
+
+    // Clicking Fix & Resume with empty fix input must omit input_text so backend keeps original paused text
+    fireEvent.click(getByRole("button", { name: "Fix & Resume" }));
+    await waitFor(() => {
+      expect(fixBody).not.toBeNull();
+    });
+    expect(fixBody).not.toHaveProperty("input_text");
+
+    // Stream NEEDS_CLARIFICATION on the resumed run -> must still render Dismiss-only recovery card
+    act(() => {
+      pushSse(
+        `data: ${JSON.stringify({
+          seq: 1,
+          run_seq: 1,
+          kind: "run_rejected",
+          stage: "input",
+          run_id: "run-fixed-ui-2",
+          outcome: "NEEDS_CLARIFICATION",
+          error_code: "insufficient_letter_count",
+          message: "minimum 50 authentic letters required",
+          timestamp: "2026-12-28T00:00:01Z",
+        })}\n\n`,
+      );
+    });
+    await waitFor(() => {
+      expect(getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    });
+    expect(queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+});
+
+describe("Part C — Stage 1 live reasoning trace follows auditLanguage with RTL/LTR <bdi>", () => {
+  it("renders Stage 1 trace in FA when auditLanguage='fa' (independent of appLanguage='en') and isolates IDs/hashes with <bdi dir='ltr'>", () => {
+    const provEvent: RunEvent = {
+      kind: "status",
+      run_id: "r-trace-fa",
+      stage: "input",
+      operation: "provenance_id",
+      phase: "completed",
+      message: "provenance established: inp-a1b2c3d4e5f6 (sha256:a1b2c3d4e5f6)",
+      checked: "sha256_and_input_id",
+      observed: "input_id=inp-a1b2c3d4e5f6, sha256=a1b2c3d4e5f6",
+      rule: "input_id=inp-<sha256[:12]> derived by backend",
+      result: "passed",
+      reason: "SHA-256 content hash and input ID derived from UTF-8 payload",
+      next_step: "letter_count_check",
+      trace_key: "provenance_id.completed",
+      trace_data: { input_id: "inp-a1b2c3d4e5f6", short_hash: "a1b2c3d4e5f6" },
+      timestamp: "2026-12-28T00:00:00Z",
+    };
+    const handoffEvent: RunEvent = {
+      kind: "status",
+      run_id: "r-trace-fa",
+      stage: "input",
+      operation: "handoff",
+      phase: "completed",
+      message: "handing off validated payload",
+      checked: "stage1_to_stage2_handoff",
+      observed: "id=inp-a1b2c3d4e5f6, sha256=a1b2c3d4e5f6, source=chat_input, type=text",
+      rule: "validated_payload_and_safety_checks_passed",
+      result: "handoff",
+      reason: "all Stage 1 validation, provenance, safety, and Core gates passed",
+      next_step: "ingestion",
+      trace_key: "handoff.input_to_ingestion",
+      trace_data: {
+        input_id: "inp-a1b2c3d4e5f6",
+        short_hash: "a1b2c3d4e5f6",
+        source_type: "chat_input",
+        input_type: "text",
+      },
+      timestamp: "2026-12-28T00:00:01Z",
+    };
+
+    const fakeCtx = {
+      state: {
+        appLanguage: "en" as const,
+        auditLanguage: "fa" as const,
+        stagingLanguage: "en" as const,
+        sourceMode: "vault" as const,
+        retrievalType: "lexical" as const,
+        theme: "dark" as const,
+        llmMode: "local" as const,
+        resources: {} as never,
+        run: {
+          run_id: "r-trace-fa",
+          current_stage: "input",
+          status: "running",
+          proposal_action: "" as never,
+          classification_type: "",
+          proposal_title: "",
+          proposal_body: "",
+          confidence_level: "" as never,
+          filter_verdict: "" as never,
+          proposal_hash: "",
+          review_state: "awaiting_review" as const,
+          edited_body: null,
+          error: null,
+          stopped: false,
+          stop_reason: "",
+        },
+        runEvents: [provEvent, handoffEvent],
+        transportEviction: null,
+        localHistoryTruncation: null,
+        recentAudits: [],
+        recentStaging: [],
+        composerOpen: false,
+        composerText: "",
+        journalIndex: 0,
+        welcomed: true,
+        vectorIndex: { status: "not_configured" as const, engine: "", baselineExists: false, reason: "" },
+        vectorEngine: { status: "missing" as const, recommended: "lancedb", selected: "" },
+        embeddingModel: { recommended: "bge_m3", selected: "", available: false },
+        llmAvailability: { local: "not_installed" as const, cloud: "unavailable" as const },
+        onboarding: { vectorBaselineOffered: false, vectorBaselineAccepted: null, vectorBaselineDismissed: true, engineOffered: false, engineDismissed: true },
+        safeStop: null,
+        lastSubmittedText: "",
+        inputOutcome: null,
+        inputErrorCode: null,
+        inputRecoveryOptions: [],
+      },
+      liveAvailable: true,
+      liveCancel: vi.fn(async () => {}),
+    } as never;
+
+    const { container } = render(
+      <StoreContext.Provider value={fakeCtx}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+
+    const traceSpans = container.querySelectorAll(".ev-stage1-trace");
+    expect(traceSpans).toHaveLength(2);
+    expect(traceSpans[0]).toHaveAttribute("dir", "rtl");
+    expect(traceSpans[0].textContent).toContain("بررسی:");
+    expect(traceSpans[0].textContent).toContain("مشاهده:");
+    expect(traceSpans[0].textContent).toContain("قانون:");
+    expect(traceSpans[0].textContent).toContain("نتیجه:");
+    expect(traceSpans[0].textContent).toContain("علت:");
+    expect(traceSpans[0].textContent).toContain("گام بعدی:");
+
+    const bdiTexts = Array.from(traceSpans[0].querySelectorAll('bdi[dir="ltr"]')).map((el) => el.textContent);
+    expect(bdiTexts).toContain("inp-a1b2c3d4e5f6");
+    expect(bdiTexts).toContain("sha256:a1b2c3d4e5f6");
+
+    // handoff event must NOT override active substep badge (must remain provenance_id!)
+    expect(deriveActiveSubstep("input", [provEvent, handoffEvent], "r-trace-fa")?.operation).toBe("provenance_id");
+  });
+
+  it("renders Stage 1 trace in EN when auditLanguage='en' (even if appLanguage='fa')", () => {
+    const noiseEvent: RunEvent = {
+      kind: "status",
+      run_id: "r-trace-en",
+      stage: "input",
+      operation: "noise_defense",
+      phase: "completed",
+      message: "noise defense passed: no repeated-character or repeated-fragment noise detected (max_char_run=2)",
+      checked: "repeated_char_and_fragment_noise",
+      observed: "max_char_run=2, repeated_char_spam=false, repeated_fragment_noise=false",
+      rule: "no repeated-char spam; no repeated-fragment noise",
+      result: "passed",
+      reason: "repetition heuristics found no repeated-character or repeated-fragment noise",
+      next_step: "safety_checks",
+      trace_key: "noise_defense.completed",
+      trace_data: { max_char_run: 2 },
+      timestamp: "2026-12-28T00:00:00Z",
+    };
+    const fakeCtx = {
+      state: {
+        appLanguage: "fa" as const,
+        auditLanguage: "en" as const,
+        stagingLanguage: "fa" as const,
+        sourceMode: "vault" as const,
+        retrievalType: "lexical" as const,
+        theme: "dark" as const,
+        llmMode: "local" as const,
+        resources: {} as never,
+        run: {
+          run_id: "r-trace-en",
+          current_stage: "input",
+          status: "running",
+          proposal_action: "" as never,
+          classification_type: "",
+          proposal_title: "",
+          proposal_body: "",
+          confidence_level: "" as never,
+          filter_verdict: "" as never,
+          proposal_hash: "",
+          review_state: "awaiting_review" as const,
+          edited_body: null,
+          error: null,
+          stopped: false,
+          stop_reason: "",
+        },
+        runEvents: [noiseEvent],
+        transportEviction: null,
+        localHistoryTruncation: null,
+        recentAudits: [],
+        recentStaging: [],
+        composerOpen: false,
+        composerText: "",
+        journalIndex: 0,
+        welcomed: true,
+        vectorIndex: { status: "not_configured" as const, engine: "", baselineExists: false, reason: "" },
+        vectorEngine: { status: "missing" as const, recommended: "lancedb", selected: "" },
+        embeddingModel: { recommended: "bge_m3", selected: "", available: false },
+        llmAvailability: { local: "not_installed" as const, cloud: "unavailable" as const },
+        onboarding: { vectorBaselineOffered: false, vectorBaselineAccepted: null, vectorBaselineDismissed: true, engineOffered: false, engineDismissed: true },
+        safeStop: null,
+        lastSubmittedText: "",
+        inputOutcome: null,
+        inputErrorCode: null,
+        inputRecoveryOptions: [],
+      },
+      liveAvailable: true,
+      liveCancel: vi.fn(async () => {}),
+    } as never;
+
+    const { container } = render(
+      <StoreContext.Provider value={fakeCtx}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+
+    const trace = container.querySelector(".ev-stage1-trace");
+    expect(trace).toHaveAttribute("dir", "ltr");
+    expect(trace?.textContent).toContain("Checked:");
+    expect(trace?.textContent).toContain("Observed:");
+    expect(trace?.textContent).toContain("Rule:");
+    expect(trace?.textContent).toContain("Result: passed");
+    expect(trace?.textContent).toContain("Next: Initial Safety Checks");
+    expect(trace?.textContent).not.toContain("authentic research text structure confirmed");
+  });
+});
+
+describe("Part D — Current Audit readability (single stop reason, enlarged toggle, clear stale proposal badge)", () => {
+  it("shows stop reason exactly once when stopped, run_rejected, and run.stop_reason all carry it", () => {
+    const msg = "input requires clarification: minimum 50 authentic letters required";
+    const fakeCtx = {
+      state: {
+        appLanguage: "en" as const,
+        auditLanguage: "en" as const,
+        stagingLanguage: "en" as const,
+        sourceMode: "vault" as const,
+        retrievalType: "lexical" as const,
+        theme: "dark" as const,
+        llmMode: "local" as const,
+        resources: {} as never,
+        run: {
+          run_id: "r-dedup-1",
+          current_stage: "input",
+          status: msg,
+          proposal_action: "" as never,
+          classification_type: "",
+          proposal_title: "",
+          proposal_body: "",
+          confidence_level: "" as never,
+          filter_verdict: "" as never,
+          proposal_hash: "",
+          review_state: "awaiting_review" as const,
+          edited_body: null,
+          error: null,
+          stopped: true,
+          stop_reason: msg,
+        },
+        runEvents: [
+          { kind: "stopped" as const, run_id: "r-dedup-1", stage: "input", message: msg, timestamp: "2026-12-28T00:00:01Z" },
+          { kind: "run_rejected" as const, run_id: "r-dedup-1", stage: "input", outcome: "NEEDS_CLARIFICATION" as const, message: msg, timestamp: "2026-12-28T00:00:02Z" },
+        ],
+        transportEviction: null,
+        localHistoryTruncation: null,
+        recentAudits: [],
+        recentStaging: [],
+        composerOpen: false,
+        composerText: "",
+        journalIndex: 0,
+        welcomed: true,
+        vectorIndex: { status: "not_configured" as const, engine: "", baselineExists: false, reason: "" },
+        vectorEngine: { status: "missing" as const, recommended: "lancedb", selected: "" },
+        embeddingModel: { recommended: "bge_m3", selected: "", available: false },
+        llmAvailability: { local: "not_installed" as const, cloud: "unavailable" as const },
+        onboarding: { vectorBaselineOffered: false, vectorBaselineAccepted: null, vectorBaselineDismissed: true, engineOffered: false, engineDismissed: true },
+        safeStop: null,
+        lastSubmittedText: "",
+        inputOutcome: "NEEDS_CLARIFICATION" as const,
+        inputErrorCode: "insufficient_letter_count",
+        inputRecoveryOptions: ["fix_input", "stop"],
+      },
+      liveAvailable: true,
+      liveCancel: vi.fn(async () => {}),
+    } as never;
+
+    const { container, getByLabelText } = render(
+      <StoreContext.Provider value={fakeCtx}>
+        <CurrentAudit />
+        <ProcessingResult />
+      </StoreContext.Provider>,
+    );
+
+    const auditText = container.querySelector(".audit-log")?.textContent || "";
+    const occurrences = auditText.split(msg).length - 1;
+    expect(occurrences).toBe(1);
+
+    // Enlarged toggle applies .enlarged class cleanly
+    const overlay = container.querySelector(".current-audit-overlay");
+    expect(overlay?.classList.contains("enlarged")).toBe(false);
+    fireEvent.click(getByLabelText("Enlarge reading view"));
+    expect(overlay?.classList.contains("enlarged")).toBe(true);
+
+    // Stale proposal badge cluster must never show above clarification/stop card
+    expect(container.querySelector(".badges-cluster")).toBeNull();
+  });
+
+  it("clears prior proposal_action badge when a new run_started event arrives", async () => {
+    const encoder = new TextEncoder();
+    const queue: Uint8Array[] = [];
+    let pendingResolve: ((res: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    const pushSse = (frame: string) => {
+      const chunk = encoder.encode(frame);
+      if (pendingResolve) {
+        const r = pendingResolve;
+        pendingResolve = null;
+        r({ done: false, value: chunk });
+      } else {
+        queue.push(chunk);
+      }
+    };
+    const sseBody = {
+      getReader: () => ({
+        read: () => {
+          if (queue.length > 0) return Promise.resolve({ done: false as const, value: queue.shift()! });
+          return new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            pendingResolve = resolve;
+          });
+        },
+        cancel: async () => {},
+      }),
+    } as unknown as ReadableStream<Uint8Array>;
+
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "badge-tok",
+      instanceId: "inst-badge",
+      version: "0.1.0",
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/events")) return { ok: true, body: sseBody } as Response;
+      if (url.includes("/api/health")) return new Response(JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-badge" }), { status: 200 });
+      if (url.includes("/api/state")) {
+        return new Response(JSON.stringify({
+          app: "living-authenticity", version: "0.1.0", instance_id: "inst-badge",
+          modes: { source_mode: "personal_vault", retrieval_mode: "lexical", app_language: "en", staging_language: "en", audit_language: "en" },
+          folders: {
+            vault: { status: "configured", display: "v", configured: true },
+            staging: { status: "configured", display: "s", configured: true },
+            audit: { status: "configured", display: "a", configured: true },
+            vector_db: { status: "not_configured", display: "", configured: false },
+            local_llm: { status: "not_configured", display: "", configured: false },
+            embedding_model: { status: "not_configured", display: "", configured: false },
+          },
+          llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+          active_run_id: "", paused_run: null,
+        }), { status: 200 });
+      }
+      if (url.includes("/api/run")) {
+        return new Response(JSON.stringify({ run_id: "r-b2", accepted: true, reason: "", source_type: "chat_input", input_type: "text" }), { status: 202 });
+      }
+      if (url.includes("/api/journals")) return new Response(JSON.stringify({ audits: [], staging: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    let api!: ReturnType<typeof useStore>;
+    function Probe() {
+      api = useStore();
+      return <ProcessingResult />;
+    }
+    const { container } = render(
+      <StoreProvider>
+        <Probe />
+      </StoreProvider>,
+    );
+
+    act(() => {
+      pushSse(`data: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: "r-b1", stage: "input", message: "run initiated", timestamp: "2026-12-28T00:00:00Z" })}\n\n`);
+      pushSse(`data: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "human_review_required", run_id: "r-b1", stage: "human_review", proposal_action: "CREATE", proposal_hash: "ph-1", query_unit_id: "ku-1", title: "T", body: "B", message: "review", timestamp: "2026-12-28T00:00:01Z" })}\n\n`);
+    });
+    await waitFor(() => {
+      expect(api.state.run.proposal_action).toBe("CREATE");
+    });
+
+    await act(async () => {
+      await api.startLiveRun("Observation: Starting a second run clears the previous proposal action badge.");
+    });
+    act(() => {
+      pushSse(`data: ${JSON.stringify({ seq: 3, run_seq: 1, kind: "run_started", run_id: "r-b2", stage: "input", message: "run initiated", timestamp: "2026-12-28T00:00:02Z" })}\n\n`);
+    });
+    await waitFor(() => {
+      expect(api.state.run.run_id).toBe("r-b2");
+      expect(api.state.run.proposal_action).toBe("");
+    });
+    expect(container.querySelector(".badges-cluster")).toBeNull();
+    delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+    vi.unstubAllGlobals();
+  });
+
+  it("renders not_applicable for safety_checks when no path check ran, short single-line started events, and localized FA [input] lifecycle lines", () => {
+    const baseState = {
+      sourceMode: "test" as const,
+      retrievalType: "lexical" as const,
+      theme: "dark" as const,
+      llmMode: "local" as const,
+      resources: {} as never,
+      run: {
+        run_id: "r-refine-1",
+        current_stage: "input",
+        status: "running",
+        proposal_action: "" as never,
+        classification_type: "",
+        proposal_title: "",
+        proposal_body: "",
+        confidence_level: "" as never,
+        filter_verdict: "" as never,
+        proposal_hash: "",
+        review_state: "awaiting_review" as const,
+        edited_body: null,
+        error: null,
+        stopped: false,
+        stop_reason: "",
+      },
+      transportEviction: null,
+      localHistoryTruncation: null,
+      recentAudits: [],
+      recentStaging: [],
+      composerOpen: false,
+      composerText: "",
+      journalIndex: 0,
+      welcomed: true,
+      vectorIndex: { status: "not_configured" as const, engine: "", baselineExists: false, reason: "" },
+      vectorEngine: { status: "missing" as const, recommended: "lancedb", selected: "" },
+      embeddingModel: { recommended: "bge_m3", selected: "", available: false },
+      llmAvailability: { local: "not_installed" as const, cloud: "unavailable" as const },
+      onboarding: { vectorBaselineOffered: false, vectorBaselineAccepted: null, vectorBaselineDismissed: true, engineOffered: false, engineDismissed: true },
+      safeStop: null,
+      lastSubmittedText: "",
+      inputOutcome: null,
+      inputErrorCode: null,
+      inputRecoveryOptions: [],
+    };
+    const events: RunEvent[] = [
+      { kind: "run_started", run_id: "r-refine-1", stage: "input", message: "run initiated", timestamp: "2026-12-28T00:00:00Z" },
+      { kind: "stage_started", run_id: "r-refine-1", stage: "input", message: "validating input and establishing provenance", timestamp: "2026-12-28T00:00:00Z" },
+      {
+        kind: "status",
+        run_id: "r-refine-1",
+        stage: "input",
+        operation: "source_selection",
+        phase: "started",
+        message: "selecting input source",
+        checked: "source_type_and_operating_mode",
+        observed: "evaluating",
+        rule: "source_type=chat_input",
+        result: "in_progress",
+        reason: "verifying",
+        next_step: "",
+        trace_key: "source_selection.started",
+        timestamp: "2026-12-28T00:00:00Z",
+      },
+      {
+        kind: "status",
+        run_id: "r-refine-1",
+        stage: "input",
+        operation: "safety_checks",
+        phase: "completed",
+        message: "initial safety checks not applicable: no path boundary checks ran (mode: examples, roots: none)",
+        checked: "path_boundaries_and_root_eligibility",
+        observed: "mode=examples, roots=none, checks_run=0",
+        rule: "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
+        result: "not_applicable",
+        reason: "no configured path boundary checks applied in this mode",
+        next_step: "core_preflight",
+        trace_key: "safety_checks.not_applicable",
+        trace_data: { operating_mode: "examples", roots: "none", disjoint_checked: false, audit_checked: false, staging_checked: false },
+        timestamp: "2026-12-28T00:00:01Z",
+      },
+      {
+        kind: "stage_completed",
+        run_id: "r-refine-1",
+        stage: "input",
+        message: "input accepted (id=inp-123456abcdef, type=text, bytes=103)",
+        input_id: "inp-123456abcdef",
+        input_type: "text",
+        byte_length: 103,
+        outcome: "ACCEPTED",
+        timestamp: "2026-12-28T00:00:01Z",
+      },
+    ];
+
+    // FA audit language
+    const faRender = render(
+      <StoreContext.Provider value={{ state: { ...baseState, appLanguage: "en" as const, auditLanguage: "fa" as const, stagingLanguage: "en" as const, runEvents: events }, liveAvailable: true, liveCancel: vi.fn(async () => {}) } as never}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const faLines = Array.from(faRender.container.querySelectorAll(".ev-stage1-trace")).map((el) => el.textContent || "");
+    expect(faLines[0]).toContain("[ورودی] اجرا آغاز شد");
+    expect(faLines[1]).toContain("[ورودی] در حال اعتبارسنجی ورودی و ثبت منشأ");
+    // started line is short: no rule/result/reason/next
+    expect(faLines[2]).toContain("[انتخاب منبع]");
+    expect(faLines[2]).not.toContain("قانون:");
+    expect(faLines[2]).not.toContain("نتیجه:");
+    expect(faLines[2]).not.toContain("علت:");
+    expect(faLines[2]).not.toContain("گام بعدی:");
+    // safety_checks reports not applicable (never passed)
+    expect(faLines[3]).toContain("غیرقابل اعمال");
+    expect(faLines[3]).not.toContain("تأیید شد");
+    // input accepted localized with <bdi dir="ltr">
+    expect(faLines[4]).toContain("[ورودی] ورودی پذیرفته شد");
+    const faAcceptedEl = faRender.container.querySelectorAll(".ev-stage1-trace")[4];
+    expect(Array.from(faAcceptedEl.querySelectorAll('bdi[dir="ltr"]')).map((n) => n.textContent)).toEqual([
+      "inp-123456abcdef",
+      "text",
+      "103 B",
+    ]);
+    faRender.unmount();
+
+    // EN audit language
+    const enRender = render(
+      <StoreContext.Provider value={{ state: { ...baseState, appLanguage: "fa" as const, auditLanguage: "en" as const, stagingLanguage: "fa" as const, runEvents: events }, liveAvailable: true, liveCancel: vi.fn(async () => {}) } as never}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const enLines = Array.from(enRender.container.querySelectorAll(".ev-stage1-trace")).map((el) => el.textContent || "");
+    expect(enLines[0]).toContain("[input] run initiated");
+    expect(enLines[1]).toContain("[input] validating input and establishing provenance");
+    expect(enLines[2]).toContain("[Source Selection] Checking source whitelist and operating mode");
+    expect(enLines[2]).not.toContain("Rule:");
+    expect(enLines[2]).not.toContain("Result:");
+    expect(enLines[2]).not.toContain("Reason:");
+    expect(enLines[2]).not.toContain("Next:");
+    expect(enLines[3]).toContain("Result: not applicable");
+    expect(enLines[3]).not.toContain("Result: passed");
+    expect(enLines[4]).toContain("[input] input accepted (id=inp-123456abcdef, type=text, bytes=103)");
+    enRender.unmount();
   });
 });

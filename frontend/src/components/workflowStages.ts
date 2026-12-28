@@ -98,6 +98,7 @@ export const INPUT_SUBSTAGES = [
   { key: "provenance_id", label: "Provenance ID" },
   { key: "letter_count_check", label: "Letter Count Check" },
   { key: "noise_defense", label: "Noise Defense" },
+  { key: "safety_checks", label: "Initial Safety Checks" },
 ] as const;
 
 export const INGESTION_SUBSTAGES = [
@@ -481,7 +482,7 @@ export function deriveActiveSubstep(
 
   for (let i = filtered.length - 1; i >= 0; i--) {
     const ev = filtered[i];
-    if (ev.stage === stage && ev.operation) {
+    if (ev.stage === stage && ev.operation && ev.operation !== "handoff") {
       return toActiveSubstepState(ev, runStopped);
     }
   }

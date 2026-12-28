@@ -337,6 +337,7 @@ export const en = {
   "ui.substep.provenance_id": "Provenance ID",
   "ui.substep.letter_count_check": "Letter Count Check",
   "ui.substep.noise_defense": "Noise Defense",
+  "ui.substep.safety_checks": "Initial Safety Checks",
   // Ingestion
   "ui.substep.reader_selection": "Reader Selection",
   "ui.substep.reading": "Reading",
@@ -736,6 +737,7 @@ export const fa: Record<UiKey, string> = {
   "ui.substep.provenance_id": "شناسه منشأ",
   "ui.substep.letter_count_check": "بررسی تعداد حروف",
   "ui.substep.noise_defense": "دفاع در برابر نویز",
+  "ui.substep.safety_checks": "بررسی‌های ایمنی اولیه",
   // Ingestion
   "ui.substep.reader_selection": "انتخاب خواننده",
   "ui.substep.reading": "خواندن",

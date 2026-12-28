@@ -272,10 +272,10 @@ def test_at_most_once_substage_lifecycle_invariant_on_retry_and_recovery(tmp_pat
     assert launcher._paused_run["run_id"] == run_id_1
     assert launcher.events.is_sealed(run_id_1) is False
 
-    # Verify run_id_1 events: all 5 input substages executed at most once
+    # Verify run_id_1 events: all 6 input substages executed at most once
     events_1 = [e for e in launcher.events.since(0) if e.get("run_id") == run_id_1]
     input_status_1 = [e for e in events_1 if e.get("kind") == "status" and e.get("stage") == "input"]
-    canonical_ops = ("source_selection", "encoding_boundary", "provenance_id", "letter_count_check", "noise_defense")
+    canonical_ops = ("source_selection", "encoding_boundary", "provenance_id", "letter_count_check", "noise_defense", "safety_checks")
     for op in canonical_ops:
         op_starts = [e for e in input_status_1 if e.get("operation") == op and e.get("phase") == "started"]
         assert len(op_starts) == 1, f"Operation {op} must have exactly one started event in first run"
@@ -931,3 +931,376 @@ def test_paused_run_invalid_source_mode_and_active_run_guard(tmp_path):
         launcher.fix_paused_run(run_id="run-conflict-paused", input_text="Updated")
     assert exc_cf.value.kind == "processing_error"
     launcher._active_run_id = ""
+
+
+@pytest.mark.parametrize("case,expected_code", [
+    ("missing_audit", "missing_audit_root"),
+    ("missing_staging", "missing_staging_root"),
+    ("overlap_audit_staging", "unsafe_path_boundary"),
+])
+def test_safety_checks_run_before_stage_completed_input_and_block_input_accepted(
+    tmp_path, case, expected_code
+):
+    """Failing path checks emit safety_checks(failed) and NEVER emit stage_completed(input)."""
+    import time
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    staging_dir = tmp_path / "staging"
+    audit_dir = tmp_path / "audit"
+
+    if case == "missing_audit":
+        staging_dir.mkdir()
+        audit_cfg = {"root": "", "passed": "", "failed": ""}
+        staging_cfg = {"root": str(staging_dir)}
+    elif case == "missing_staging":
+        audit_dir.mkdir()
+        (audit_dir / "passed").mkdir()
+        (audit_dir / "failed").mkdir()
+        audit_cfg = {"root": str(audit_dir), "passed": str(audit_dir / "passed"), "failed": str(audit_dir / "failed")}
+        staging_cfg = {"root": ""}
+    else:
+        staging_dir.mkdir()
+        audit_cfg = {"root": str(staging_dir), "passed": str(staging_dir / "passed"), "failed": str(staging_dir / "failed")}
+        staging_cfg = {"root": str(staging_dir)}
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "vault": {"root": str(vault_dir)},
+            "staging": staging_cfg,
+            "audit": audit_cfg,
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        is_test_mode=True,
+    )
+    res = launcher.start_run(
+        "Observation: Valid length research text used to verify safety checks run before input acceptance.",
+        source_mode="personal_vault",
+        source_type="chat_input",
+        input_type="text",
+    )
+    run_id = res["run_id"]
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if run_id in launcher._reports:
+                break
+        time.sleep(0.05)
+
+    evs = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    sc_evs = [e for e in evs if e.get("stage") == "input" and e.get("operation") == "safety_checks"]
+    assert [e.get("phase") for e in sc_evs] == ["started", "failed"]
+    assert sc_evs[1].get("error_code") == expected_code
+
+    # Crucially: stage_completed(input) / "input accepted" and ingestion NEVER emitted
+    assert not any(e.get("kind") == "stage_completed" and e.get("stage") == "input" for e in evs)
+    assert not any("input accepted" in str(e.get("message", "")).lower() for e in evs)
+    assert not any(e.get("stage") == "ingestion" for e in evs)
+    assert launcher._reports[run_id].get("error_code") == expected_code
+
+
+def test_execute_run_keeps_defensive_safety_guard_before_ingestion(tmp_path):
+    """Direct _execute_run() calls still fail closed on unsafe/missing paths before ingestion."""
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.input.processor import process_input
+    from tests.vault.test_vault_mode_e2e import create_synthetic_obsidian_vault
+
+    vault_dir = tmp_path / "vault"
+    create_synthetic_obsidian_vault(vault_dir)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "vault": {"root": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(staging_dir), "passed": str(staging_dir / "p"), "failed": str(staging_dir / "f")},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        is_test_mode=True,
+    )
+    valid_text = "Observation: Valid length research text verifying defensive guard inside _execute_run."
+    inp = process_input(valid_text, source_type="chat_input", source_mode="personal_vault")
+    assert inp.valid and inp.provenance is not None
+
+    with pytest.raises(AdapterError) as exc:
+        launcher._execute_run(
+            "run-def-guard",
+            valid_text,
+            "personal_vault",
+            input_provenance=inp.provenance,
+        )
+    assert exc.value.error_code == "unsafe_path_boundary"
+    evs = launcher.events.since(0)
+    assert not any(e.get("stage") == "ingestion" for e in evs)
+
+
+def test_stage1_live_trace_fields_privacy_and_no_overclaim():
+    """All Stage 1 substep events carry real runtime fields, zero raw text, no over-claim, and short hash."""
+    from src.living_authenticity.knowledge.input.processor import process_input
+
+    secret_phrase = "UltraSecretQualitativeObservationPhraseXYZ"
+    valid_text = (
+        f"Research entry containing {secret_phrase} about longitudinal reflective autonomy "
+        "and structured empirical journaling across repeated weekly cycles."
+    )
+    evs: list[dict] = []
+    res = process_input(valid_text, source_type="chat_input", input_type="text", observer=evs.append)
+    assert res.valid is True
+    assert res.provenance is not None
+    short_hash = res.provenance.input_hash[:12]
+
+    completed_required_fields = ("checked", "observed", "rule", "result", "reason", "next_step", "trace_key")
+    for ev in evs:
+        assert ev.get("stage") == "input"
+        if ev.get("phase") == "started":
+            assert ev.get("checked"), f"missing checked on {ev.get('operation')} started"
+            assert ev.get("trace_key"), f"missing trace_key on {ev.get('operation')} started"
+            assert ev.get("next_step", "") == "", f"started event must not point next_step to itself: {ev}"
+        else:
+            for field in completed_required_fields:
+                assert ev.get(field), f"missing {field} on {ev.get('operation')} {ev.get('phase')}"
+            assert ev.get("next_step") != ev.get("operation")
+        # Privacy: raw input phrase must NEVER appear in any trace field
+        assert secret_phrase not in str(ev)
+        # Normal observed metrics must not be falsely redacted by diagnostic sanitizer
+        assert "<redacted>" not in str(ev.get("observed", ""))
+
+    # provenance_id displays short hash
+    prov_done = next(e for e in evs if e.get("operation") == "provenance_id" and e.get("phase") == "completed")
+    assert short_hash in prov_done["message"]
+    assert short_hash in prov_done["observed"]
+    assert prov_done["trace_data"]["short_hash"] == short_hash
+
+    # noise_defense over-claim removed and reports actual max_char_run
+    noise_done = next(e for e in evs if e.get("operation") == "noise_defense" and e.get("phase") == "completed")
+    assert "authentic research text structure confirmed" not in noise_done["message"].lower()
+    assert "no repeated-character or repeated-fragment noise detected" in noise_done["message"].lower()
+    assert "max_char_run=" in noise_done["observed"]
+    assert isinstance(noise_done["trace_data"]["max_char_run"], int)
+
+    # empty_input failure must NOT claim UTF-8, control-char, or size checks ran
+    empty_evs: list[dict] = []
+    empty_res = process_input("   ", source_type="chat_input", input_type="text", observer=empty_evs.append)
+    assert empty_res.valid is False
+    enc_fail = next(e for e in empty_evs if e.get("operation") == "encoding_boundary" and e.get("phase") == "failed")
+    assert enc_fail["checked"] == "non_empty_text"
+    assert enc_fail["observed"] == "empty_or_whitespace"
+    assert "utf" not in enc_fail["observed"].lower()
+    assert "control" not in enc_fail["observed"].lower()
+    assert "bytes" not in enc_fail["observed"].lower()
+
+
+def test_input_to_ingestion_handoff_emitted_only_when_ingestion_starts(tmp_path):
+    """Explicit INPUT->INGESTION handoff event fires strictly before ingestion, never on blocked runs."""
+    import time
+    from tests.vault.test_vault_mode_e2e import create_synthetic_obsidian_vault
+
+    vault_dir = tmp_path / "vault"
+    create_synthetic_obsidian_vault(vault_dir)
+    staging_dir = tmp_path / "staging"
+    audit_dir = tmp_path / "audit"
+    staging_dir.mkdir()
+    audit_dir.mkdir()
+    (audit_dir / "passed").mkdir()
+    (audit_dir / "failed").mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "vault": {"root": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(audit_dir), "passed": str(audit_dir / "passed"), "failed": str(audit_dir / "failed")},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        is_test_mode=True,
+    )
+
+    # 1) Short input -> NO handoff event
+    r_short = launcher.start_run("Too short note", source_mode="personal_vault", source_type="chat_input", input_type="text")
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if r_short["run_id"] in launcher._reports:
+                break
+        time.sleep(0.05)
+    short_evs = [e for e in launcher.events.since(0) if e.get("run_id") == r_short["run_id"]]
+    assert not any(e.get("operation") == "handoff" for e in short_evs)
+    assert not any(e.get("stage") == "ingestion" for e in short_evs)
+
+    # 2) Valid input -> handoff fires immediately before stage_started(ingestion) with safety_checks before stage_completed(input)
+    r_ok = launcher.start_run(
+        "Observation: People often share calm morning rituals and daily sequence repeats across community notes.",
+        source_mode="personal_vault",
+        source_type="chat_input",
+        input_type="text",
+    )
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        evs_now = [e for e in launcher.events.since(0) if e.get("run_id") == r_ok["run_id"]]
+        if any(e.get("stage") == "ingestion" and e.get("kind") == "stage_started" for e in evs_now):
+            break
+        time.sleep(0.05)
+    ok_evs = [e for e in launcher.events.since(0) if e.get("run_id") == r_ok["run_id"]]
+    handoff_idxs = [i for i, e in enumerate(ok_evs) if e.get("stage") == "input" and e.get("operation") == "handoff"]
+    ing_idxs = [i for i, e in enumerate(ok_evs) if e.get("stage") == "ingestion" and e.get("kind") == "stage_started"]
+    sc_idxs = [i for i, e in enumerate(ok_evs) if e.get("stage") == "input" and e.get("operation") == "safety_checks" and e.get("phase") == "completed"]
+    acc_idxs = [i for i, e in enumerate(ok_evs) if e.get("stage") == "input" and e.get("kind") == "stage_completed"]
+    assert len(handoff_idxs) == 1
+    assert len(ing_idxs) == 1
+    assert len(sc_idxs) == 1
+    assert len(acc_idxs) == 1
+    assert sc_idxs[0] < acc_idxs[0] < handoff_idxs[0] < ing_idxs[0]
+    assert ok_evs[handoff_idxs[0]]["trace_key"] == "handoff.input_to_ingestion"
+    assert ok_evs[handoff_idxs[0]]["next_step"] == "ingestion"
+    launcher.request_cancel(r_ok["run_id"])
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if not launcher._active_run_id:
+                break
+        time.sleep(0.05)
+
+
+def test_safety_checks_reports_not_applicable_when_no_path_check_runs():
+    """In examples mode with no configured roots, safety_checks must report not_applicable (never passed)."""
+    import time
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": ""},
+            "vault": {"root": ""},
+            "staging": {"root": ""},
+            "audit": {"root": "", "passed": "", "failed": ""},
+            "vector_db": {"lancedb": "", "root": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    res = launcher.start_run(
+        "Observation: Valid length research text used to verify safety_checks reports not applicable when no roots exist.",
+        source_mode="examples",
+        source_type="chat_input",
+        input_type="text",
+    )
+    run_id = res["run_id"]
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        evs_now = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+        if any(e.get("operation") == "safety_checks" and e.get("phase") == "completed" for e in evs_now):
+            break
+        time.sleep(0.05)
+
+    evs = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    sc_started = next(e for e in evs if e.get("operation") == "safety_checks" and e.get("phase") == "started")
+    assert sc_started.get("next_step", "") == ""
+
+    sc_done = next(e for e in evs if e.get("operation") == "safety_checks" and e.get("phase") == "completed")
+    assert sc_done["result"] == "not_applicable"
+    assert sc_done["trace_key"] == "safety_checks.not_applicable"
+    assert "not applicable" in sc_done["message"].lower()
+    assert "passed" not in sc_done["message"].lower()
+    assert "checks_run=0" in sc_done["observed"]
+
+    # Cleanly wait/cancel if still active
+    try:
+        launcher.request_cancel(run_id)
+    except Exception:
+        pass
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if not launcher._active_run_id:
+                break
+        time.sleep(0.05)
+
+
+def test_safety_checks_pause_missing_audit_root_then_fix_config_and_retry_reaches_ingestion(tmp_path):
+    """Run paused at safety_checks (missing audit.root) -> configure audit root -> Retry passes safety_checks & enters ingestion."""
+    import time
+    from tests.vault.test_vault_mode_e2e import create_synthetic_obsidian_vault
+
+    vault_dir = tmp_path / "vault"
+    create_synthetic_obsidian_vault(vault_dir)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "vault": {"root": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": "", "passed": "", "failed": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+        is_test_mode=True,
+    )
+    valid_text = (
+        "Observation: Valid length research text verifying pause on missing audit root then retry into ingestion."
+    )
+    # 1) Start run -> fails at safety_checks with missing_audit_root
+    r1 = launcher.start_run(valid_text, source_mode="personal_vault", source_type="chat_input", input_type="text")
+    paused_run_id = r1["run_id"]
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if paused_run_id in launcher._reports and not launcher._active_run_id:
+                break
+        time.sleep(0.05)
+
+    evs_1 = [e for e in launcher.events.since(0) if e.get("run_id") == paused_run_id]
+    sc_fail = [e for e in evs_1 if e.get("operation") == "safety_checks" and e.get("phase") == "failed"]
+    assert len(sc_fail) == 1
+    assert sc_fail[0].get("error_code") == "missing_audit_root"
+    assert not any(e.get("kind") == "stage_completed" and e.get("stage") == "input" for e in evs_1)
+    assert not any(e.get("stage") == "ingestion" for e in evs_1)
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["run_id"] == paused_run_id
+    orig_input_id = launcher._paused_run["input_id"]
+
+    # 2) Fix config by creating and authorizing an isolated audit root
+    audit_dir = tmp_path / "audit"
+    (audit_dir / "passed").mkdir(parents=True)
+    (audit_dir / "failed").mkdir(parents=True)
+    launcher._session_destinations["audit"] = str(audit_dir)
+
+    # 3) Retry paused run -> must pass safety_checks, emit stage_completed(input), handoff, and reach ingestion
+    r2 = launcher.retry_paused_run(run_id=paused_run_id)
+    retry_run_id = r2["run_id"]
+    assert retry_run_id != paused_run_id
+    assert r2["resumed_from_run_id"] == paused_run_id
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        evs_now = [e for e in launcher.events.since(0) if e.get("run_id") == retry_run_id]
+        if any(e.get("stage") == "ingestion" and e.get("kind") == "stage_started" for e in evs_now):
+            break
+        time.sleep(0.05)
+
+    evs_2 = [e for e in launcher.events.since(0) if e.get("run_id") == retry_run_id]
+    sc_done = [i for i, e in enumerate(evs_2) if e.get("operation") == "safety_checks" and e.get("phase") == "completed"]
+    acc_idx = [i for i, e in enumerate(evs_2) if e.get("kind") == "stage_completed" and e.get("stage") == "input"]
+    handoff_idx = [i for i, e in enumerate(evs_2) if e.get("stage") == "input" and e.get("operation") == "handoff"]
+    ing_idx = [i for i, e in enumerate(evs_2) if e.get("stage") == "ingestion" and e.get("kind") == "stage_started"]
+
+    assert len(sc_done) == 1
+    assert evs_2[sc_done[0]]["result"] == "passed"
+    assert len(acc_idx) == 1
+    assert evs_2[acc_idx[0]]["input_id"] == orig_input_id
+    assert isinstance(evs_2[acc_idx[0]].get("byte_length"), int)
+    assert len(handoff_idx) == 1
+    assert len(ing_idx) == 1
+    assert sc_done[0] < acc_idx[0] < handoff_idx[0] < ing_idx[0]
+
+    # Cleanly cancel/finish active run
+    try:
+        launcher.request_cancel(retry_run_id)
+    except Exception:
+        pass
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with launcher._lock:
+            if not launcher._active_run_id:
+                break
+        time.sleep(0.05)

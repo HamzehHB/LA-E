@@ -21,6 +21,22 @@ WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(WORKSPACE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_ROOT))
 
+import Config.settings as _cfg_settings
+
+# Isolate local config files so E2E runs deterministically in EN and never mutates Config/*.local.yaml
+_cfg_settings.load_languages = lambda *a, **k: {"language": {"app": "en", "staging": "en", "audit": "en"}}
+_cfg_settings.save_localization_local = lambda *a, **k: None
+_cfg_settings.save_paths_local = lambda *a, **k: None
+_cfg_settings.save_llm_local = lambda *a, **k: None
+
+import Config.settings as _cfg_settings
+
+# Isolate local config files so E2E runs deterministically in EN and never mutates Config/*.local.yaml
+_cfg_settings.load_languages = lambda *a, **k: {"language": {"app": "en", "staging": "en", "audit": "en"}}
+_cfg_settings.save_localization_local = lambda *a, **k: None
+_cfg_settings.save_paths_local = lambda *a, **k: None
+_cfg_settings.save_llm_local = lambda *a, **k: None
+
 from src.living_authenticity.adapter.app import Launcher
 from src.living_authenticity.adapter.server import LauncherServer
 from src.living_authenticity.llm import parse_llm_result

@@ -209,6 +209,9 @@ export interface StateResponse {
     retrieval_mode: string;
     error: string;
     error_message: string;
+    error_code?: string;
+    error_category?: string;
+    recovery_options?: string[];
     timestamp: string;
   } | null;
   pending_sync_approval?: PendingSyncApprovalInfo | null;
@@ -443,6 +446,15 @@ export interface RunEvent {
   units_failed_operational?: number;
   recoverable_errors?: number;
   persisted?: boolean;
+  byte_length?: number;
+  /** Structured Stage 1 live reasoning trace fields (real runtime data only; never raw private text). */
+  checked?: string;
+  observed?: string;
+  rule?: string;
+  result?: string;
+  next_step?: string;
+  trace_key?: string;
+  trace_data?: Record<string, string | number | boolean>;
   snapshot_stale?: boolean;
   index_fresh?: boolean;
   snapshot_verified?: boolean;

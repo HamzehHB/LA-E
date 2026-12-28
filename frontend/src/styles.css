@@ -487,8 +487,16 @@ button, input, textarea {
   transition: all 0.2s ease-in-out;
 }
 
+.constellation-stage:has(.current-audit-overlay.enlarged) {
+  height: 360px;
+}
+
 .current-audit-overlay.enlarged {
-  top: 10%;
+  top: 0;
+}
+
+.current-audit-overlay.enlarged .audit-log {
+  min-height: 290px;
 }
 
 .current-audit-overlay.collapsed {

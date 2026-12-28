@@ -289,7 +289,7 @@ export function ProcessingResult() {
             {stateLabel}
           </span>
         </div>
-        {showProposal && (
+        {showProposal && !hasInputOutcome && !safeStop && (
           <div className="badges-cluster">
             <span className="badge-chip class-chip">
               CLASS: <strong>{state.run.classification_type || "—"}</strong>
@@ -463,7 +463,11 @@ export function ProcessingResult() {
             <div>
               <p className="err-title">{t("ui.safestop.title")}</p>
               <p className="err-desc">
-                stage: <strong>{state.run.current_stage || "pipeline"}</strong> · reason: {state.run.stop_reason || (state.safeStop ? state.safeStop.reason : "Execution halted")}
+                stage: <strong>{state.run.current_stage || "pipeline"}</strong>
+                {state.inputErrorCode && (
+                  <> · <code>{state.inputErrorCode}</code></>
+                )}
+                {" · "}reason: {localizedErrorMessage}
               </p>
             </div>
           </div>
@@ -489,16 +493,12 @@ export function ProcessingResult() {
               <div className="safestop-actions">
                 {liveAvailable ? (
                   <>
-                    {state.inputRecoveryOptions?.includes("retry") && (
-                      <button type="button" className="btn approve" onClick={() => void liveRetry()}>
-                        {t("ui.recovery.retry")}
-                      </button>
-                    )}
-                    {(!state.inputRecoveryOptions || state.inputRecoveryOptions.includes("fix_input")) && (
-                      <button type="button" className="btn approve" onClick={() => void liveFix(fixQueryInput)}>
-                        {t("ui.recovery.fixResume")}
-                      </button>
-                    )}
+                    <button type="button" className="btn approve" onClick={() => void liveRetry()}>
+                      {t("ui.recovery.retry")}
+                    </button>
+                    <button type="button" className="btn approve" onClick={() => void liveFix(fixQueryInput)}>
+                      {t("ui.recovery.fixResume")}
+                    </button>
                     <button type="button" className="btn reject" onClick={() => void liveStop()}>
                       {t("ui.recovery.stopRun")}
                     </button>

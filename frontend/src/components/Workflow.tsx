@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "../state/store";
 import { translate } from "../i18n/resources";
+import { Stage1TraceLine, isStage1TraceEvent } from "./stage1Trace";
 import {
   deriveWorkflow,
   isTerminalSuccess,
@@ -128,6 +129,14 @@ export function CurrentAudit() {
   // When idle (no events and no incomplete-history notices), it is hidden entirely and the 13 stars show.
   if (events.length === 0 && !state.transportEviction && !state.localHistoryTruncation) return null;
 
+  const hasRunRejected = events.some((e) => e.kind === "run_rejected");
+  const visibleEvents = hasRunRejected
+    ? events.filter((e) => e.kind !== "stopped")
+    : events;
+  const hasTerminalStopEvent = visibleEvents.some(
+    (e) => e.kind === "run_rejected" || e.kind === "stopped" || e.kind === "error",
+  );
+
   return (
     <section
       aria-label={t("ui.current.title")}
@@ -199,10 +208,14 @@ export function CurrentAudit() {
               [{state.run.run_id}] stage={state.run.current_stage || "—"} status={state.run.status || "—"}
             </div>
           )}
-          {events.map((e, i) => (
+          {visibleEvents.map((e, i) => (
             <div key={i} className={`ev ev-${e.kind}`}>
               <span className="ev-time">{e.timestamp ? e.timestamp.slice(11, 19) : ""}</span>
-              <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
+              {isStage1TraceEvent(e) ? (
+                <Stage1TraceLine event={e} auditLanguage={state.auditLanguage} />
+              ) : (
+                <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
+              )}
             </div>
           ))}
           {state.transportEviction && (
@@ -234,7 +247,7 @@ export function CurrentAudit() {
               </span>
             </div>
           )}
-          {state.run.stop_reason && (
+          {state.run.stop_reason && !hasTerminalStopEvent && (
             <div className="ev ev-stopped">
               <span className="ev-body">[stopped] {state.run.stop_reason}</span>
             </div>

@@ -809,4 +809,166 @@ test.describe("Human Review End-to-End Browser Suite", () => {
     await revokeBtn.click();
     await expect(page.locator("button:has-text('Authorize Sync')")).toBeVisible({ timeout: 15000 });
   });
+
+  test("PAUSED RUN RECOVERY: empty Core pauses -> UI shows Retry/Fix/Stop -> Retry & Fix recover end-to-end", async ({ page }) => {
+    expect(serverInfo).not.toBeNull();
+    const info = serverInfo!;
+    expect(info.vault_dir).toBeTruthy();
+
+    const coreDir = path.join(info.vault_dir!, "01 Core");
+    const backupDir = path.join(tempTestDir, "_e2e_core_backup");
+    fs.mkdirSync(backupDir, { recursive: true });
+    const movedFiles: string[] = [];
+
+    const moveCoreOut = () => {
+      if (!fs.existsSync(coreDir)) return;
+      for (const f of fs.readdirSync(coreDir)) {
+        if (f.endsWith(".md")) {
+          const src = path.join(coreDir, f);
+          const dst = path.join(backupDir, f);
+          fs.writeFileSync(dst, fs.readFileSync(src, "utf-8"), "utf-8");
+          fs.rmSync(src, { force: true });
+          movedFiles.push(f);
+        }
+      }
+    };
+    const restoreCore = () => {
+      while (movedFiles.length > 0) {
+        const f = movedFiles.pop()!;
+        const src = path.join(backupDir, f);
+        if (fs.existsSync(src)) {
+          const dst = path.join(coreDir, f);
+          fs.writeFileSync(dst, fs.readFileSync(src, "utf-8"), "utf-8");
+          fs.rmSync(src, { force: true });
+        }
+      }
+    };
+
+    try {
+      const statePromise = page.waitForResponse(
+        (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+        { timeout: 15000 }
+      );
+      await page.goto(info.url);
+      await statePromise;
+      await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
+
+      // Ensure no prior test left an active run awaiting human review on the shared server
+      await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const hdr = { "X-LAE-Token": boot?.token || "", "Content-Type": "application/json" };
+        for (let i = 0; i < 30; i++) {
+          const st = await fetch("/api/state", { headers: hdr }).then((r) => r.json());
+          if (!st?.active_run_id) break;
+          if (i === 0) {
+            await fetch("/api/cancel", { method: "POST", headers: hdr, body: JSON.stringify({ run_id: st.active_run_id }) });
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      });
+
+      // Ensure Vault mode is active
+      const vaultTabOk = page.locator("button.tab-vault.ok");
+      if (!(await vaultTabOk.isVisible())) {
+        const pickPromise = page.waitForResponse(
+          (resp) => resp.url().includes("/api/folders/pick") && resp.request().method() === "POST",
+          { timeout: 15000 }
+        );
+        await page.locator("button.tab-test").click();
+        expect((await pickPromise).status()).toBe(200);
+      }
+      await expect(vaultTabOk).toBeVisible({ timeout: 15000 });
+
+      // 1) Pause on missing Core -> UI must show Retry / Fix & Resume / Stop Run (NOT Dismiss-only)
+      moveCoreOut();
+      const origText =
+        "Observation: People often share calm morning rituals and daily sequence repeats across community notes.";
+      await page.locator("#chat-composer-textarea").fill(origText);
+      await page.locator("button.submit-btn").click();
+
+      const retryBtn = page.locator(".safestop-card button").filter({ hasText: /Retry|تلاش مجدد/ });
+      const fixBtn = page.locator(".safestop-card button").filter({ hasText: /Fix & Resume|اصلاح و ادامه/ });
+      const stopBtn = page.locator(".safestop-card button").filter({ hasText: /Stop Run|توقف اجرا/ });
+      await expect(retryBtn).toBeVisible({ timeout: 15000 });
+      await expect(fixBtn).toBeVisible();
+      await expect(stopBtn).toBeVisible();
+      await expect(page.locator(".recovery-card button.dismiss-btn")).toHaveCount(0);
+
+      // Capture paused run_id from /api/state
+      const pausedState1 = await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const r = await fetch("/api/state", { headers: { "X-LAE-Token": boot?.token || "" } });
+        return r.json();
+      });
+      const pausedRunId1 = String(pausedState1?.paused_run?.run_id || "");
+      expect(pausedRunId1).toMatch(/^run-/);
+
+      // 2) Restore Core -> click Retry in UI -> Approve -> verify passed audit links resumed_from_run_id
+      restoreCore();
+      await retryBtn.click();
+      await expect(page.locator(".proposal-content")).toBeVisible({ timeout: 20000 });
+      const retryRunId = ((await page.locator(".run-id-label code").textContent()) || "").trim();
+      expect(retryRunId).toBeTruthy();
+      expect(retryRunId).not.toBe(pausedRunId1);
+
+      await page.locator("button.btn.approve").first().click();
+      await expect(page.locator("ol.timeline li:has-text('AUDIT'), ol.timeline li:has-text('Audit')").first()).toHaveAttribute("data-state", "completed", {
+        timeout: 15000,
+      });
+
+      const passedPath = path.join(info.audit_dir, "passed", "audit.jsonl");
+      const retryLines: Record<string, unknown>[] = fs
+        .readFileSync(passedPath, "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const retryRec = retryLines.find((r) => r.run_id === retryRunId);
+      expect(retryRec).toBeDefined();
+      expect(retryRec?.resumed_from_run_id).toBe(pausedRunId1);
+
+      // 3) Pause again -> restore Core -> enter modified text in #fix-input -> click Fix & Resume -> Approve
+      moveCoreOut();
+      const beforeFixText =
+        "Observation: Initial paused draft before UI fix replaces it with updated research phrasing.";
+      await page.locator("#chat-composer-textarea").fill(beforeFixText);
+      await page.locator("button.submit-btn").click();
+      await expect(fixBtn).toBeVisible({ timeout: 15000 });
+
+      const pausedState2 = await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const r = await fetch("/api/state", { headers: { "X-LAE-Token": boot?.token || "" } });
+        return r.json();
+      });
+      const pausedRunId2 = String(pausedState2?.paused_run?.run_id || "");
+      const oldInputId = String(pausedState2?.paused_run?.input_id || "");
+
+      restoreCore();
+      const fixedText =
+        "Observation: People often share calm morning rituals and updated UI fix sequence repeats across notes.";
+      await page.locator("#fix-input").fill(fixedText);
+      await fixBtn.click();
+      await expect(page.locator(".proposal-content")).toBeVisible({ timeout: 20000 });
+      const fixRunId = ((await page.locator(".run-id-label code").textContent()) || "").trim();
+      expect(fixRunId).toBeTruthy();
+
+      await page.locator("button.btn.approve").first().click();
+      await expect(page.locator("ol.timeline li:has-text('AUDIT'), ol.timeline li:has-text('Audit')").first()).toHaveAttribute("data-state", "completed", {
+        timeout: 15000,
+      });
+
+      const fixLines: Record<string, unknown>[] = fs
+        .readFileSync(passedPath, "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const fixRec = fixLines.find((r) => r.run_id === fixRunId);
+      expect(fixRec).toBeDefined();
+      expect(fixRec?.resumed_from_run_id).toBe(pausedRunId2);
+      if (oldInputId) {
+        expect(String(fixRec?.query_source || "")).not.toContain(oldInputId);
+      }
+    } finally {
+      restoreCore();
+    }
+  });
 });

@@ -807,6 +807,100 @@ class Launcher:
             "vector_db": vdb_val.strip() if isinstance(vdb_val, str) else "",
         }
 
+    def _run_path_boundary_safety_checks(self, mode_value: str, paths: dict) -> dict:
+        """Validate configured root presence, disjointness, and eligibility (fail-closed).
+
+        Returns a privacy-safe summary containing only role labels and boolean flags;
+        never returns raw absolute filesystem paths.
+        """
+        from src.living_authenticity.knowledge.integration.guard import (
+            resolve_authorized_staging_root,
+            resolve_guarded_roots,
+        )
+
+        roots = self._resolve_configured_roots(paths)
+        configured_roles = [role for role in ("vault", "staging", "audit", "vector_db") if roots[role]]
+        if mode_value == "personal_vault":
+            if not roots["audit"]:
+                raise AdapterError(
+                    "validation_error",
+                    "personal_vault mode requires a configured audit.root before Stage 2",
+                    error_code="missing_audit_root",
+                )
+            if not roots["staging"]:
+                raise AdapterError(
+                    "validation_error",
+                    "personal_vault mode requires a configured staging.root before Stage 2",
+                    error_code="missing_staging_root",
+                )
+        disjoint_checked = False
+        non_empty_roots = [v for v in roots.values() if v]
+        if len(non_empty_roots) >= 2:
+            from src.living_authenticity.knowledge.integration.guard import (
+                check_roots_disjoint,
+            )
+            disjoint_checked = True
+            disjoint_ok, disjoint_reason, _dcheck = check_roots_disjoint(
+                staging_root=roots["staging"],
+                audit_root=roots["audit"],
+                vector_db_path=roots["vector_db"],
+                vault_root=roots["vault"],
+            )
+            if not disjoint_ok:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe path boundary: {disjoint_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+        audit_checked = False
+        if roots["audit"]:
+            audit_checked = True
+            audit_safe, audit_reason = self._validate_audit_root_safe(roots["audit"], paths)
+            if not audit_safe:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe audit path boundary: {audit_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+        staging_checked = False
+        if roots["staging"]:
+            from contextlib import nullcontext
+            from src.living_authenticity.knowledge.integration.guard import (
+                TestOutputAuthorizationToken,
+                authorized_test_mode,
+                check_staging_eligible,
+            )
+            staging_checked = True
+            st_auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
+            if self._is_test_mode and self._test_authorizer_factory is not None:
+                st_auth_ctx = authorized_test_mode(
+                    self._test_authorizer_factory("validate_staging_root")
+                )
+            with st_auth_ctx:
+                authorized_staging = (
+                    self.session_destination("staging")
+                    or resolve_authorized_staging_root(paths)
+                )
+                staging_ok, staging_reason, _scheck = check_staging_eligible(
+                    roots["staging"],
+                    guarded_roots=resolve_guarded_roots(paths),
+                    authorized_staging_root=authorized_staging,
+                    allow_test_output=self._is_test_mode,
+                )
+            if not staging_ok:
+                raise AdapterError(
+                    "validation_error",
+                    f"unsafe staging path boundary: {staging_reason}",
+                    error_code="unsafe_path_boundary",
+                )
+        return {
+            "mode": mode_value,
+            "configured_roles": configured_roles,
+            "disjoint_checked": disjoint_checked,
+            "audit_checked": audit_checked,
+            "staging_checked": staging_checked,
+        }
+
     def _validate_audit_root_safe(
         self, audit_root: str, paths: dict | None = None
     ) -> tuple[bool, str]:
@@ -1431,6 +1525,99 @@ class Launcher:
                         }
                     return
 
+                # 6. Initial Safety Checks (path boundaries, root disjointness, eligibility)
+                # Executed strictly BEFORE stage_completed(input) / "input accepted".
+                self._sink({
+                    "kind": "status",
+                    "stage": "input",
+                    "operation": "safety_checks",
+                    "phase": "started",
+                    "run_id": run_id,
+                    "checked": "path_boundaries_and_root_eligibility",
+                    "observed": f"mode={mode_value}",
+                    "rule": "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
+                    "result": "in_progress",
+                    "reason": "verifying configured root presence, disjointness, and safety boundaries",
+                    "next_step": "",
+                    "trace_key": "safety_checks.started",
+                    "trace_data": {"operating_mode": mode_value},
+                    "message": f"verifying initial path safety checks (mode: {mode_value})",
+                })
+                try:
+                    safety_summary = self._run_path_boundary_safety_checks(mode_value, self.paths())
+                except AdapterError as safety_exc:
+                    err_code = safety_exc.error_code or "unsafe_path_boundary"
+                    self._sink({
+                        "kind": "status",
+                        "stage": "input",
+                        "operation": "safety_checks",
+                        "phase": "failed",
+                        "run_id": run_id,
+                        "error_code": err_code,
+                        "checked": "path_boundaries_and_root_eligibility",
+                        "observed": f"mode={mode_value}, error_code={err_code}",
+                        "rule": "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
+                        "result": "failed",
+                        "reason": safety_exc.message,
+                        "next_step": "pause_for_recovery",
+                        "trace_key": "safety_checks.failed",
+                        "trace_data": {"operating_mode": mode_value, "error_code": err_code},
+                        "message": safety_exc.message,
+                    })
+                    raise
+                roles_label = ", ".join(safety_summary["configured_roles"]) or "none"
+                any_check_ran = bool(
+                    safety_summary["disjoint_checked"]
+                    or safety_summary["audit_checked"]
+                    or safety_summary["staging_checked"]
+                )
+                if any_check_ran:
+                    self._sink({
+                        "kind": "status",
+                        "stage": "input",
+                        "operation": "safety_checks",
+                        "phase": "completed",
+                        "run_id": run_id,
+                        "checked": "path_boundaries_and_root_eligibility",
+                        "observed": f"mode={mode_value}, roots={roles_label}, disjoint_checked={safety_summary['disjoint_checked']}",
+                        "rule": "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
+                        "result": "passed",
+                        "reason": "all applicable path boundary checks passed",
+                        "next_step": "core_preflight",
+                        "trace_key": "safety_checks.completed",
+                        "trace_data": {
+                            "operating_mode": mode_value,
+                            "roots": roles_label,
+                            "disjoint_checked": safety_summary["disjoint_checked"],
+                            "audit_checked": safety_summary["audit_checked"],
+                            "staging_checked": safety_summary["staging_checked"],
+                        },
+                        "message": f"initial safety checks passed (mode: {mode_value}, roots: {roles_label})",
+                    })
+                else:
+                    self._sink({
+                        "kind": "status",
+                        "stage": "input",
+                        "operation": "safety_checks",
+                        "phase": "completed",
+                        "run_id": run_id,
+                        "checked": "path_boundaries_and_root_eligibility",
+                        "observed": f"mode={mode_value}, roots={roles_label}, checks_run=0",
+                        "rule": "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
+                        "result": "not_applicable",
+                        "reason": "no configured path boundary checks applied in this mode",
+                        "next_step": "core_preflight",
+                        "trace_key": "safety_checks.not_applicable",
+                        "trace_data": {
+                            "operating_mode": mode_value,
+                            "roots": roles_label,
+                            "disjoint_checked": False,
+                            "audit_checked": False,
+                            "staging_checked": False,
+                        },
+                        "message": f"initial safety checks not applicable: no path boundary checks ran (mode: {mode_value}, roots: {roles_label})",
+                    })
+
                 self._sink({"kind": "stage_completed", "stage": "input",
                             "message": f"input accepted (id={prov.input_id}, type={prov.input_type}, bytes={prov.byte_length})",
                             "run_id": run_id,
@@ -1438,6 +1625,7 @@ class Launcher:
                             "input_type": prov.input_type,
                             "input_id": prov.input_id,
                             "input_hash": prov.input_hash,
+                            "byte_length": prov.byte_length,
                             "outcome": "ACCEPTED"})
 
                 report = self._execute_run(
@@ -2422,75 +2610,36 @@ class Launcher:
             )
         source_label = f"{prov_source_type}:{prov_input_id}"
 
-        # Pre-Stage-2 path boundary safety gate (never passes empty strings)
-        roots = self._resolve_configured_roots(paths)
-        if mode_value == "personal_vault":
-            if not roots["audit"]:
-                raise AdapterError(
-                    "validation_error",
-                    "personal_vault mode requires a configured audit.root before Stage 2",
-                    error_code="missing_audit_root",
-                )
-            if not roots["staging"]:
-                raise AdapterError(
-                    "validation_error",
-                    "personal_vault mode requires a configured staging.root before Stage 2",
-                    error_code="missing_staging_root",
-                )
-        non_empty_roots = [v for v in roots.values() if v]
-        if len(non_empty_roots) >= 2:
-            from src.living_authenticity.knowledge.integration.guard import (
-                check_roots_disjoint,
-            )
-            disjoint_ok, disjoint_reason, _dcheck = check_roots_disjoint(
-                staging_root=roots["staging"],
-                audit_root=roots["audit"],
-                vector_db_path=roots["vector_db"],
-                vault_root=roots["vault"],
-            )
-            if not disjoint_ok:
-                raise AdapterError(
-                    "validation_error",
-                    f"unsafe path boundary: {disjoint_reason}",
-                    error_code="unsafe_path_boundary",
-                )
-        if roots["audit"]:
-            audit_safe, audit_reason = self._validate_audit_root_safe(roots["audit"], paths)
-            if not audit_safe:
-                raise AdapterError(
-                    "validation_error",
-                    f"unsafe audit path boundary: {audit_reason}",
-                    error_code="unsafe_path_boundary",
-                )
-        if roots["staging"]:
-            from contextlib import nullcontext
-            from src.living_authenticity.knowledge.integration.guard import (
-                TestOutputAuthorizationToken,
-                authorized_test_mode,
-                check_staging_eligible,
-            )
-            st_auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
-            if self._is_test_mode and self._test_authorizer_factory is not None:
-                st_auth_ctx = authorized_test_mode(
-                    self._test_authorizer_factory("validate_staging_root")
-                )
-            with st_auth_ctx:
-                authorized_staging = (
-                    self.session_destination("staging")
-                    or resolve_authorized_staging_root(paths)
-                )
-                staging_ok, staging_reason, _scheck = check_staging_eligible(
-                    roots["staging"],
-                    guarded_roots=resolve_guarded_roots(paths),
-                    authorized_staging_root=authorized_staging,
-                    allow_test_output=self._is_test_mode,
-                )
-            if not staging_ok:
-                raise AdapterError(
-                    "validation_error",
-                    f"unsafe staging path boundary: {staging_reason}",
-                    error_code="unsafe_path_boundary",
-                )
+        # Defensive Pre-Stage-2 path boundary safety guard (never passes empty strings)
+        self._run_path_boundary_safety_checks(mode_value, paths)
+
+        prov_hash = getattr(input_provenance, "input_hash", "") or ""
+        short_hash = prov_hash[:12] if isinstance(prov_hash, str) and prov_hash else ""
+        self._sink({
+            "kind": "status",
+            "stage": "input",
+            "operation": "handoff",
+            "phase": "completed",
+            "run_id": run_id,
+            "source_type": prov_source_type,
+            "input_type": prov_input_type,
+            "input_id": prov_input_id,
+            "input_hash": prov_hash,
+            "checked": "stage1_to_stage2_handoff",
+            "observed": f"id={prov_input_id}, sha256={short_hash}, source={prov_source_type}, type={prov_input_type}",
+            "rule": "validated_payload_and_safety_checks_passed",
+            "result": "handoff",
+            "reason": "all Stage 1 validation, provenance, safety, and Core gates passed",
+            "next_step": "ingestion",
+            "trace_key": "handoff.input_to_ingestion",
+            "trace_data": {
+                "input_id": prov_input_id,
+                "short_hash": short_hash,
+                "source_type": prov_source_type,
+                "input_type": prov_input_type,
+            },
+            "message": f"handing off validated payload ({prov_input_id}, sha256:{short_hash}) from INPUT to INGESTION",
+        })
 
         self._sink(
             {
