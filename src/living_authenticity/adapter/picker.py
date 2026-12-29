@@ -97,6 +97,107 @@ def _lookup_path(mapping: dict | None, section: str, key: str) -> str:
     return val.strip() if isinstance(val, str) else ""
 
 
+_MAX_MODEL_CONFIG_BYTES = 1024 * 1024
+_TOKENIZER_MARKERS = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "sentencepiece.bpe.model",
+    "vocab.txt",
+    "spm.model",
+)
+_WEIGHT_MARKERS = (
+    "model.safetensors",
+    "pytorch_model.bin",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+)
+
+
+def _validate_embedding_model_dir(candidate: Path) -> tuple[bool, str]:
+    """Validate that ``candidate`` looks like a usable embedding model folder without loading weights."""
+    import json
+
+    try:
+        entries = list(candidate.iterdir())
+    except OSError:
+        return (False, "embedding model directory is unreadable")
+
+    names = {e.name for e in entries}
+    if any(n.endswith(".lance") for n in names):
+        return (False, "selected folder appears to be a LanceDB vector database, not an embedding model")
+    if "manifests" in names and "blobs" in names:
+        return (False, "selected folder appears to be an Ollama LLM store, not an embedding model")
+
+    cfg_path = candidate / "config.json"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return (False, "embedding model folder must contain a non-symlink config.json file")
+    try:
+        if cfg_path.stat().st_size > _MAX_MODEL_CONFIG_BYTES:
+            return (False, "embedding model config.json exceeds maximum metadata size")
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (False, "embedding model config.json is not valid JSON")
+    if not isinstance(cfg_data, dict):
+        return (False, "embedding model config.json must be a JSON object")
+
+    has_tokenizer = any(
+        (candidate / m).is_file() and not (candidate / m).is_symlink()
+        for m in _TOKENIZER_MARKERS
+    )
+    if not has_tokenizer:
+        return (False, "embedding model folder is missing tokenizer files")
+
+    has_weights = any(
+        (candidate / m).is_file() and not (candidate / m).is_symlink()
+        for m in _WEIGHT_MARKERS
+    ) or any(
+        e.is_file() and not e.is_symlink() and e.suffix.lower() in (".safetensors", ".bin")
+        for e in entries
+    ) or (
+        (candidate / "modules.json").is_file() and not (candidate / "modules.json").is_symlink()
+    )
+    if not has_weights:
+        return (False, "embedding model folder is missing model weight files")
+    return (True, "")
+
+
+def _validate_local_llm_dir(candidate: Path) -> tuple[bool, str]:
+    """Validate that ``candidate`` is a valid Ollama models folder (empty or manifests/+blobs/)."""
+    try:
+        entries = list(candidate.iterdir())
+    except OSError:
+        return (False, "local LLM directory is unreadable")
+
+    if not entries:
+        return (True, "")
+
+    names = {e.name for e in entries}
+    if any(n.endswith(".lance") for n in names):
+        return (False, "selected folder appears to be a LanceDB vector database, not a local LLM store")
+    if ".obsidian" in names or any(e.is_file() and e.suffix.lower() == ".md" for e in entries):
+        return (False, "selected folder appears to be a notes vault, not a local LLM store")
+    has_hf_model = "config.json" in names and any(
+        e.is_file() and e.suffix.lower() in (".safetensors", ".bin") for e in entries
+    )
+    if has_hf_model:
+        return (False, "selected folder appears to be an embedding/HuggingFace model, not an Ollama LLM store")
+
+    manifests = candidate / "manifests"
+    blobs = candidate / "blobs"
+    if (
+        manifests.is_dir()
+        and not manifests.is_symlink()
+        and blobs.is_dir()
+        and not blobs.is_symlink()
+    ):
+        return (True, "")
+
+    return (
+        False,
+        "local LLM folder must be empty or contain Ollama manifests/ and blobs/ directories",
+    )
+
+
 def validate_purpose_detailed(
     purpose: str,
     path: str,
@@ -221,7 +322,13 @@ def validate_purpose_detailed(
                     or PathBoundary(other_path).is_allowed(clean_selected)
                 )
             except Exception:
-                continue
+                return {
+                    "status": STATUS_INVALID,
+                    "display": display,
+                    "reason": f"path comparison failed between {purpose} and {other_role}",
+                    "error_code": "folder_overlap",
+                    "conflict_folders": [purpose, other_role],
+                }
             if overlaps:
                 return {
                     "status": STATUS_INVALID,
@@ -240,7 +347,7 @@ def validate_purpose_detailed(
                 or PathBoundary(clean_selected).is_allowed(data_root)
             )
         except Exception:
-            is_data_root_conflict = False
+            is_data_root_conflict = True
         if is_data_root_conflict:
             return {
                 "status": STATUS_INVALID,
@@ -278,7 +385,13 @@ def validate_purpose_detailed(
                 or PathBoundary(g_path).is_allowed(clean_selected)
             )
         except Exception:
-            continue
+            return {
+                "status": STATUS_INVALID,
+                "display": display,
+                "reason": f"path comparison failed between {purpose} and {g_role}",
+                "error_code": "folder_overlap",
+                "conflict_folders": [purpose, g_role],
+            }
         if overlaps:
             return {
                 "status": STATUS_INVALID,
@@ -358,8 +471,28 @@ def validate_purpose_detailed(
             "conflict_folders": conflict_folders,
         }
 
-    # vault / local_llm / embedding_model: validated as a usable external
-    # non-symlink directory disjoint from all other folders.
+    if purpose == "embedding_model":
+        ok, reason = _validate_embedding_model_dir(candidate)
+        if not ok:
+            return {
+                "status": STATUS_INVALID,
+                "display": display,
+                "reason": reason,
+                "error_code": "folder_invalid_embedding_model",
+                "conflict_folders": [],
+            }
+    if purpose == "local_llm":
+        ok, reason = _validate_local_llm_dir(candidate)
+        if not ok:
+            return {
+                "status": STATUS_INVALID,
+                "display": display,
+                "reason": reason,
+                "error_code": "folder_invalid_local_llm",
+                "conflict_folders": [],
+            }
+
+    # vault / validated local_llm / validated embedding_model
     return {
         "status": STATUS_CONFIGURED,
         "display": display,

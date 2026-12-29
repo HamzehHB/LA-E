@@ -210,10 +210,12 @@ def index_units(units, embedder, store, validated_core=None) -> tuple:
         )
         count += 1
     if hasattr(store, "save_metadata") and callable(store.save_metadata):
+        from src.living_authenticity.embedding.identity import extract_embedder_identity
         val_ctx = getattr(validated_core, "validation_context", None)
         active_hash = val_ctx.core_hash if val_ctx else getattr(validated_core, "sha256", "")
         prev_v = prev_meta.get("indexed_vectors", 0)
         updated_meta = dict(prev_meta)
+        updated_meta.update(extract_embedder_identity(embedder))
         updated_meta.update({
             "status": "unverified",
             "unverified": True,
@@ -318,6 +320,7 @@ def index_corpus(corpus_root, pipeline, embedder, store,
             units_indexed += 1
             vectors_stored += 1
     if hasattr(store, "save_metadata") and callable(store.save_metadata):
+        from src.living_authenticity.embedding.identity import extract_embedder_identity
         from src.living_authenticity.knowledge.vault.context import snapshot_vault
         try:
             snap = snapshot_vault(corpus_root, max_files=max_files)
@@ -328,6 +331,7 @@ def index_corpus(corpus_root, pipeline, embedder, store,
         prev_v = prev_meta.get("indexed_vectors", 0)
         prev_n = prev_meta.get("indexed_notes", 0)
         updated_meta = dict(prev_meta)
+        updated_meta.update(extract_embedder_identity(embedder))
         updated_meta.update({
             "status": "unverified",
             "unverified": True,

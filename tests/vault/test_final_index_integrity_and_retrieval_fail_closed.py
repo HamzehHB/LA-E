@@ -611,8 +611,9 @@ def test_valid_initialized_store_remains_retrievable(tmp_path):
     db_dir = tmp_path / "vec_valid_retrievable"
     manager = LanceDBManager(str(db_dir))
     manager.create_knowledge_vector_table()
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 1})
     embedder = DummyVectorEmbedder()
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)})
 
     doc = "Disciplined reflection and inquiry."
     manager.store(doc, embedder.embed(doc), {"source": "valid.md", "position": 0})
@@ -632,8 +633,9 @@ def test_valid_store_becoming_corrupted_rejected_subsequently(tmp_path):
     db_dir = tmp_path / "vec_subsequent_corrupt"
     manager = LanceDBManager(str(db_dir))
     manager.create_knowledge_vector_table()
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 1})
     embedder = DummyVectorEmbedder()
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)})
 
     doc = "Disciplined reflection."
     manager.store(doc, embedder.embed(doc), {"source": "valid.md", "position": 0})

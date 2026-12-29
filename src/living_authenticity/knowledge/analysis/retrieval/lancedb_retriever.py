@@ -772,6 +772,17 @@ class LanceDBVectorRetriever(KnowledgeRetriever):
                     setattr(err, "error_code", "manifest_missing_or_incomplete")
                     raise err
 
+                from src.living_authenticity.embedding.identity import (
+                    check_store_embedding_compatibility,
+                )
+                emb_compat = check_store_embedding_compatibility(
+                    meta, self._embedding_service, v_count
+                )
+                if not emb_compat["compatible"]:
+                    err = DatabaseOperationError(emb_compat["reason"])
+                    setattr(err, "error_code", emb_compat["error_code"])
+                    raise err
+
             table = self._db_manager.get_table()
             raw_ver_pre = getattr(table, "version", None)
             if raw_ver_pre is None or not str(raw_ver_pre).strip():

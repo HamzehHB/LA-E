@@ -11,6 +11,7 @@ existing ``AuditWriter``, inside the runner.
 import hashlib
 import json
 import logging
+import os
 import secrets
 import sys
 import threading
@@ -347,6 +348,10 @@ class Launcher:
         self._vault_sync_session_instance: Any = _UNSET_SYNC_SESSION
         self._reconcile_lock = threading.Lock()
         self._embedder: "VectorEmbeddingService | None" = None
+        self._embedder_model_path: str = ""
+        self._reindex_in_progress: bool = False
+        from src.living_authenticity.llm.ollama_runtime import OllamaRuntimeManager
+        self._ollama_runtime = OllamaRuntimeManager()
         self.events = RunEventLog()
         self._bootstrap_from_paths()
 
@@ -1244,6 +1249,12 @@ class Launcher:
             if self._active_run_id:
                 raise AdapterError("processing_error",
                                    "a run is already active")
+            if self._reindex_in_progress:
+                raise AdapterError(
+                    "conflict",
+                    "Cannot start a run while Full Re-index is in progress.",
+                    error_code="run_blocked_reindex_in_progress",
+                )
             if self._paused_run and self._paused_run.get("recovering"):
                 raise AdapterError("conflict",
                                    "paused run recovery is already in progress")
@@ -3163,8 +3174,9 @@ class Launcher:
                         error_code="snapshot_integrity_failure",
                     ) from exc
 
-                if self._embedder is not None:
-                    service = self._embedder
+                resolved_embedder, _ = self._resolve_active_embedder(model_path)
+                if resolved_embedder is not None:
+                    service = resolved_embedder
                     from src.living_authenticity.database.lancedb_manager import LanceDBManager
                     from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
                         LanceDBVectorRetriever,
@@ -3408,13 +3420,60 @@ class Launcher:
                     confirm=self._consent_confirm, config=llm_config
                 )
             else:
+                from src.living_authenticity.llm.base import LLMProvider, LLMUnavailable
                 from src.living_authenticity.llm.orchestration import (
                     build_synthesis,
                 )
                 from src.living_authenticity.llm.registry import build_provider
 
+                provider = build_provider(llm_config)
+                if provider.name == "ollama" and provider.is_local:
+                    local_llm_dir = self._configured_path_for("local_llm")
+                    rt = self._ollama_runtime.ensure_ready(
+                        endpoint=provider.endpoint,
+                        model=provider.model,
+                        models_dir=local_llm_dir,
+                    )
+                    self._sink({
+                        "kind": "status" if rt.ok else "warning",
+                        "stage": "llm_synthesis",
+                        "operation": "ollama_runtime",
+                        "run_id": run_id,
+                        "runtime_status": rt.status,
+                        "model": rt.model,
+                        "model_available": rt.model_available,
+                        "started_by_app": rt.started_by_app,
+                        "folder_verified": rt.folder_verified,
+                        "warning_code": rt.warning_code,
+                        "error_code": rt.error_code,
+                        "reason": rt.reason,
+                        "message": rt.reason,
+                    })
+                    if not rt.ok:
+                        _fail_model = provider.model
+                        _fail_endpoint = provider.endpoint
+                        _fail_msg = f"{rt.error_code}: {rt.reason}" if rt.error_code else rt.reason
+
+                        class _UnavailableOllamaProvider(LLMProvider):
+                            @property
+                            def name(self) -> str:
+                                return "ollama"
+
+                            @property
+                            def model(self) -> str:
+                                return _fail_model
+
+                            @property
+                            def endpoint(self) -> str:
+                                return _fail_endpoint
+
+                            def complete(self, prompt: str) -> str:
+                                raise LLMUnavailable(_fail_msg)
+
+                        provider = _UnavailableOllamaProvider()
+
                 synthesis = build_synthesis(
-                    build_provider(llm_config),
+                    provider,
                     confirm=self._consent_confirm,
                     config=llm_config,
                 )
@@ -3841,6 +3900,9 @@ class Launcher:
                         and session_inst is not _UNSET_SYNC_SESSION
                     ):
                         session_inst.revoke()
+                elif canonical == "embedding_model":
+                    self._embedder = None
+                    self._embedder_model_path = ""
             try:
                 from Config.settings import save_paths_local
                 mapping = {}
@@ -3984,6 +4046,7 @@ class Launcher:
                 "supported_providers": list(KNOWN_PROVIDERS),
             },
             "active_run_id": self._active_run_id,
+            "reindex_in_progress": bool(self._reindex_in_progress),
             "paused_run": self._paused_run,
             "pending_sync_approval": (
                 {
@@ -4406,6 +4469,12 @@ class Launcher:
                 raise AdapterError("validation_error", "no paused run matching run_id")
             if self._active_run_id:
                 raise AdapterError("processing_error", "a run is already active")
+            if self._reindex_in_progress:
+                raise AdapterError(
+                    "conflict",
+                    "Cannot start a run while Full Re-index is in progress.",
+                    error_code="run_blocked_reindex_in_progress",
+                )
             if paused.get("recovering"):
                 raise AdapterError("conflict", "paused run recovery is already in progress")
             paused["recovering"] = True
@@ -4569,6 +4638,12 @@ class Launcher:
                 raise AdapterError("validation_error", "no paused run matching run_id")
             if self._active_run_id:
                 raise AdapterError("processing_error", "a run is already active")
+            if self._reindex_in_progress:
+                raise AdapterError(
+                    "conflict",
+                    "Cannot start a run while Full Re-index is in progress.",
+                    error_code="run_blocked_reindex_in_progress",
+                )
             if paused.get("recovering"):
                 raise AdapterError("conflict", "paused run recovery is already in progress")
             paused["recovering"] = True
@@ -4790,6 +4865,41 @@ class Launcher:
             "items": items[:100],
         }
 
+    @staticmethod
+    def _norm_model_path(path: str) -> str:
+        if not isinstance(path, str) or not path.strip():
+            return ""
+        try:
+            return os.path.normcase(os.path.realpath(path.strip()))
+        except OSError:
+            return os.path.normcase(path.strip())
+
+    def _resolve_active_embedder(self, model_path: str) -> tuple[Any, str | None]:
+        """Return ``(embedder, model_path)``, invalidating a cached embedder if a different folder is selected."""
+        selected_norm = self._norm_model_path(model_path)
+        with self._lock:
+            cached = self._embedder
+            if cached is not None:
+                cached_raw = (
+                    str(getattr(cached, "model_path", "") or "")
+                    or self._embedder_model_path
+                )
+                cached_norm = self._norm_model_path(cached_raw)
+                if selected_norm and cached_norm and cached_norm != selected_norm:
+                    self._embedder = None
+                    self._embedder_model_path = ""
+                    return (None, model_path)
+                return (cached, None)
+            return (None, model_path or None)
+
+    def _record_session_embedder(self, fallback_model_path: str = "") -> None:
+        loaded_emb = getattr(self._vault_sync_session, "_embedder", None)
+        if loaded_emb is not None:
+            raw_path = str(getattr(loaded_emb, "model_path", "") or "") or fallback_model_path
+            with self._lock:
+                self._embedder = loaded_emb
+                self._embedder_model_path = self._norm_model_path(raw_path)
+
     def authorize_vault_sync(self, vault_root: str | None = None) -> dict:
         """Explicitly authorize synchronization for the selected Vault."""
         paths = self.paths()
@@ -4813,8 +4923,8 @@ class Launcher:
             or paths.get("models", {}).get("bge_m3", "")
             or paths.get("models", {}).get("root", "")
         )
-        embedder = self._embedder
-        if embedder is None and not model_path:
+        embedder, eff_model_path = self._resolve_active_embedder(model_path)
+        if embedder is None and not eff_model_path:
             raise AdapterError("validation_error", "No embedding model configured.")
         staging_root = self.session_destination("staging") or paths.get("staging", {}).get("root", "")
         audit_root = self.session_destination("audit") or paths.get("audit", {}).get("root", "")
@@ -4826,13 +4936,14 @@ class Launcher:
                 vault_root=vault,
                 vector_db_root=vector_db,
                 embedder=embedder,
-                model_path=model_path if embedder is None else None,
+                model_path=eff_model_path,
                 pipeline=pipe,
                 staging_root=staging_root,
                 audit_root=audit_root,
                 auto_watch=False,
             )
-            if report.get("status") not in ("fresh", "stale", "sync_active"):
+            self._record_session_embedder(model_path)
+            if report.get("status") not in ("fresh", "stale", "sync_active", "reindex_required"):
                 err = report.get("error") or "Initial synchronization failed to produce a fresh index"
                 raise AdapterError(
                     "validation_error",
@@ -4846,6 +4957,10 @@ class Launcher:
                 "notes_indexed": report.get("indexed_vectors", 0),
                 "files_skipped": 0,
                 "status": report.get("status", ""),
+                "reindex_required": bool(report.get("reindex_required", False)),
+                "embedding_status": str(report.get("embedding_status", "") or ""),
+                "error_code": str(report.get("error_code", "") or ""),
+                "error": str(report.get("error", "") or ""),
                 "last_synced_at": report.get("last_synced_at", ""),
             }
         except AdapterError:
@@ -4923,11 +5038,101 @@ class Launcher:
         """Run initial vector index on configured Vault notes into isolated vector DB."""
         return self.authorize_vault_sync()
 
+    def reindex_vault(self) -> dict:
+        """Explicit user-triggered full re-index rebuilding the Vault vector store."""
+        with self._lock:
+            if self._active_run_id or (self._paused_run and self._paused_run.get("recovering")):
+                raise AdapterError(
+                    "conflict",
+                    "Cannot run Full Re-index while a run is active.",
+                    error_code="reindex_blocked_active_run",
+                )
+            if self._reindex_in_progress:
+                raise AdapterError(
+                    "conflict",
+                    "A Full Re-index is already in progress.",
+                    error_code="reindex_in_progress",
+                )
+            self._reindex_in_progress = True
+
+        try:
+            paths = self.paths()
+            vault = (
+                self.session_destination("vault")
+                or self._cfg_str(paths, "obsidian", "vault")
+                or self._cfg_str(paths, "vault", "root")
+            )
+            if not vault:
+                raise AdapterError("validation_error", "No Vault folder is configured.")
+            vector_db = (
+                self.session_destination("vector_db")
+                or self._cfg_str(paths, "vector_db", "lancedb")
+                or self._cfg_str(paths, "vector_db", "root")
+            )
+            if not vector_db:
+                raise AdapterError("validation_error", "No Database folder is configured for the vector index.")
+            model_path = (
+                self.session_destination("embedding_model")
+                or self._cfg_str(paths, "models", "bge_m3")
+                or self._cfg_str(paths, "models", "root")
+            )
+            embedder, eff_model_path = self._resolve_active_embedder(model_path)
+            if embedder is None and not eff_model_path:
+                raise AdapterError("validation_error", "No embedding model configured.")
+            staging_root = self.session_destination("staging") or self._cfg_str(paths, "staging", "root")
+            audit_root = self.session_destination("audit") or self._cfg_str(paths, "audit", "root")
+
+            from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+            pipe = EvidenceFirstPipeline(stage_observer=self._sink)
+            try:
+                report = self._vault_sync_session.full_reindex(
+                    vault_root=vault,
+                    vector_db_root=vector_db,
+                    embedder=embedder,
+                    model_path=eff_model_path,
+                    pipeline=pipe,
+                    staging_root=staging_root,
+                    audit_root=audit_root,
+                    auto_watch=False,
+                )
+                self._record_session_embedder(model_path)
+                if report.get("status") not in ("fresh", "stale", "sync_active"):
+                    err = report.get("error") or "Full re-index failed to produce a fresh index"
+                    raise AdapterError(
+                        "validation_error",
+                        f"Vault full re-index failed: {err}",
+                        error_code=str(report.get("error_code", "") or ""),
+                    )
+                return {
+                    "indexed": report.get("status") in ("fresh", "stale"),
+                    "vault_id": report.get("vault_id", ""),
+                    "files_discovered": report.get("indexed_notes", 0),
+                    "notes_indexed": report.get("indexed_vectors", 0),
+                    "files_skipped": 0,
+                    "status": report.get("status", ""),
+                    "reindex_required": False,
+                    "last_synced_at": report.get("last_synced_at", ""),
+                }
+            except AdapterError:
+                raise
+            except Exception as exc:
+                raise AdapterError(
+                    "validation_error",
+                    str(exc),
+                    error_code=str(getattr(exc, "error_code", "") or ""),
+                ) from exc
+        finally:
+            with self._lock:
+                self._reindex_in_progress = False
+
     def close(self) -> None:
-        """Shut down background monitor threads cleanly."""
+        """Shut down background monitor threads and any app-started Ollama process."""
         session_inst = getattr(self, "_vault_sync_session_instance", None)
         if session_inst is not None and session_inst is not _UNSET_SYNC_SESSION:
             session_inst.close()
+        runtime = getattr(self, "_ollama_runtime", None)
+        if runtime is not None:
+            runtime.stop_if_owned()
 
     # ---- health ---------------------------------------------------------
 

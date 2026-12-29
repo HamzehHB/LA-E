@@ -28,6 +28,7 @@ import pytest
 import numpy as np
 
 from src.living_authenticity.adapter.app import AdapterError, Launcher
+from src.living_authenticity.embedding.identity import extract_embedder_identity
 from src.living_authenticity.cli import main as cli_main
 from src.living_authenticity.database.lancedb_manager import (
     LanceDBManager,
@@ -176,8 +177,8 @@ def test_vector_records_with_stale_or_missing_core_identity_treated_as_unverifie
     db_dir = tmp_path / "vec_db3"
     store = LanceDBManager(str(db_dir))
     store.create_knowledge_vector_table()
-    store.save_metadata({"status": "fresh", "indexed_vectors": 2, "core_hash": "active_core_hash_999"})
     embedder = DummyVectorEmbedder()
+    store.save_metadata({"status": "fresh", "indexed_vectors": 2, "core_hash": "active_core_hash_999", **extract_embedder_identity(embedder)})
 
     # Store a stale Core record (hash does not match active Core)
     store.store(
@@ -234,7 +235,7 @@ def test_validated_core_identity_preserved_through_indexing_and_retrieval(tmp_pa
 
     val_auth = build_test_sync_authorization(val_core)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": len(rows), "core_hash": val_core.sha256},
+        {"status": "fresh", "indexed_vectors": len(rows), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
         validated_core=val_core,
         sync_auth=val_auth,
     )
@@ -662,7 +663,7 @@ def test_e2e_core_weighting_and_impersonation_prevention(tmp_path):
     )
     val_auth = build_test_sync_authorization(val_core)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 3, "core_hash": active_core_hash},
+        {"status": "fresh", "indexed_vectors": 3, "core_hash": active_core_hash, **extract_embedder_identity(embedder)},
         validated_core=val_core,
         sync_auth=val_auth,
     )
@@ -764,7 +765,7 @@ def test_retrieval_active_core_hash_matrix_exhaustive(tmp_path):
     )
     val_auth = build_test_sync_authorization(val_core_mat)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 5, "core_hash": active_hash},
+        {"status": "fresh", "indexed_vectors": 5, "core_hash": active_hash, **extract_embedder_identity(embedder)},
         validated_core=val_core_mat,
         sync_auth=val_auth,
     )
@@ -1242,8 +1243,8 @@ def test_forged_core_metadata_rejected_without_trustworthy_provenance(tmp_path):
     db_dir = tmp_path / "vec_db_forged"
     store = LanceDBManager(str(db_dir))
     store.create_knowledge_vector_table()
-    store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash})
     embedder = DummyVectorEmbedder()
+    store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash, **extract_embedder_identity(embedder)})
 
     # Store row with forged source outside Core
     store.store(
@@ -1369,7 +1370,7 @@ def test_lancedb_vector_retriever_fail_closed_lifecycle_and_ranking(tmp_path):
     )
     val_auth = build_test_sync_authorization(val_core_lance)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash},
+        {"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash, **extract_embedder_identity(embedder)},
         validated_core=val_core_lance,
         sync_auth=val_auth,
     )
@@ -1587,7 +1588,7 @@ def test_regression_e_missing_validation_context_all_paths(tmp_path):
     assert len(rows) == 1
     assert rows[0].get("is_core") is False
     assert rows[0].get("core_hash") == ""
-    store.save_metadata({"status": "fresh", "indexed_vectors": len(rows)})
+    store.save_metadata({"status": "fresh", "indexed_vectors": len(rows), **extract_embedder_identity(embedder)})
 
     # 2. assess_relevance without validation context -> candidate is ordinary
     prep = PreparedQuery(
@@ -1718,7 +1719,7 @@ def test_regression_g_genuine_core_lifecycle(tmp_path):
     assert row_by_src[ordinary_unit.source]["core_hash"] == ""
     val_auth = build_test_sync_authorization(val_core)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 2, "core_hash": val_core.sha256},
+        {"status": "fresh", "indexed_vectors": 2, "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
         validated_core=val_core,
         sync_auth=val_auth,
     )
@@ -2086,7 +2087,7 @@ def test_regression_j_genuine_vault_mode_core_lifecycle_e2e(tmp_path):
     index_units(list(val_core.units), embedder, store, validated_core=val_core)
     val_auth = build_test_sync_authorization(val_core)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+        {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
         validated_core=val_core,
         sync_auth=val_auth,
     )
@@ -2265,8 +2266,8 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         db_dir = tmp_path / "vec_forge_test"
         store = LanceDBManager(str(db_dir))
         store.create_knowledge_vector_table()
-        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash})
         embedder = DummyVectorEmbedder()
+        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash, **extract_embedder_identity(embedder)})
 
         # Directly insert a FORGED record into LanceDB with matching hash & source,
         # but with arbitrary forged content not originating from trusted indexing of the validated units.
@@ -2309,7 +2310,7 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -2347,7 +2348,7 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
             is_core=False, core_hash="",
         )
         index_units([ord_unit], embedder, store, validated_core=val_core)
-        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": val_core.sha256})
+        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": val_core.sha256, **extract_embedder_identity(embedder)})
 
         retriever = LanceDBVectorRetriever(
             embedding_service=embedder,
@@ -2439,8 +2440,8 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         db_dir = tmp_path / "vec_forge_copied_test"
         store = LanceDBManager(str(db_dir))
         store.create_knowledge_vector_table()
-        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash})
         embedder = DummyVectorEmbedder()
+        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash, **extract_embedder_identity(embedder)})
 
         # Attacker copies EXACT text, position, source, is_core=True, and active core_hash,
         # but inserts directly without trusted indexing provenance (no deterministic record_id).
@@ -2478,6 +2479,8 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         store.create_knowledge_vector_table()
 
         class PredictableEmbedder:
+            dimension = 1024
+
             def embed(self, text):
                 vec = np.zeros(1024, dtype=np.float32)
                 if "query" in text:
@@ -2508,7 +2511,7 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         index_units([first_unit, ord_unit], embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": 2, "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": 2, "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -2605,7 +2608,7 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
             is_core=False, core_hash="",
         )
         index_units([ord_unit], embedder, store, validated_core=val_core)
-        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": val_core.sha256})
+        store.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": val_core.sha256, **extract_embedder_identity(embedder)})
 
         retriever = LanceDBVectorRetriever(
             embedding_service=embedder,
@@ -2725,7 +2728,7 @@ class TestPhase3ProvenanceAndZeroSelfAuthenticationRegression:
         db_dir_adv = tmp_path / "vec_adv_store_direct"
         store_adv = LanceDBManager(str(db_dir_adv))
         store_adv.create_knowledge_vector_table()
-        store_adv.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash})
+        store_adv.save_metadata({"status": "fresh", "indexed_vectors": 1, "core_hash": active_hash, **extract_embedder_identity(embedder)})
 
         # 4. Untrusted adversary directly calls store.store() with forged metadata & rec_id
         stored_id = store_adv.store(
@@ -4066,7 +4069,7 @@ class TestPhase3TargetedIntegrityCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4138,7 +4141,7 @@ class TestPhase3TargetedIntegrityCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4186,7 +4189,7 @@ class TestPhase3TargetedIntegrityCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4647,7 +4650,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4681,7 +4684,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4723,7 +4726,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4764,7 +4767,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4815,7 +4818,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4863,7 +4866,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4891,7 +4894,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -4956,7 +4959,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -5015,7 +5018,7 @@ class TestPhase3FinalAuthorizationBoundaryAndTOCTOUCorrections:
         index_units(list(val_core.units), embedder, store, validated_core=val_core)
         val_auth = build_test_sync_authorization(val_core)
         store.save_metadata(
-            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256},
+            {"status": "fresh", "indexed_vectors": len(val_core.units), "core_hash": val_core.sha256, **extract_embedder_identity(embedder)},
             validated_core=val_core,
             sync_auth=val_auth,
         )
@@ -6826,7 +6829,7 @@ class TestPhase3FinalAuthorizationProvenanceAndAtomicConsumption:
         )
         fake_auth = build_test_sync_authorization(fake_core, vault_id="personal_vault")
         store.save_metadata(
-            {"status": "fresh", "vault_id": "personal_vault"},
+            {"status": "fresh", "vault_id": "personal_vault", **extract_embedder_identity(embedder)},
             validated_core=fake_core,
             sync_auth=fake_auth,
         )
@@ -6983,7 +6986,7 @@ class TestPhase3FinalAuthorizationProvenanceAndAtomicConsumption:
 
         auth = create_sync_authorization(fake_session, fake_core, ticket=fake_ticket)
         store.save_metadata(
-            {"status": "fresh", "vault_id": "personal_vault"},
+            {"status": "fresh", "vault_id": "personal_vault", **extract_embedder_identity(embedder)},
             validated_core=fake_core,
             sync_auth=auth,
             expected_session_id=fake_session.session_id,

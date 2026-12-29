@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { useStore } from "../state/store";
-import { translate } from "../i18n/resources";
+import { hasUiKey, translate, type UiKey } from "../i18n/resources";
+import type { RunEvent } from "../contracts/transport";
+import type { AppLanguage } from "../contracts/ui";
 import { Stage1TraceLine, isStage1TraceEvent } from "./stage1Trace";
 import {
   deriveWorkflow,
@@ -38,6 +40,56 @@ function renderActiveSubstepBadge(
 function eventLine(kind: string, stage: string, message: string, operation?: string): string {
   const where = stage ? (operation ? ` [${stage}:${operation}]` : ` [${stage}]`) : "";
   return `${where} ${message || kind}`.trim();
+}
+
+function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
+  const status = event.runtime_status || "";
+  const model = event.model || "—";
+  const prefix = "[llm_synthesis:ollama_runtime] ";
+  const renderWithModel = (template: string) => {
+    const parts = template.split("{model}");
+    return (
+      <>
+        {parts.map((part, idx) => (
+          <span key={idx}>
+            {part}
+            {idx < parts.length - 1 && <bdi dir="ltr">{model}</bdi>}
+          </span>
+        ))}
+      </>
+    );
+  };
+
+  let content: ReactElement;
+  if (status === "started") {
+    content = renderWithModel(translate(auditLanguage, "ui.ollama.started"));
+  } else if (status === "already_running" && event.folder_verified === true) {
+    content = renderWithModel(translate(auditLanguage, "ui.ollama.alreadyRunningVerified"));
+  } else if (status === "already_running") {
+    content = renderWithModel(translate(auditLanguage, "ui.ollama.alreadyRunningUnverified"));
+  } else if (status === "failed") {
+    const reasonKey = event.error_code ? `ui.ollama.reason.${event.error_code}` : "";
+    const reason = reasonKey && hasUiKey(reasonKey)
+      ? translate(auditLanguage, reasonKey as UiKey)
+      : (event.reason || event.message || event.error_code || "unknown error");
+    const tmpl = translate(auditLanguage, "ui.ollama.failed", { reason });
+    content = renderWithModel(tmpl);
+  } else {
+    content = <>{event.message || status}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="ollama-runtime-line"
+      data-runtime-status={status}
+      data-folder-verified={event.folder_verified === undefined ? undefined : String(event.folder_verified)}
+      dir={auditLanguage === "fa" ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
 }
 
 function renderSubstepPill(
@@ -213,6 +265,8 @@ export function CurrentAudit() {
               <span className="ev-time">{e.timestamp ? e.timestamp.slice(11, 19) : ""}</span>
               {isStage1TraceEvent(e) ? (
                 <Stage1TraceLine event={e} auditLanguage={state.auditLanguage} />
+              ) : e.operation === "ollama_runtime" ? (
+                <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
               ) : (
                 <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
               )}

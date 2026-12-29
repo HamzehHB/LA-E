@@ -253,6 +253,7 @@ export interface LiveClient {
   indexVault(): Promise<VaultIndexResponse>;
   getVaultSyncStatus(): Promise<VaultSyncStatusResponse>;
   authorizeVaultSync(): Promise<VaultIndexResponse>;
+  reindexVaultSync(): Promise<VaultIndexResponse>;
   revokeVaultSync(): Promise<{ authorized: boolean; status: string }>;
   reconcileVaultSync(ticket_id?: string): Promise<unknown>;
   decideVaultSync(req: VaultSyncDecideRequest): Promise<VaultSyncDecideResponse>;
@@ -411,6 +412,10 @@ class FetchLiveClient implements LiveClient {
     return this.post<VaultIndexResponse>("/api/vault/sync/authorize", {});
   }
 
+  reindexVaultSync(): Promise<VaultIndexResponse> {
+    return this.post<VaultIndexResponse>("/api/vault/sync/reindex", {});
+  }
+
   revokeVaultSync(): Promise<{ authorized: boolean; status: string }> {
     return this.post<{ authorized: boolean; status: string }>("/api/vault/sync/revoke", {});
   }
@@ -558,6 +563,7 @@ const unavailable: LiveClient = {
   indexVault: () => Promise.reject(new Error("connection_unavailable")),
   getVaultSyncStatus: () => Promise.reject(new Error("connection_unavailable")),
   authorizeVaultSync: () => Promise.reject(new Error("connection_unavailable")),
+  reindexVaultSync: () => Promise.reject(new Error("connection_unavailable")),
   revokeVaultSync: () => Promise.reject(new Error("connection_unavailable")),
   reconcileVaultSync: (_ticket_id?: string) => Promise.reject(new Error("connection_unavailable")),
   decideVaultSync: () => Promise.reject(new Error("connection_unavailable")),

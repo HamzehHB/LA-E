@@ -430,7 +430,14 @@ def check_audit_eligible(audit_root, guarded_roots=(),
         if not (is_test_auth and is_strict_descendant):
             return (False, "audit inside repository workspace", "audit")
     if isinstance(data_root, str) and data_root.strip():
-        if _resolves_identically(audit_root, data_root) or PathBoundary(audit_root).is_allowed(data_root):
+        try:
+            data_root_conflict = (
+                _resolves_identically(audit_root, data_root)
+                or PathBoundary(audit_root).is_allowed(data_root)
+            )
+        except Exception:
+            return (False, "audit path boundary comparison failed", "audit")
+        if data_root_conflict:
             return (False, "audit overlaps data_root", "audit")
     authorized = (
         authorized_audit_root.strip()
@@ -464,7 +471,7 @@ def check_audit_eligible(audit_root, guarded_roots=(),
                 or PathBoundary(audit_root).is_allowed(other)
             )
         except Exception:
-            continue
+            return (False, "audit path boundary comparison failed", "audit")
         if overlaps:
             return (False, "audit overlaps another guarded root", "audit")
     return (True, "", "")
@@ -488,7 +495,7 @@ def find_disjoint_conflict(roles: dict[str, str]) -> tuple[str, str] | None:
                 first_allows = PathBoundary(first).is_allowed(second)
                 second_allows = PathBoundary(second).is_allowed(first)
             except Exception:
-                continue
+                return (first_name, second_name)
             if first_allows or second_allows:
                 return (first_name, second_name)
     return None
@@ -559,7 +566,14 @@ def check_staging_eligible(staging_root, guarded_roots=(),
         if not (is_test_auth and is_strict_descendant):
             return (False, "staging inside repository workspace", "destination")
     if isinstance(data_root, str) and data_root.strip():
-        if _resolves_identically(staging_root, data_root) or PathBoundary(staging_root).is_allowed(data_root):
+        try:
+            data_root_conflict = (
+                _resolves_identically(staging_root, data_root)
+                or PathBoundary(staging_root).is_allowed(data_root)
+            )
+        except Exception:
+            return (False, "staging path boundary comparison failed", "destination")
+        if data_root_conflict:
             return (False, "staging overlaps data_root", "destination")
     guarded = tuple(guarded_roots) if guarded_roots is not None else ()
     if not guarded or not PathBoundary(*guarded).is_allowed(staging_root):

@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import time
 
 # Ensure workspace root is in sys.path
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -94,6 +95,38 @@ class _E2EDummyEmbedder:
 
     def embed(self, text: str) -> list[float]:
         return [0.01] * self.dimension
+
+
+def _wait_for_stdin_eof() -> None:
+    """Wait until stdin closes without holding a blocking Windows pipe read lock.
+
+    On Windows, a blocking ``sys.stdin.read()`` on an anonymous pipe deadlocks
+    with OpenBLAS/Fortran CRT init when LanceDB cold-imports scipy/sklearn in a
+    worker thread. Polling via ``PeekNamedPipe`` avoids holding that lock.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        try:
+            fd = sys.stdin.fileno()
+            handle = msvcrt.get_osfhandle(fd)
+            file_type = ctypes.windll.kernel32.GetFileType(handle)
+            FILE_TYPE_PIPE = 3
+            if file_type != FILE_TYPE_PIPE:
+                sys.stdin.read()
+                return
+            avail = ctypes.c_ulong(0)
+            while ctypes.windll.kernel32.PeekNamedPipe(
+                handle, None, 0, None, ctypes.byref(avail), None
+            ):
+                if avail.value > 0:
+                    os.read(fd, avail.value)
+                time.sleep(0.05)
+            return
+        except (AttributeError, OSError, ValueError):
+            pass
+    sys.stdin.read()
 
 
 def main() -> None:
@@ -184,6 +217,12 @@ def main() -> None:
     vector_db_dir.mkdir(parents=True, exist_ok=True)
     embedding_model_dir = data_dir / "embedding_model"
     embedding_model_dir.mkdir(parents=True, exist_ok=True)
+    (embedding_model_dir / "config.json").write_text(
+        json.dumps({"architectures": ["XLMRobertaModel"], "hidden_size": 1024}),
+        encoding="utf-8",
+    )
+    (embedding_model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (embedding_model_dir / "model.safetensors").write_bytes(b"e2e-dummy")
 
     def test_picker(purpose: str):
         if purpose == "vault":
@@ -240,7 +279,7 @@ def main() -> None:
 
     try:
         # Wait until stdin is closed by test harness
-        sys.stdin.read()
+        _wait_for_stdin_eof()
     except (KeyboardInterrupt, Exception):
         pass
     finally:

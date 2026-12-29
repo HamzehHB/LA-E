@@ -141,6 +141,10 @@ def test_pairwise_disjoint_all_six_roles_at_pick_and_before_run(tmp_path, monkey
     llm_child = emb / "nested_llm"
     for d in (emb, llm, llm_child):
         d.mkdir(parents=True)
+    # Seed weight-free embedding model marker files so pick validation passes
+    (emb / "config.json").write_text('{"architectures": ["XLMRobertaModel"]}', encoding="utf-8")
+    (emb / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (emb / "model.safetensors").write_bytes(b"stub")
 
     ok, reason, _ = check_roots_disjoint(
         embedding_model_root=str(emb),
@@ -293,3 +297,125 @@ def test_post_config_rejects_unsupported_llm_providers_and_accepts_supported(tmp
             assert loaded["llm"]["provider"] == expected
     finally:
         server.shutdown()
+
+
+def test_disjointness_checks_fail_closed_on_path_comparison_error(tmp_path, monkeypatch):
+    """Item 0a: Path comparison errors must reject (fail closed), never continue."""
+    from src.living_authenticity.knowledge.integration import guard as guard_mod
+    from src.living_authenticity.adapter import picker as picker_mod
+    from src.living_authenticity.security import path_boundary as pb_mod
+
+    vault = tmp_path / "vault"
+    staging = tmp_path / "staging"
+    audit = tmp_path / "audit"
+    vdb = tmp_path / "vector_db"
+    for d in (vault, staging, audit, vdb):
+        d.mkdir()
+
+    real_pb = pb_mod.PathBoundary
+
+    def _boom_on_non_repo(*args, **kwargs):
+        repo_str = str(settings.ROOT.resolve())
+        if len(args) == 1 and str(Path(args[0]).resolve()) == repo_str:
+            return real_pb(*args, **kwargs)
+        raise OSError("simulated path resolution failure")
+
+    monkeypatch.setattr(guard_mod, "PathBoundary", _boom_on_non_repo)
+    monkeypatch.setattr(pb_mod, "PathBoundary", _boom_on_non_repo)
+
+    conflict = guard_mod.find_disjoint_conflict(
+        {"vault": str(vault), "staging": str(staging)}
+    )
+    assert conflict is not None
+
+    ok, reason, _ = guard_mod.check_roots_disjoint(
+        vault_root=str(vault),
+        staging_root=str(staging),
+        audit_root=str(audit),
+    )
+    assert ok is False
+    assert reason
+
+    audit_ok, audit_reason, _ = guard_mod.check_audit_eligible(
+        str(audit),
+        guarded_roots=(str(vault),),
+        authorized_audit_root=str(audit),
+        data_root=str(tmp_path),
+    )
+    assert audit_ok is False
+    assert "path boundary comparison failed" in audit_reason
+
+    staging_ok, staging_reason, _ = guard_mod.check_staging_eligible(
+        str(staging),
+        guarded_roots=(str(vault),),
+        data_root=str(tmp_path),
+    )
+    assert staging_ok is False
+    assert "path boundary comparison failed" in staging_reason
+
+    res = picker_mod.validate_purpose_detailed(
+        "staging",
+        str(staging),
+        paths={"obsidian": {"vault": str(vault)}},
+        configured_paths={"obsidian": {"vault": str(vault)}},
+    )
+    assert res["status"] == STATUS_INVALID
+    assert res["error_code"] == "folder_overlap"
+
+
+def test_model_folder_validation_is_weight_free_and_rejects_wrong_folders(tmp_path, monkeypatch):
+    """Item 2: Validate embedding_model and local_llm folders without loading weights."""
+    import sys
+
+    _setup_isolated_cfg(tmp_path, monkeypatch)
+    valid_emb = tmp_path / "valid_bge"
+    valid_emb.mkdir()
+    (valid_emb / "config.json").write_text('{"architectures": ["XLMRobertaModel"]}', encoding="utf-8")
+    (valid_emb / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (valid_emb / "model.safetensors").write_bytes(b"weights-marker")
+
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    vdb_dir = tmp_path / "my_vdb"
+    (vdb_dir / "knowledge_vectors.lance").mkdir(parents=True)
+
+    vault_dir = tmp_path / "my_vault"
+    vault_dir.mkdir()
+    (vault_dir / "note.md").write_text("# Note\n", encoding="utf-8")
+
+    ollama_dir = tmp_path / "ollama_models"
+    (ollama_dir / "manifests").mkdir(parents=True)
+    (ollama_dir / "blobs").mkdir(parents=True)
+
+    random_dir = tmp_path / "random_files"
+    random_dir.mkdir()
+    (random_dir / "report.txt").write_text("hello", encoding="utf-8")
+
+    st_loaded_before = "sentence_transformers" in sys.modules
+    launcher = Launcher()
+    paths = launcher.paths()
+
+    # Valid embedding folder passes
+    res_emb_ok = validate_purpose_detailed("embedding_model", str(valid_emb), paths=paths, configured_paths={})
+    assert res_emb_ok["status"] == STATUS_CONFIGURED, res_emb_ok
+
+    # Wrong folders rejected for embedding_model
+    for bad in (vdb_dir, empty_dir, vault_dir, ollama_dir):
+        res_bad = validate_purpose_detailed("embedding_model", str(bad), paths=paths, configured_paths={})
+        assert res_bad["status"] == STATUS_INVALID, f"{bad}: {res_bad}"
+        assert res_bad["error_code"] == "folder_invalid_embedding_model", f"{bad}: {res_bad}"
+
+    # Valid local_llm folders pass (empty or Ollama manifests+blobs)
+    for good_llm in (empty_dir, ollama_dir):
+        res_llm_ok = validate_purpose_detailed("local_llm", str(good_llm), paths=paths, configured_paths={})
+        assert res_llm_ok["status"] == STATUS_CONFIGURED, f"{good_llm}: {res_llm_ok}"
+
+    # Wrong folders rejected for local_llm (including vector DB, vault, embedding model, random files)
+    for bad_llm in (vdb_dir, vault_dir, valid_emb, random_dir):
+        res_llm_bad = validate_purpose_detailed("local_llm", str(bad_llm), paths=paths, configured_paths={})
+        assert res_llm_bad["status"] == STATUS_INVALID, f"{bad_llm}: {res_llm_bad}"
+        assert res_llm_bad["error_code"] == "folder_invalid_local_llm", f"{bad_llm}: {res_llm_bad}"
+
+    if not st_loaded_before:
+        assert "sentence_transformers" not in sys.modules

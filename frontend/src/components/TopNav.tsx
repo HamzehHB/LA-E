@@ -47,6 +47,7 @@ export function TopNav() {
     liveConnected,
     pickLiveFolder,
     liveAuthorizeVaultSync,
+    liveReindexVaultSync,
     liveRevokeVaultSync,
     liveReconcileVaultSync,
     liveGetVaultSyncStatus,
@@ -58,6 +59,8 @@ export function TopNav() {
   const [open, setOpen] = useState<string | null>(null);
   const toggle = (k: string) => setOpen((v) => (v === k ? null : k));
   const [syncStatus, setSyncStatus] = useState<VaultSyncStatusResponse | null>(null);
+  const [reindexing, setReindexing] = useState(false);
+  const [reindexError, setReindexError] = useState("");
 
   useEffect(() => {
     if (liveAvailable && open === "db") {
@@ -349,6 +352,42 @@ export function TopNav() {
                 <div style={{ padding: "0.25rem 0.5rem", fontSize: "0.85em" }}>
                   <span>{t("ui.nav.syncStatusLabel")} <strong>{syncStatus.status}</strong></span>
                   {syncStatus.indexed_notes > 0 && <span> {t("ui.nav.indexedCounts", { notes: syncStatus.indexed_notes, vectors: syncStatus.indexed_vectors })}</span>}
+                </div>
+              )}
+              {(syncStatus?.reindex_required || syncStatus?.status === "reindex_required") && (
+                <div style={{ padding: "0.25rem 0.5rem" }}>
+                  <span className="note warn" data-testid="reindex-required-warning" style={{ display: "block", marginBottom: "0.35rem" }}>
+                    {syncStatus?.embedding_status === "unknown" || syncStatus?.embedding_error_code === "embedding_identity_unknown"
+                      ? t("ui.nav.reindexRequiredUnknown")
+                      : t("ui.nav.reindexRequiredMismatch")}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn small"
+                    data-testid="full-reindex-btn"
+                    disabled={reindexing || !semanticReady}
+                    onClick={async () => {
+                      setReindexError("");
+                      setReindexing(true);
+                      try {
+                        const res = await liveReindexVaultSync();
+                        if (!res.indexed && res.reason) {
+                          setReindexError(res.reason);
+                        }
+                        const s = await liveGetVaultSyncStatus();
+                        setSyncStatus(s);
+                      } finally {
+                        setReindexing(false);
+                      }
+                    }}
+                  >
+                    {reindexing ? t("ui.nav.reindexInProgress") : t("ui.nav.fullReindex")}
+                  </button>
+                  {reindexError && (
+                    <span className="note bad" data-testid="reindex-error" style={{ display: "block", marginTop: "0.35rem" }}>
+                      {reindexError}
+                    </span>
+                  )}
                 </div>
               )}
               <div style={{ display: "flex", gap: "0.5rem", padding: "0.25rem 0.5rem" }}>

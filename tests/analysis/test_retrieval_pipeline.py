@@ -339,7 +339,8 @@ class TestRetrievalCoordinator:
 
         doc1 = "The quiet morning facilitates deep reflection and research."
         manager.store(doc1, service.embed(doc1), {"source": "vault/doc1.md", "position": 2})
-        manager.save_metadata({"status": "fresh", "indexed_vectors": 1})
+        from src.living_authenticity.embedding.identity import extract_embedder_identity
+        manager.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(service)})
 
         events = []
         retriever = LanceDBVectorRetriever(

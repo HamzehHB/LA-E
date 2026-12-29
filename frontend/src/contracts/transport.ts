@@ -307,6 +307,9 @@ export interface VaultIndexResponse {
   vault_id?: string;
   status?: string;
   last_synced_at?: string;
+  reindex_required?: boolean;
+  embedding_status?: string;
+  error_code?: string;
 }
 
 /** @category transport — GET /api/vault/sync/status */
@@ -322,12 +325,16 @@ export interface VaultSyncStatusResponse {
     | "sync_in_progress"
     | "fresh"
     | "stale"
+    | "reindex_required"
     | "error"
     | "revoked";
   last_synced_at?: string;
   indexed_notes: number;
   indexed_vectors: number;
   error?: string | null;
+  reindex_required?: boolean;
+  embedding_status?: string;
+  embedding_error_code?: string;
 }
 
 /** @category transport — POST /api/run/accept request */
@@ -465,6 +472,12 @@ export interface RunEvent {
   snapshot_verified?: boolean;
   sync_authorized?: boolean;
   snapshot_fallback?: boolean;
+  runtime_status?: "already_running" | "started" | "failed";
+  model?: string;
+  model_available?: boolean;
+  started_by_app?: boolean;
+  folder_verified?: boolean;
+  warning_code?: string;
 }
 
 /** @category transport — GET /api/events SSE `event: error` transport eviction payload */

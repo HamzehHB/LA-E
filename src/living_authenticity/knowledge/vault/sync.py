@@ -64,6 +64,7 @@ SYNC_STATE_REJECTED = "rejected"
 SYNC_STATE_FRESH = "fresh"
 SYNC_STATE_STALE = "stale"
 SYNC_STATE_STALE_APPROVAL = "stale_approval"
+SYNC_STATE_REINDEX_REQUIRED = "reindex_required"
 SYNC_STATE_FAILED = "error"
 SYNC_STATE_REVOKED = "revoked"
 
@@ -361,6 +362,12 @@ class VaultSyncSession:
         self._issued_tickets: set[int] = set()
         self._approved_tickets_by_id: dict[str, Any] = {}
         self._approval_history: dict[str, dict[str, Any]] = {}
+        self._reindex_required: bool = False
+        self._embedding_status: str = ""
+        self._embedding_error_code: str = ""
+        self._stored_embedding: dict[str, Any] = {}
+        self._active_embedding: dict[str, Any] = {}
+        self._full_reindex_active: bool = False
 
     def is_ticket_issued_by_session(self, ticket: Any) -> bool:
         """Verify whether an approval ticket was legitimately issued by this session instance."""
@@ -602,9 +609,8 @@ class VaultSyncSession:
                 self._store = LanceDBManager(db_path=str(self._index_dir))
                 # Inspect store state prior to creating tables to accurately distinguish genuine_first_init
                 is_first_init = self._is_genuine_first_init()
-                self._store.create_knowledge_vector_table()
 
-                # 5. Initialize embedder and pipeline
+                # 5. Initialize embedder and pipeline (before creating a brand-new table so schema dimension matches)
                 if embedder is not None and hasattr(embedder, "embed_batch"):
                     self._embedder = embedder
                 elif model_path:
@@ -612,6 +618,11 @@ class VaultSyncSession:
                     self._embedder = EmbeddingService(model_path)
                 else:
                     raise VaultSyncError("An embedder or valid model_path is required for vector synchronization")
+
+                emb_dim_init = int(getattr(self._embedder, "dimension", 0) or 0)
+                self._store.create_knowledge_vector_table(
+                    dimension=emb_dim_init if emb_dim_init > 0 else None
+                )
 
                 if pipeline is not None:
                     self._pipeline = pipeline
@@ -726,7 +737,59 @@ class VaultSyncSession:
                         self._error_message = sync_report.get("error") or "Initial reconciliation failed"
                         return sync_report
                 else:
-                    # Existing store with valid baseline metadata: inspect state without automatic reconciliation
+                    # Existing store with valid baseline metadata: verify embedding identity first
+                    # without deleting or mutating any existing vectors.
+                    from src.living_authenticity.embedding.identity import (
+                        check_store_embedding_compatibility,
+                    )
+                    state_info_existing = self._store.inspect_store_state()
+                    v_count_existing = int(state_info_existing.get("vector_count", 0) or 0)
+                    meta_existing = state_info_existing.get("metadata") or {}
+                    emb_compat = check_store_embedding_compatibility(
+                        meta_existing, self._embedder, v_count_existing
+                    )
+                    self._stored_embedding = emb_compat["stored"]
+                    self._active_embedding = emb_compat["active"]
+                    if not emb_compat["compatible"]:
+                        self._reindex_required = True
+                        self._embedding_status = emb_compat["status"]
+                        self._embedding_error_code = emb_compat["error_code"]
+                        self._error_message = emb_compat["reason"]
+                        self._status = SYNC_STATE_REINDEX_REQUIRED
+                        self._indexed_vectors = v_count_existing
+                        self._indexed_notes = len((meta_existing.get("manifest") or {}).get("entries", {})) if isinstance(meta_existing.get("manifest"), dict) else 0
+                        self._last_synced_at = str(meta_existing.get("last_synced_at", "") or "")
+                        self._emit(
+                            kind="warning",
+                            stage="synchronization",
+                            message=emb_compat["reason"],
+                            metadata={
+                                "vault_id": self._vault_id,
+                                "status": self._status,
+                                "error_code": emb_compat["error_code"],
+                                "reindex_required": True,
+                                "stored_embedding": emb_compat["stored"],
+                                "active_embedding": emb_compat["active"],
+                            },
+                        )
+                        return {
+                            "authorized": True,
+                            "vault_id": self._vault_id,
+                            "status": SYNC_STATE_REINDEX_REQUIRED,
+                            "fresh": False,
+                            "reindex_required": True,
+                            "embedding_status": emb_compat["status"],
+                            "error_code": emb_compat["error_code"],
+                            "error": emb_compat["reason"],
+                            "stored_embedding": emb_compat["stored"],
+                            "active_embedding": emb_compat["active"],
+                            "indexed_notes": self._indexed_notes,
+                            "indexed_vectors": self._indexed_vectors,
+                            "last_synced_at": self._last_synced_at,
+                        }
+                    self._reindex_required = False
+                    self._embedding_status = emb_compat["status"]
+                    self._embedding_error_code = ""
                     changes = self.check_changes()
                     if changes.get("stale"):
                         self._status = SYNC_STATE_STALE
@@ -737,6 +800,8 @@ class VaultSyncSession:
                         "vault_id": self._vault_id,
                         "status": self._status,
                         "fresh": self.is_fresh,
+                        "reindex_required": False,
+                        "embedding_status": emb_compat["status"],
                         "indexed_notes": self._indexed_notes,
                         "indexed_vectors": self._indexed_vectors,
                         "last_synced_at": self._last_synced_at,
@@ -1852,7 +1917,10 @@ class VaultSyncSession:
             if "knowledge_vectors" in table_names:
                 self._store.delete_all()
             elif hasattr(self._store, "create_knowledge_vector_table"):
-                self._store.create_knowledge_vector_table()
+                emb_dim_reb = int(getattr(self._embedder, "dimension", 0) or 0)
+                self._store.create_knowledge_vector_table(
+                    dimension=emb_dim_reb if emb_dim_reb > 0 else None
+                )
             for rel_path, entry_meta in entries.items():
                 self._reconcile_note_entry(
                     v_root_path,
@@ -1979,6 +2047,192 @@ class VaultSyncSession:
 
         return (None, commit_snapshot, commit_core, active_core_hash, active_core_path)
 
+    def _check_reconcile_embedding_compatibility(self, prev_meta: dict) -> dict | None:
+        """Verify stored embedding identity matches active embedder before reconciling."""
+        if self._full_reindex_active or self._embedder is None or self._store is None:
+            return None
+        from src.living_authenticity.embedding.identity import (
+            check_store_embedding_compatibility,
+        )
+        st_info_rec = self._store.inspect_store_state()
+        v_count_rec = int(st_info_rec.get("vector_count", 0) or 0)
+        emb_compat_rec = check_store_embedding_compatibility(
+            prev_meta, self._embedder, v_count_rec
+        )
+        self._stored_embedding = emb_compat_rec["stored"]
+        self._active_embedding = emb_compat_rec["active"]
+        if not emb_compat_rec["compatible"]:
+            self._reindex_required = True
+            self._embedding_status = emb_compat_rec["status"]
+            self._embedding_error_code = emb_compat_rec["error_code"]
+            self._error_message = emb_compat_rec["reason"]
+            self._status = SYNC_STATE_REINDEX_REQUIRED
+            return {
+                "authorized": self._authorized,
+                "vault_id": self._vault_id,
+                "status": SYNC_STATE_REINDEX_REQUIRED,
+                "fresh": False,
+                "reindex_required": True,
+                "embedding_status": emb_compat_rec["status"],
+                "error_code": emb_compat_rec["error_code"],
+                "error": emb_compat_rec["reason"],
+                "stored_embedding": emb_compat_rec["stored"],
+                "active_embedding": emb_compat_rec["active"],
+            }
+        self._reindex_required = False
+        self._embedding_status = emb_compat_rec["status"]
+        self._embedding_error_code = ""
+        return None
+
+    def _resolve_reconcile_core_context(
+        self,
+        prev_meta: dict,
+        added_paths: list[str],
+        modified_paths: list[str],
+        removed_paths: list[str],
+    ) -> tuple[bool, Any, str, str, str, bool]:
+        """Resolve authoritative Core folder state and revalidate Core if present or changed."""
+        from src.living_authenticity.knowledge.vault.core_validator import (
+            resolve_schema_core_folder,
+            is_core_relative_path,
+            CoreResolutionError,
+        )
+        assert self._vault_root is not None
+        try:
+            schema_core_folder = resolve_schema_core_folder()
+            core_folder_present = (Path(self._vault_root) / schema_core_folder).exists()
+            has_core_changes = any(
+                is_core_relative_path(p)
+                for p in added_paths + modified_paths + removed_paths
+            )
+        except CoreResolutionError as exc:
+            logger.error(f"Core schema resolution failed during reconciliation: {exc.safe_diagnostic}")
+            raise VaultSyncSchemaResolutionError(
+                f"Core schema resolution failed during reconciliation: {exc.safe_diagnostic}"
+            ) from exc
+        except Exception as exc:
+            logger.error(f"Unexpected error determining Core folder status during reconciliation: {exc}")
+            raise VaultSyncError(
+                f"Failed determining Core status during reconciliation: {exc}"
+            ) from exc
+
+        prev_has_core = bool(prev_meta.get("core_hash") or prev_meta.get("core_source_path"))
+        should_validate_core = core_folder_present or prev_has_core or has_core_changes
+
+        validated_core = None
+        active_core_path = ""
+        active_core_hash = ""
+        if should_validate_core:
+            from src.living_authenticity.knowledge.vault.core_validator import validate_and_load_core
+            validated_core = validate_and_load_core(
+                "personal_vault",
+                vault_root=self._vault_root,
+                pipeline=self._pipeline,
+            )
+            active_core_path = str(validated_core.path.resolve())
+            active_core_hash = validated_core.sha256
+
+        prev_core_hash = str(prev_meta.get("core_hash", ""))
+        core_hash_changed = bool(active_core_hash and prev_core_hash and active_core_hash != prev_core_hash)
+        return (
+            should_validate_core,
+            validated_core,
+            active_core_path,
+            active_core_hash,
+            prev_core_hash,
+            core_hash_changed,
+        )
+
+    def _commit_reconcile_metadata(
+        self,
+        commit_snapshot: dict,
+        commit_core: Any,
+        active_core_hash: str,
+        active_core_path: str,
+        auth_ticket: Any,
+    ) -> dict:
+        """Compute digest/identity metadata, validate consistency, and commit as fresh."""
+        assert self._store is not None
+        rows = self._store.show_all()
+        self._indexed_vectors = len(rows) if isinstance(rows, list) else 0
+        self._indexed_notes = len(commit_snapshot.get("entries", {}))
+        self._manifest = commit_snapshot
+        self._last_synced_at = datetime.now(timezone.utc).isoformat()
+        self._error_message = None
+
+        tbl = self._store.get_table()
+        committed_table_version = str(getattr(tbl, "version", "")).strip()
+
+        from src.living_authenticity.knowledge.vault.core_validator import compute_core_vector_digest
+        core_rows = [r for r in rows if isinstance(r, dict) and bool(r.get("is_core", False))]
+        core_digest = compute_core_vector_digest(core_rows) if core_rows else ""
+        core_record_ids = sorted(str(r.get("id", "")) for r in core_rows)
+
+        from src.living_authenticity.embedding.identity import extract_embedder_identity
+        emb_id_commit = extract_embedder_identity(self._embedder) if self._embedder is not None else {}
+        new_meta = {
+            "vault_id": self._vault_id,
+            "last_synced_at": self._last_synced_at,
+            "indexed_notes": self._indexed_notes,
+            "indexed_vectors": self._indexed_vectors,
+            "embedding_provider": emb_id_commit.get("embedding_provider", ""),
+            "embedding_model": emb_id_commit.get("embedding_model", ""),
+            "embedding_model_fingerprint": emb_id_commit.get("embedding_model_fingerprint", ""),
+            "embedding_dimension": emb_id_commit.get("embedding_dimension", getattr(self._embedder, "dimension", 1024)),
+            "status": SYNC_STATE_FRESH,
+            "manifest": commit_snapshot,
+            "core_hash": active_core_hash,
+            "core_source_path": active_core_path,
+            "core_vector_digest": core_digest,
+            "core_vector_count": len(core_rows),
+            "core_record_ids": core_record_ids,
+            "vector_table_version": committed_table_version,
+        }
+        is_cand_valid, cand_reason = self._validate_sync_candidate_consistency(
+            candidate_meta=new_meta,
+            commit_snapshot=commit_snapshot,
+            commit_core=commit_core,
+        )
+        if not is_cand_valid:
+            raise VaultSyncError(
+                f"Pre-commit consistency validation failed: {cand_reason}. Refusing to certify store as Fresh."
+            )
+        if commit_core is not None:
+            from src.living_authenticity.knowledge.vault.core_validator import (
+                create_sync_authorization,
+            )
+            sync_auth = create_sync_authorization(
+                session=self,
+                validated_core=commit_core,
+                ticket=auth_ticket,
+            )
+            self._store.save_metadata(
+                new_meta,
+                validated_core=commit_core,
+                sync_auth=sync_auth,
+                expected_session_id=self.session_id,
+                expected_ticket_id=getattr(auth_ticket, "ticket_id", None),
+                expected_vault_id=self.vault_id,
+            )
+        else:
+            self._store.save_metadata(new_meta)
+
+        if auth_ticket is not None:
+            auth_ticket.mark_consumed()
+        self._current_reconciliation_ticket = None
+        self._status = SYNC_STATE_FRESH
+
+        self._emit(
+            kind="status",
+            stage="synchronization",
+            message=(
+                f"Vault index fresh for {self._vault_id} "
+                f"({self._indexed_notes} note(s), {self._indexed_vectors} vector(s))"
+            ),
+            metadata=new_meta,
+        )
+        return new_meta
+
     def reconcile(self, ticket: VaultSyncApprovalTicket | None = None) -> dict:
         """Detect and incrementally synchronize Vault changes into the dedicated index.
 
@@ -2008,6 +2262,9 @@ class VaultSyncSession:
                 self._fail_on_truncated_snapshot(current_snapshot, context="reconciliation")
                 current_snap_fp = compute_snapshot_fingerprint(current_snapshot)
                 prev_meta = self._store.get_metadata()
+                emb_block = self._check_reconcile_embedding_compatibility(prev_meta)
+                if emb_block is not None:
+                    return emb_block
                 prev_manifest = prev_meta.get("manifest", self._manifest or {})
                 diff = diff_manifests(prev_manifest, current_snapshot)
 
@@ -2017,47 +2274,19 @@ class VaultSyncSession:
                 has_disk_changes = bool(added_paths or modified_paths or removed_paths)
 
                 # Revalidate authoritative Core
-                from src.living_authenticity.knowledge.vault.core_validator import (
-                    resolve_schema_core_folder,
-                    is_core_relative_path,
-                    CoreResolutionError,
+                (
+                    should_validate_core,
+                    validated_core,
+                    active_core_path,
+                    active_core_hash,
+                    prev_core_hash,
+                    core_hash_changed,
+                ) = self._resolve_reconcile_core_context(
+                    prev_meta=prev_meta,
+                    added_paths=added_paths,
+                    modified_paths=modified_paths,
+                    removed_paths=removed_paths,
                 )
-                try:
-                    schema_core_folder = resolve_schema_core_folder()
-                    core_folder_present = (Path(self._vault_root) / schema_core_folder).exists()
-                    has_core_changes = any(
-                        is_core_relative_path(p)
-                        for p in added_paths + modified_paths + removed_paths
-                    )
-                except CoreResolutionError as exc:
-                    logger.error(f"Core schema resolution failed during reconciliation: {exc.safe_diagnostic}")
-                    raise VaultSyncSchemaResolutionError(
-                        f"Core schema resolution failed during reconciliation: {exc.safe_diagnostic}"
-                    ) from exc
-                except Exception as exc:
-                    logger.error(f"Unexpected error determining Core folder status during reconciliation: {exc}")
-                    raise VaultSyncError(
-                        f"Failed determining Core status during reconciliation: {exc}"
-                    ) from exc
-
-                prev_has_core = bool(prev_meta.get("core_hash") or prev_meta.get("core_source_path"))
-                should_validate_core = core_folder_present or prev_has_core or has_core_changes
-
-                validated_core = None
-                active_core_path = ""
-                active_core_hash = ""
-                if should_validate_core:
-                    from src.living_authenticity.knowledge.vault.core_validator import validate_and_load_core
-                    validated_core = validate_and_load_core(
-                        "personal_vault",
-                        vault_root=self._vault_root,
-                        pipeline=self._pipeline,
-                    )
-                    active_core_path = str(validated_core.path.resolve())
-                    active_core_hash = validated_core.sha256
-
-                prev_core_hash = str(prev_meta.get("core_hash", ""))
-                core_hash_changed = bool(active_core_hash and prev_core_hash and active_core_hash != prev_core_hash)
 
                 # 2. Authorization check
                 auth_ticket, early_result = self._resolve_reconcile_authorization(
@@ -2078,7 +2307,10 @@ class VaultSyncSession:
                 self._status = SYNC_STATE_IN_PROGRESS
                 self._current_reconciliation_ticket = auth_ticket
                 # Persist in-progress status in store before mutating tables
+                from src.living_authenticity.embedding.identity import extract_embedder_identity
+                emb_identity = extract_embedder_identity(self._embedder) if self._embedder is not None else {}
                 in_progress_meta = dict(prev_meta) if prev_meta else {}
+                in_progress_meta.update(emb_identity)
                 in_progress_meta["status"] = SYNC_STATE_IN_PROGRESS
                 in_progress_meta["vault_id"] = self._vault_id
                 if auth_ticket is not None:
@@ -2131,78 +2363,12 @@ class VaultSyncSession:
                     return drift_err
 
                 # 7. Commit metadata atomically
-                rows = self._store.show_all()
-                self._indexed_vectors = len(rows) if isinstance(rows, list) else 0
-                self._indexed_notes = len(commit_snapshot.get("entries", {}))
-                self._manifest = commit_snapshot
-                self._last_synced_at = datetime.now(timezone.utc).isoformat()
-                self._error_message = None
-
-                tbl = self._store.get_table()
-                committed_table_version = str(getattr(tbl, "version", "")).strip()
-
-                from src.living_authenticity.knowledge.vault.core_validator import compute_core_vector_digest
-                core_rows = [r for r in rows if isinstance(r, dict) and bool(r.get("is_core", False))]
-                core_digest = compute_core_vector_digest(core_rows) if core_rows else ""
-                core_record_ids = sorted(str(r.get("id", "")) for r in core_rows)
-
-                new_meta = {
-                    "vault_id": self._vault_id,
-                    "last_synced_at": self._last_synced_at,
-                    "indexed_notes": self._indexed_notes,
-                    "indexed_vectors": self._indexed_vectors,
-                    "embedding_dimension": getattr(self._embedder, "dimension", 1024),
-                    "status": SYNC_STATE_FRESH,
-                    "manifest": commit_snapshot,
-                    "core_hash": active_core_hash,
-                    "core_source_path": active_core_path,
-                    "core_vector_digest": core_digest,
-                    "core_vector_count": len(core_rows),
-                    "core_record_ids": core_record_ids,
-                    "vector_table_version": committed_table_version,
-                }
-                is_cand_valid, cand_reason = self._validate_sync_candidate_consistency(
-                    candidate_meta=new_meta,
+                self._commit_reconcile_metadata(
                     commit_snapshot=commit_snapshot,
                     commit_core=commit_core,
-                )
-                if not is_cand_valid:
-                    raise VaultSyncError(
-                        f"Pre-commit consistency validation failed: {cand_reason}. Refusing to certify store as Fresh."
-                    )
-                if commit_core is not None:
-                    from src.living_authenticity.knowledge.vault.core_validator import (
-                        create_sync_authorization,
-                    )
-                    sync_auth = create_sync_authorization(
-                        session=self,
-                        validated_core=commit_core,
-                        ticket=auth_ticket,
-                    )
-                    self._store.save_metadata(
-                        new_meta,
-                        validated_core=commit_core,
-                        sync_auth=sync_auth,
-                        expected_session_id=self.session_id,
-                        expected_ticket_id=getattr(auth_ticket, "ticket_id", None),
-                        expected_vault_id=self.vault_id,
-                    )
-                else:
-                    self._store.save_metadata(new_meta)
-
-                if auth_ticket is not None:
-                    auth_ticket.mark_consumed()
-                self._current_reconciliation_ticket = None
-                self._status = SYNC_STATE_FRESH
-
-                self._emit(
-                    kind="status",
-                    stage="synchronization",
-                    message=(
-                        f"Vault index fresh for {self._vault_id} "
-                        f"({self._indexed_notes} note(s), {self._indexed_vectors} vector(s))"
-                    ),
-                    metadata=new_meta,
+                    active_core_hash=active_core_hash,
+                    active_core_path=active_core_path,
+                    auth_ticket=auth_ticket,
                 )
 
                 result_payload = {
@@ -2420,6 +2586,79 @@ class VaultSyncSession:
             count += 1
         return count
 
+    def full_reindex(
+        self,
+        vault_root: str,
+        vector_db_root: str,
+        embedder: Any = None,
+        model_path: str | None = None,
+        pipeline: Any = None,
+        staging_root: str = "",
+        audit_root: str = "",
+        auto_watch: bool = False,
+    ) -> dict:
+        """Explicit user-triggered full re-index rebuilding the vault vector store.
+
+        This is the ONLY method permitted to drop existing vectors after an
+        embedding model mismatch or unknown legacy embedding identity.
+        """
+        with self._lock:
+            if self._monitor is not None:
+                self._monitor.stop()
+                self._monitor = None
+
+            if not isinstance(vault_root, str) or not vault_root.strip():
+                raise VaultSyncError("vault_root is required for full re-index")
+            if not isinstance(vector_db_root, str) or not vector_db_root.strip():
+                raise VaultSyncError("vector_db_root is required for full re-index")
+
+            v_root_str = str(validate_no_symlink_path(vault_root, must_exist=True, must_be_dir=True))
+            vdb_root_str = str(validate_no_symlink_path(vector_db_root, must_exist=False, must_be_dir=True))
+            index_dir = resolve_vault_index_dir(vdb_root_str, v_root_str)
+            vault_id = compute_vault_id(v_root_str)
+
+            if embedder is not None and hasattr(embedder, "embed_batch"):
+                active_embedder = embedder
+            elif model_path:
+                from src.living_authenticity.embedding.service import EmbeddingService
+                active_embedder = EmbeddingService(model_path)
+            else:
+                raise VaultSyncError("An embedder or valid model_path is required for full re-index")
+
+            active_dim = int(getattr(active_embedder, "dimension", 0) or 0)
+            self._store = LanceDBManager(db_path=str(index_dir))
+            self._store.reset_for_full_reindex(dimension=active_dim if active_dim > 0 else None)
+
+            self._vault_root = v_root_str
+            self._vector_db_root = vdb_root_str
+            self._staging_root = staging_root
+            self._audit_root = audit_root
+            self._vault_id = vault_id
+            self._index_dir = index_dir
+            self._embedder = active_embedder
+            self._pipeline = pipeline
+            self._manifest = {}
+            self._reindex_required = False
+            self._embedding_status = ""
+            self._embedding_error_code = ""
+            self._stored_embedding = {}
+            self._active_embedding = {}
+            self._full_reindex_active = True
+            self._authorized = True
+            try:
+                return self.authorize(
+                    vault_root=v_root_str,
+                    vector_db_root=vdb_root_str,
+                    embedder=active_embedder,
+                    model_path=None,
+                    pipeline=pipeline,
+                    staging_root=staging_root,
+                    audit_root=audit_root,
+                    auto_watch=auto_watch,
+                )
+            finally:
+                self._full_reindex_active = False
+
     def get_status(self) -> dict:
         """Return the current synchronization and freshness status."""
         with self._lock:
@@ -2433,6 +2672,11 @@ class VaultSyncSession:
                 "indexed_notes": self._indexed_notes,
                 "indexed_vectors": self._indexed_vectors,
                 "error": self._error_message,
+                "reindex_required": self._reindex_required,
+                "embedding_status": self._embedding_status,
+                "embedding_error_code": self._embedding_error_code,
+                "stored_embedding": dict(self._stored_embedding),
+                "active_embedding": dict(self._active_embedding),
                 "pending_approval": self._pending_approval.approval_id if self._pending_approval else None,
                 "has_active_ticket": bool(self._active_ticket and self._active_ticket.is_valid()),
             }

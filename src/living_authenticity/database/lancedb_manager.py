@@ -9,7 +9,10 @@ import lancedb
 import pyarrow as pa
 
 from Config.settings import load_paths
-from src.living_authenticity.database.schema import KNOWLEDGE_VECTOR_SCHEMA
+from src.living_authenticity.database.schema import (
+    KNOWLEDGE_VECTOR_SCHEMA,
+    knowledge_vector_schema,
+)
 from src.living_authenticity.security.path_boundary import (
     PathOutsideBoundaryError,
     PathSymlinkError,
@@ -60,12 +63,29 @@ class LanceDBManager:
         self.db_path = str(target)
         self.db = lancedb.connect(str(validated_target))
 
-    def create_knowledge_vector_table(self):
+    def create_knowledge_vector_table(self, dimension: int | None = None):
+        if "knowledge_vectors" in self._table_names():
+            return self.db.open_table("knowledge_vectors")
+        schema = (
+            knowledge_vector_schema(dimension)
+            if isinstance(dimension, int) and not isinstance(dimension, bool) and dimension > 0
+            else KNOWLEDGE_VECTOR_SCHEMA
+        )
         return self.db.create_table(
             "knowledge_vectors",
-            schema=KNOWLEDGE_VECTOR_SCHEMA,
+            schema=schema,
             exist_ok=True,
         )
+
+    def reset_for_full_reindex(self, dimension: int | None = None):
+        """Explicitly drop existing vectors and metadata for a user-triggered full re-index.
+
+        NEVER call automatically during normal sync or retrieval.
+        """
+        for tbl_name in ("knowledge_vectors", "index_metadata", "_store_lifecycle"):
+            if tbl_name in self._table_names():
+                self.db.drop_table(tbl_name)
+        return self.create_knowledge_vector_table(dimension=dimension)
 
     def get_table(self):
         return self.db.open_table("knowledge_vectors")

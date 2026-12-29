@@ -185,11 +185,13 @@ def test_vector_retrieval_round_trip_through_pipeline(tmp_path):
     _service, store, retriever = build_vector_components(
         str(tmp_path / "index-db"), embedder=_embedder())
     figures = index_corpus(str(source), pipe, _embedder(), store, 1)
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
     store.save_metadata({
         "status": "fresh",
         "indexed_vectors": figures[2],
         "indexed_notes": figures[0],
         "core_hash": "mock_test_core_hash_round_trip",
+        **extract_embedder_identity(_embedder()),
     })
     from tests._test_core_helpers import build_test_validated_core
     core_u = KnowledgeUnit(

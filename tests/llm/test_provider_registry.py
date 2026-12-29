@@ -33,9 +33,10 @@ LLM_PACKAGE = (REPOSITORY_ROOT / "src" / "living_authenticity" / "llm")
 # dependency-free provider layer may use. Anything else would mean a
 # new runtime dependency shipped without a manifest change.
 STDLIB_OR_INTERNAL = frozenset({
-    "abc", "hashlib", "json", "os", "typing", "urllib",
+    "abc", "dataclasses", "hashlib", "json", "os", "pathlib", "shutil",
+    "socket", "subprocess", "threading", "time", "typing", "urllib",
     "base", "cloud", "context", "disabled", "http", "locality",
-    "normalize", "ollama", "orchestration", "registry", "schema",
+    "normalize", "ollama", "ollama_runtime", "orchestration", "registry", "schema",
     "",  # relative imports (from . import ...)
 })
 

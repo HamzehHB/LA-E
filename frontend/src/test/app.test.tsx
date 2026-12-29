@@ -8691,3 +8691,426 @@ describe("Part D — Current Audit readability (single stop reason, enlarged tog
     fetchSpy.mockRestore();
   });
 });
+
+describe("Part B — model folder validation errors, Ollama runtime Current Audit, and Full Re-index", () => {
+  const makeFakeCtx = (overrides: Record<string, unknown> = {}) =>
+    ({
+      state: {
+        appLanguage: "en" as const,
+        auditLanguage: "en" as const,
+        stagingLanguage: "en" as const,
+        sourceMode: "vault" as const,
+        retrievalType: "semantic" as const,
+        theme: "dark" as const,
+        llmMode: "local" as const,
+        resources: {
+          vault: { purpose: "vault", validity: "configured_valid", display: "V", reason: "" },
+          staging: { purpose: "staging", validity: "configured_valid", display: "S", reason: "" },
+          audit: { purpose: "audit", validity: "configured_valid", display: "A", reason: "" },
+          vector_db: { purpose: "vector_db", validity: "configured_valid", display: "DB", reason: "" },
+          embedding_model: { purpose: "embedding_model", validity: "configured_valid", display: "EMB", reason: "" },
+          local_llm: { purpose: "local_llm", validity: "configured_valid", display: "LLM", reason: "" },
+        },
+        run: {
+          run_id: "r-part-b",
+          current_stage: "llm_synthesis",
+          status: "running",
+          proposal_action: "" as never,
+          classification_type: "",
+          proposal_title: "",
+          proposal_body: "",
+          confidence_level: "" as never,
+          filter_verdict: "" as never,
+          proposal_hash: "",
+          review_state: "awaiting_review" as const,
+          edited_body: null,
+          error: null,
+          stopped: false,
+          stop_reason: "",
+        },
+        runEvents: [],
+        transportEviction: null,
+        localHistoryTruncation: null,
+        recentAudits: [],
+        recentStaging: [],
+        composerOpen: false,
+        composerText: "",
+        journalIndex: 0,
+        welcomed: true,
+        vectorIndex: { status: "not_configured" as const, engine: "", baselineExists: false, reason: "" },
+        vectorEngine: { status: "missing" as const, recommended: "lancedb", selected: "" },
+        embeddingModel: { recommended: "bge_m3", selected: "", available: false },
+        llmAvailability: { local: "not_installed" as const, cloud: "unavailable" as const },
+        onboarding: { vectorBaselineOffered: false, vectorBaselineAccepted: null, vectorBaselineDismissed: true, engineOffered: false, engineDismissed: true },
+        safeStop: null,
+        lastSubmittedText: "",
+        inputOutcome: null,
+        inputErrorCode: null,
+        inputRecoveryOptions: [],
+        ...(overrides.state as Record<string, unknown> | undefined),
+      },
+      liveAvailable: true,
+      liveConnected: true,
+      liveCancel: vi.fn(async () => {}),
+      liveGetVaultSyncStatus: vi.fn(async () => null),
+      liveAuthorizeVaultSync: vi.fn(async () => ({ indexed: false })),
+      liveReindexVaultSync: vi.fn(async () => ({ indexed: true, status: "fresh" })),
+      liveRevokeVaultSync: vi.fn(async () => ({ authorized: false, status: "unauthorized" })),
+      liveReconcileVaultSync: vi.fn(async () => null),
+      liveRevealFolder: vi.fn(async () => []),
+      pickLiveFolder: vi.fn(async () => {}),
+      setTheme: vi.fn(),
+      setAppLanguage: vi.fn(),
+      setSourceMode: vi.fn(),
+      setRetrievalType: vi.fn(),
+      setLlmMode: vi.fn(),
+      setStagingLanguage: vi.fn(),
+      setAuditLanguage: vi.fn(),
+      ...overrides,
+    }) as never;
+
+  it("localizes folder_invalid_embedding_model and folder_invalid_local_llm in EN and FA", async () => {
+    vi.stubGlobal("__LAE_BOOTSTRAP__", { token: "tok-partb-pick", instanceId: "inst-pb", version: "0.1.0" });
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "tok-partb-pick",
+      instanceId: "inst-pb",
+      version: "0.1.0",
+    };
+
+    const fetchSpy = vi.spyOn(window, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/folders/pick")) {
+        const body = JSON.parse(String(init?.body || "{}")) as { purpose?: string };
+        const code =
+          body.purpose === "embedding_model"
+            ? "folder_invalid_embedding_model"
+            : "folder_invalid_local_llm";
+        return new Response(
+          JSON.stringify({
+            purpose: body.purpose,
+            status: "invalid",
+            display: "",
+            reason: "raw backend reason",
+            error_code: code,
+            validated_at: "2026-12-29T00:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "living-authenticity",
+            version: "0.1.0",
+            instance_id: "inst-pb",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "fa",
+              staging_language: "fa",
+              audit_language: "fa",
+            },
+            folders: {
+              vault: { status: "unavailable", display: "", configured: false },
+              staging: { status: "unavailable", display: "", configured: false },
+              audit: { status: "unavailable", display: "", configured: false },
+              vector_db: { status: "unavailable", display: "", configured: false },
+              embedding_model: { status: "unavailable", display: "", configured: false },
+              local_llm: { status: "unavailable", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-pb" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return (
+        <div>
+          <span data-testid="emb-reason">{ctx.state.resources.embedding_model.reason}</span>
+          <span data-testid="llm-reason">{ctx.state.resources.local_llm.reason}</span>
+        </div>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Capture />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(ctx?.state.appLanguage).toBe("fa");
+    });
+    await act(async () => {
+      await ctx!.pickLiveFolder("embedding_model");
+      await ctx!.pickLiveFolder("local_llm");
+    });
+    expect(screen.getByTestId("emb-reason").textContent).toContain("مدل بردارساز");
+    expect(screen.getByTestId("llm-reason").textContent).toContain("مدل‌های زبانی محلی");
+
+    await act(async () => {
+      ctx!.setAppLanguage("en");
+    });
+    await act(async () => {
+      await ctx!.pickLiveFolder("embedding_model");
+      await ctx!.pickLiveFolder("local_llm");
+    });
+    expect(screen.getByTestId("emb-reason").textContent).toContain("valid embedding model folder");
+    expect(screen.getByTestId("llm-reason").textContent).toContain("valid local LLM models folder");
+
+    fetchSpy.mockRestore();
+  });
+
+  it("renders ollama_runtime Current Audit lines in EN and FA including unverified folder warning", () => {
+    const events: RunEvent[] = [
+      {
+        kind: "status",
+        run_id: "r-part-b",
+        stage: "llm_synthesis",
+        operation: "ollama_runtime",
+        runtime_status: "started",
+        model: "llama3.1:8b",
+        folder_verified: true,
+        message: "started",
+        timestamp: "2026-12-29T00:00:01Z",
+      },
+      {
+        kind: "status",
+        run_id: "r-part-b",
+        stage: "llm_synthesis",
+        operation: "ollama_runtime",
+        runtime_status: "already_running",
+        model: "llama3.1:8b",
+        folder_verified: false,
+        warning_code: "ollama_folder_not_verified",
+        message: "already running",
+        timestamp: "2026-12-29T00:00:02Z",
+      },
+      {
+        kind: "warning",
+        run_id: "r-part-b",
+        stage: "llm_synthesis",
+        operation: "ollama_runtime",
+        runtime_status: "failed",
+        model: "llama3.1:8b",
+        error_code: "ollama_not_installed",
+        reason: "Ollama executable was not found on PATH.",
+        message: "Ollama executable was not found on PATH.",
+        timestamp: "2026-12-29T00:00:03Z",
+      },
+    ];
+
+    const enView = render(
+      <StoreContext.Provider value={makeFakeCtx({ state: { ...((makeFakeCtx() as { state: Record<string, unknown> }).state), auditLanguage: "en", runEvents: events } })}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const enLines = enView.getAllByTestId("ollama-runtime-line");
+    expect(enLines).toHaveLength(3);
+    expect(enLines[0].textContent).toContain("Ollama started with the selected models folder");
+    expect(enLines[1].textContent).toContain("selected local LLM folder not verified");
+    expect(enLines[2].textContent).toContain("Ollama is not installed");
+    enView.unmount();
+
+    const faView = render(
+      <StoreContext.Provider value={makeFakeCtx({ state: { ...((makeFakeCtx() as { state: Record<string, unknown> }).state), auditLanguage: "fa", runEvents: events } })}>
+        <CurrentAudit />
+      </StoreContext.Provider>,
+    );
+    const faLines = faView.getAllByTestId("ollama-runtime-line");
+    expect(faLines[0]).toHaveAttribute("dir", "rtl");
+    expect(faLines[0].textContent).toContain("Ollama");
+    expect(faLines[0].textContent).toContain("راه‌اندازی شد");
+    expect(faLines[1].textContent).toContain("قابل راستی‌آزمایی نبود");
+    expect(faLines[2].textContent).toContain("نصب نشده");
+    const bdi = faLines[0].querySelector('bdi[dir="ltr"]');
+    expect(bdi).not.toBeNull();
+  });
+
+  it("shows reindex_required warning in TopNav Database menu and invokes liveReindexVaultSync", async () => {
+    const getStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        authorized: true,
+        vault_id: "v-1",
+        sync_active: false,
+        status: "reindex_required",
+        indexed_notes: 3,
+        indexed_vectors: 10,
+        reindex_required: true,
+        embedding_status: "unknown",
+        embedding_error_code: "embedding_identity_unknown",
+      })
+      .mockResolvedValueOnce({
+        authorized: true,
+        vault_id: "v-1",
+        sync_active: true,
+        status: "fresh",
+        indexed_notes: 3,
+        indexed_vectors: 10,
+        reindex_required: false,
+      });
+    const reindexFn = vi.fn(async () => ({ indexed: true, status: "fresh" }));
+    const baseState = (makeFakeCtx() as { state: Record<string, unknown> }).state;
+    const ctxVal = makeFakeCtx({
+      state: { ...baseState, appLanguage: "en" },
+      liveGetVaultSyncStatus: getStatus,
+      liveReindexVaultSync: reindexFn,
+    });
+
+    const { getByRole, findByTestId, findByRole } = render(
+      <StoreContext.Provider value={ctxVal}>
+        <TopNav />
+      </StoreContext.Provider>,
+    );
+
+    fireEvent.click(getByRole("button", { name: /Database/i }));
+    const warning = await findByTestId("reindex-required-warning");
+    expect(warning.textContent).toContain("Unknown vector store embedding identity");
+    const btn = await findByRole("button", { name: /Full Re-index/i });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(reindexFn).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("localizes run/re-index mutual exclusion conflicts in EN and FA", async () => {
+    vi.stubGlobal("__LAE_BOOTSTRAP__", { token: "tok-mutex", instanceId: "inst-mtx", version: "0.1.0" });
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "tok-mutex",
+      instanceId: "inst-mtx",
+      version: "0.1.0",
+    };
+
+    const fetchSpy = vi.spyOn(window, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/vault/sync/reindex")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              kind: "conflict",
+              message: "Cannot run Full Re-index while a run is active.",
+              error_code: "reindex_blocked_active_run",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/run")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              kind: "conflict",
+              message: "Cannot start a run while Full Re-index is in progress.",
+              error_code: "run_blocked_reindex_in_progress",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "living-authenticity",
+            version: "0.1.0",
+            instance_id: "inst-mtx",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "fa",
+              staging_language: "fa",
+              audit_language: "fa",
+            },
+            folders: {
+              vault: { status: "unavailable", display: "", configured: false },
+              staging: { status: "unavailable", display: "", configured: false },
+              audit: { status: "unavailable", display: "", configured: false },
+              vector_db: { status: "unavailable", display: "", configured: false },
+              embedding_model: { status: "unavailable", display: "", configured: false },
+              local_llm: { status: "unavailable", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-mtx" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return (
+        <div>
+          <span data-testid="mtx-err">{ctx.liveError || ""}</span>
+        </div>
+      );
+    }
+
+    render(
+      <StoreProvider>
+        <Capture />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(ctx?.state.appLanguage).toBe("fa");
+    });
+
+    let reindexFa: { indexed: boolean; reason?: string; error_code?: string } = { indexed: true };
+    await act(async () => {
+      reindexFa = await ctx!.liveReindexVaultSync();
+    });
+    expect(reindexFa.indexed).toBe(false);
+    expect(reindexFa.reason).toContain("بازنمایه‌سازی کامل");
+    expect(screen.getByTestId("mtx-err").textContent).toContain("اجرا فعال");
+
+    await act(async () => {
+      await ctx!.startLiveRun("sample text for mutex check");
+    });
+    expect(screen.getByTestId("mtx-err").textContent).toContain("شروع اجرای جدید");
+
+    await act(async () => {
+      ctx!.setAppLanguage("en");
+    });
+    let reindexEn: { indexed: boolean; reason?: string } = { indexed: true };
+    await act(async () => {
+      reindexEn = await ctx!.liveReindexVaultSync();
+    });
+    expect(reindexEn.reason).toContain("Cannot run Full Re-index while a run is active");
+
+    await act(async () => {
+      await ctx!.startLiveRun("sample text for mutex check");
+    });
+    expect(screen.getByTestId("mtx-err").textContent).toContain("Cannot start a run while Full Re-index is in progress");
+
+    fetchSpy.mockRestore();
+  });
+});

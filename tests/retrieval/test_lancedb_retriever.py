@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from src.living_authenticity.database.lancedb_manager import LanceDBManager
+from src.living_authenticity.embedding.identity import extract_embedder_identity
 from src.living_authenticity.database.schema import VECTOR_DIMENSION
 from src.living_authenticity.knowledge.analysis.retrieval.lancedb_retriever import (
     LanceDBVectorRetriever,
@@ -65,7 +66,7 @@ def test_lancedb_vector_retriever(tmp_path):
     doc2 = "Mathematical logic and formal verification techniques."
     manager.store(doc1, service.embed(doc1), {"source": "reflections.md"})
     manager.store(doc2, service.embed(doc2), {"source": "math.md"})
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 2})
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 2, **extract_embedder_identity(service)})
 
     retriever = LanceDBVectorRetriever(embedding_service=service, db_manager=manager, max_candidates=2)
     assert retriever.name == "lancedb_vector"
@@ -99,7 +100,7 @@ def test_lancedb_vector_retriever_corpus_size_ignores_unsearched_in_memory_corpu
     # Store 1 document in the vector store
     doc = "Authentic clarity and disciplined inquiry."
     manager.store(doc, service.embed(doc), {"source": "truth.md"})
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 1})
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(service)})
 
     retriever = LanceDBVectorRetriever(embedding_service=service, db_manager=manager, max_candidates=2)
     query_unit = KnowledgeUnit(
@@ -197,7 +198,7 @@ def test_lancedb_vector_retriever_relevance_assessment_real_work_and_events(tmp_
     doc2 = "Mathematical logic and formal verification techniques."
     manager.store(doc1, service.embed(doc1), {"source": "reflections.md", "position": 1})
     manager.store(doc2, service.embed(doc2), {"source": "math.md", "position": 2})
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 2})
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 2, **extract_embedder_identity(service)})
 
     events = []
     def observer(evt):
@@ -379,7 +380,7 @@ def test_default_core_boost_factor_multiplier_exact_1_30x(tmp_path):
     )
     val_auth = build_test_sync_authorization(val_core)
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 1},
+        {"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)},
         validated_core=val_core,
         sync_auth=val_auth,
     )
@@ -537,7 +538,7 @@ def test_retriever_overfetch_handles_self_exclusion_and_trims_to_k(tmp_path):
     for idx in range(5):
         txt = f"Distinct candidate knowledge unit number {idx} about authenticity."
         store.store(txt, embedder.embed(txt), {"source": f"doc_{idx}.md", "position": idx}, record_id=f"doc-{idx}")
-    store.save_metadata({"status": "fresh", "indexed_vectors": 6})
+    store.save_metadata({"status": "fresh", "indexed_vectors": 6, **extract_embedder_identity(embedder)})
 
     retriever = LanceDBVectorRetriever(embedding_service=embedder, db_manager=store, max_candidates=2)
     query = KnowledgeUnit(id="q-self", source="q.md", original_text=q_text, meaning=q_text)

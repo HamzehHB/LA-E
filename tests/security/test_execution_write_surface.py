@@ -67,6 +67,8 @@ FORBIDDEN_IMPORT_ROOTS = frozenset({
 # and the full list stays banned everywhere else in application code.
 LLM_PACKAGE_PREFIX = "living_authenticity/llm/"
 NETWORK_IMPORT_ALLOWANCE = frozenset({"urllib", "http"})
+OLLAMA_RUNTIME_MODULE = "living_authenticity/llm/ollama_runtime.py"
+OLLAMA_RUNTIME_IMPORT_ALLOWANCE = frozenset({"urllib", "http", "subprocess", "shutil", "socket"})
 
 # Narrow, explicit exemption: the loopback launcher package
 # (``living_authenticity/adapter/``) serves the built frontend and the
@@ -315,8 +317,10 @@ def test_all_open_calls_in_src_are_read_mode():
 
 
 def _is_allowed_network_import(relative: str, root: str) -> bool:
-    """True only for narrow allowances in llm/ (urllib+http) and
-    adapter/ (http only)."""
+    """True only for narrow allowances in llm/ (urllib+http),
+    llm/ollama_runtime.py (+subprocess/shutil/socket), and adapter/ (http only)."""
+    if relative == OLLAMA_RUNTIME_MODULE:
+        return root in OLLAMA_RUNTIME_IMPORT_ALLOWANCE
     if relative.startswith(LLM_PACKAGE_PREFIX):
         return root in NETWORK_IMPORT_ALLOWANCE
     if relative.startswith(ADAPTER_PACKAGE_PREFIX):
@@ -414,6 +418,15 @@ def test_network_import_allowance_is_limited_to_launcher_and_llm_packages():
     llm_relative = LLM_PACKAGE_PREFIX + "provider.py"
     llm_http = ast.parse("import urllib.request\nfrom http.client import X\n")
     assert _import_offenders(llm_http, llm_relative) == []
+
+    # Only ollama_runtime.py may import subprocess/shutil/socket in llm/.
+    ollama_imports = ast.parse(
+        "import subprocess\nimport shutil\nimport socket\nimport urllib.request\n"
+    )
+    assert _import_offenders(ollama_imports, OLLAMA_RUNTIME_MODULE) == []
+    sibling_found = _import_offenders(ollama_imports, llm_relative)
+    for banned in ("subprocess", "shutil", "socket"):
+        assert llm_relative + ":" + banned in sibling_found, banned
 
 
 def test_launcher_package_performs_no_filesystem_mutations():

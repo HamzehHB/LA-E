@@ -136,7 +136,8 @@ def test_semantic_retrieval_with_vector_store_and_temporary_cache(tmp_path):
     embedder = StubEmbedder()
     doc = "Prior knowledge regarding quiet observation and presence."
     manager.store(doc, embedder.embed(doc), {"source": "prior.md"})
-    manager.save_metadata({"status": "fresh", "indexed_vectors": 1})
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    manager.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)})
 
     launcher = Launcher(
         paths={
@@ -539,7 +540,8 @@ def test_examples_semantic_isolation_from_vault_index_and_picker_mode_validation
     mgr = LanceDBManager(db_path=str(isolated_ex_db))
     mgr.create_knowledge_vector_table()
     mgr.store("Example unit.", embedder.embed("Example unit."), {"source": "ex.md"})
-    mgr.save_metadata({"status": "fresh", "indexed_vectors": 1})
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    mgr.save_metadata({"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)})
 
     launcher = Launcher(
         paths={

@@ -65,7 +65,8 @@ def _setup_fresh_store(tmp_path: Path, name: str = "test_store") -> tuple[LanceD
     doc2 = "Formal verification of retrieval properties in indexed stores."
     store.store(doc1, embedder.embed(doc1), {"source": "notes/obs.md", "position": 0})
     store.store(doc2, embedder.embed(doc2), {"source": "notes/verif.md", "position": 1})
-    store.save_metadata({"status": "fresh", "indexed_vectors": 2})
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    store.save_metadata({"status": "fresh", "indexed_vectors": 2, **extract_embedder_identity(embedder)})
     return store, embedder
 
 
@@ -165,8 +166,11 @@ def test_store_version_check_detects_mutation_and_fails_closed(tmp_path: Path):
             }])
             return [0.01] * 1024
 
+    mut_embedder = MutatingEmbedder()
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    store.save_metadata({**store.get_metadata(), **extract_embedder_identity(mut_embedder)})
     retriever = LanceDBVectorRetriever(
-        embedding_service=MutatingEmbedder(),
+        embedding_service=mut_embedder,
         db_manager=store,
         max_candidates=5,
     )
@@ -213,8 +217,9 @@ def test_core_provenance_consistency_during_retrieval(tmp_path: Path):
         validated_core=validated_core,
     )
     val_auth = build_test_sync_authorization(validated_core)
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
     store.save_metadata(
-        {"status": "fresh", "indexed_vectors": 1},
+        {"status": "fresh", "indexed_vectors": 1, **extract_embedder_identity(embedder)},
         validated_core=validated_core,
         sync_auth=val_auth,
     )
@@ -292,8 +297,11 @@ def test_retrieval_refreshed_table_open_failure_fails_closed(tmp_path: Path):
 
     store.get_table = fail_on_refresh  # type: ignore
 
+    hooked_embedder = HookedEmbedder()
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    store.save_metadata({**store.get_metadata(), **extract_embedder_identity(hooked_embedder)})
     retriever = LanceDBVectorRetriever(
-        embedding_service=HookedEmbedder(),
+        embedding_service=hooked_embedder,
         db_manager=store,
         max_candidates=5,
     )
@@ -330,8 +338,11 @@ def test_retrieval_refreshed_table_version_empty_fails_closed(tmp_path: Path):
 
     store.get_table = none_version_on_refresh  # type: ignore
 
+    hooked_embedder = HookedEmbedder()
+    from src.living_authenticity.embedding.identity import extract_embedder_identity
+    store.save_metadata({**store.get_metadata(), **extract_embedder_identity(hooked_embedder)})
     retriever = LanceDBVectorRetriever(
-        embedding_service=HookedEmbedder(),
+        embedding_service=hooked_embedder,
         db_manager=store,
         max_candidates=5,
     )

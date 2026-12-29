@@ -359,6 +359,9 @@ def _make_handler(launcher: Launcher):
             if path == "/api/vault/sync/authorize":
                 self._handle_vault_sync_authorize()
                 return
+            if path == "/api/vault/sync/reindex":
+                self._handle_vault_sync_reindex()
+                return
             if path == "/api/vault/sync/revoke":
                 self._handle_vault_sync_revoke()
                 return
@@ -430,7 +433,12 @@ def _make_handler(launcher: Launcher):
                     **run_kwargs,
                 )
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
+                self._error(
+                    409 if exc.kind == "conflict" else 400,
+                    exc.kind,
+                    exc.message,
+                    error_code=exc.error_code,
+                )
                 return
             self._send_json(202, result)
 
@@ -576,6 +584,30 @@ def _make_handler(launcher: Launcher):
                 return
             self._send_json(200, result)
 
+        def _handle_vault_sync_reindex(self):
+            data = self._read_json()
+            if data is None:
+                data = {}
+            if "vault_root" in data:
+                self._error(
+                    400,
+                    "validation_error",
+                    "client-supplied vault_root is not allowed; select the Vault folder via the application",
+                    error_code="client_vault_root_not_allowed",
+                )
+                return
+            try:
+                result = launcher.reindex_vault()
+            except AdapterError as exc:
+                self._error(
+                    409 if exc.kind == "conflict" else 400,
+                    exc.kind,
+                    exc.message,
+                    error_code=exc.error_code,
+                )
+                return
+            self._send_json(200, result)
+
         def _handle_vault_sync_revoke(self):
             result = launcher.revoke_vault_sync()
             self._send_json(200, result)
@@ -685,7 +717,12 @@ def _make_handler(launcher: Launcher):
                     kwargs["input_type"] = data["input_type"]
                 result = launcher.fix_paused_run(**kwargs)
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
+                self._error(
+                    409 if exc.kind == "conflict" else 400,
+                    exc.kind,
+                    exc.message,
+                    error_code=exc.error_code,
+                )
                 return
             self._send_json(202, result)
 
@@ -697,7 +734,12 @@ def _make_handler(launcher: Launcher):
                 run_id = str(data.get("run_id") or "")
                 result = launcher.retry_paused_run(run_id=run_id)
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
+                self._error(
+                    409 if exc.kind == "conflict" else 400,
+                    exc.kind,
+                    exc.message,
+                    error_code=exc.error_code,
+                )
                 return
             self._send_json(202, result)
 
@@ -755,6 +797,10 @@ class LauncherServer:
         try:
             self._httpd.shutdown()
             self._httpd.server_close()
+        except Exception:
+            pass
+        try:
+            self.launcher.close()
         except Exception:
             pass
 

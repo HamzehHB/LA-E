@@ -22,7 +22,7 @@ import {
   type VaultSyncStatusResponse,
 } from "../contracts/transport";
 import { FIXTURE_AUDITS, FIXTURE_RUN, FIXTURE_STAGING, IDLE_RUN } from "../fixtures/demo";
-import { translate } from "../i18n/resources";
+import { ERROR_CODE_TO_KEY, translate } from "../i18n/resources";
 import { createLiveClient, type LiveClient } from "../live/client";
 
 const ACTIVE_INPUT_SOURCE: InputSourceType = SUPPORTED_INPUT_SOURCES[0];
@@ -179,7 +179,8 @@ interface Store {
     source_id?: string,
   ) => Promise<TranslateResponse>;
   liveIndexVault: () => Promise<{ indexed: boolean; reason?: string }>;
-  liveAuthorizeVaultSync: () => Promise<{ indexed: boolean; reason?: string; vault_id?: string; status?: string }>;
+  liveAuthorizeVaultSync: () => Promise<{ indexed: boolean; reason?: string; vault_id?: string; status?: string; reindex_required?: boolean; error_code?: string }>;
+  liveReindexVaultSync: () => Promise<{ indexed: boolean; reason?: string; vault_id?: string; status?: string; error_code?: string }>;
   liveRevokeVaultSync: () => Promise<{ authorized: boolean; status: string }>;
   liveReconcileVaultSync: (ticket_id?: string) => Promise<unknown>;
   liveGetVaultSyncStatus: () => Promise<VaultSyncStatusResponse | null>;
@@ -1594,7 +1595,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const apiKind = (e as { kind?: string })?.kind ?? rawMsg;
       const apiCode = (e as { errorCode?: string })?.errorCode;
       const apiDetail = (e as { detail?: string })?.detail;
-      const displayMsg = apiDetail || rawMsg;
+      const displayMsg =
+        apiCode === "run_blocked_reindex_in_progress"
+          ? translate(stateRef.current.appLanguage, ERROR_CODE_TO_KEY[apiCode])
+          : (apiDetail || rawMsg);
       const isValidation = apiKind === "validation_error";
       setLiveError(displayMsg);
       setState((s) => ({
@@ -2307,6 +2311,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return { indexed: false, reason: (e as Error)?.message ?? "Authorization failed" };
         }
       },
+      liveReindexVaultSync: async () => {
+        if (!live.available) return { indexed: false, reason: "Live client unavailable" };
+        try {
+          const res = await live.reindexVaultSync();
+          return res;
+        } catch (e) {
+          const apiCode = (e as { errorCode?: string })?.errorCode;
+          const apiDetail = (e as { detail?: string })?.detail;
+          const rawReason = apiDetail || (e as Error)?.message || "Full re-index failed";
+          const localized =
+            apiCode && apiCode in ERROR_CODE_TO_KEY
+              ? translate(stateRef.current.appLanguage, ERROR_CODE_TO_KEY[apiCode])
+              : rawReason;
+          setLiveError(localized);
+          return { indexed: false, reason: localized, error_code: apiCode };
+        }
+      },
       liveRevokeVaultSync: async () => {
         if (!live.available) return { authorized: false, status: "unauthorized" };
         try {
@@ -2478,6 +2499,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (code === "folder_ineligible") {
               return res.reason || translate(lang, "ui.folder.error.ineligible");
             }
+            if (code === "folder_invalid_embedding_model") {
+              return translate(lang, "ui.folder.error.invalid_embedding_model");
+            }
+            if (code === "folder_invalid_local_llm") {
+              return translate(lang, "ui.folder.error.invalid_local_llm");
+            }
             return res.reason;
           };
           const isPickValid = res.status === "configured";
@@ -2619,7 +2646,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                       ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.symlink")
                       : info.error_code === "folder_not_directory"
                         ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.not_directory")
-                        : (info.reason ?? res[p].reason);
+                        : info.error_code === "folder_invalid_embedding_model"
+                          ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.invalid_embedding_model")
+                          : info.error_code === "folder_invalid_local_llm"
+                            ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.invalid_local_llm")
+                            : (info.reason ?? res[p].reason);
                   res[p] = {
                     ...res[p],
                     validity: mappedValidity,
@@ -2725,7 +2756,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                       ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.symlink")
                       : info.error_code === "folder_not_directory"
                         ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.not_directory")
-                        : (info.reason ?? res[p].reason);
+                        : info.error_code === "folder_invalid_embedding_model"
+                          ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.invalid_embedding_model")
+                          : info.error_code === "folder_invalid_local_llm"
+                            ? translate(st?.modes?.app_language ?? s.appLanguage, "ui.folder.error.invalid_local_llm")
+                            : (info.reason ?? res[p].reason);
                   res[p] = {
                     ...res[p],
                     validity: mappedValidity,
