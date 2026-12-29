@@ -33,7 +33,23 @@ from src.living_authenticity.security.path_boundary import (
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[4] / "Knowledge-Schema.yaml"
 _ALLOWED_SUFFIXES = frozenset({".md"})
+_IGNORED_OS_METADATA_FILES: Final[frozenset[str]] = frozenset({
+    "desktop.ini",
+    "thumbs.db",
+    ".ds_store",
+})
 VAULT_CORE_FOLDER: Final[str] = "01 Core"
+REQUIRED_CORE_HEADER: Final[str] = "---\ncanonical_type: Core\n---"
+REQUIRED_CORE_HEADER_INLINE: Final[str] = "--- / canonical_type: Core / ---"
+
+
+def _safe_core_target_label(file_path: Path, source_mode: str) -> str:
+    """Return a privacy-safe relative Core target label without leaking host paths."""
+    if source_mode == "personal_vault":
+        return f"{VAULT_CORE_FOLDER}/{file_path.name}"
+    if source_mode == "examples":
+        return f"core/{file_path.name}"
+    return file_path.name
 
 __all__ = [
     "CoreFailureCategory",
@@ -88,12 +104,15 @@ class CoreResolutionError(Exception):
         message: str,
         path: str = "",
         cause: Exception | None = None,
+        *,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.message = message
         self.path = path
         self.cause = cause
+        self.details: dict[str, Any] = dict(details) if isinstance(details, dict) else {}
 
     @property
     def safe_diagnostic(self) -> str:
@@ -759,17 +778,32 @@ def is_core_relative_path(rel_path: str, schema_path: Path | None = None) -> boo
     return norm == core_folder or norm.startswith(f"{core_folder}/")
 
 
-def _parse_frontmatter(text: str, file_path: Path) -> tuple[dict[str, Any], str]:
+def _parse_frontmatter(
+    text: str,
+    file_path: Path,
+    *,
+    target_label: str = "",
+) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter and return (metadata, body_text).
 
     Enforces that frontmatter must start at the very first line with '---'.
     """
+    label = target_label or file_path.name
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise CoreResolutionError(
             CoreFailureCategory.FRONTMATTER_MALFORMED,
-            "Core note is missing required YAML frontmatter (must start with '---')",
+            (
+                f"Core note '{label}' is missing YAML frontmatter at line 1 "
+                f"(missing required key: canonical_type: Core). "
+                f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(file_path),
+            details={
+                "file": label,
+                "issues": [{"code": "missing_frontmatter"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     end_idx = -1
@@ -781,8 +815,17 @@ def _parse_frontmatter(text: str, file_path: Path) -> tuple[dict[str, Any], str]
     if end_idx == -1:
         raise CoreResolutionError(
             CoreFailureCategory.FRONTMATTER_MALFORMED,
-            "Core note YAML frontmatter is unclosed (missing closing '---')",
+            (
+                f"Core note '{label}' YAML frontmatter is unclosed "
+                f"(missing closing '---'). "
+                f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(file_path),
+            details={
+                "file": label,
+                "issues": [{"code": "unclosed_frontmatter"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     fm_raw = "".join(lines[1:end_idx])
@@ -793,16 +836,32 @@ def _parse_frontmatter(text: str, file_path: Path) -> tuple[dict[str, Any], str]
     except Exception as exc:
         raise CoreResolutionError(
             CoreFailureCategory.FRONTMATTER_MALFORMED,
-            f"Core note YAML frontmatter failed to parse: {exc}",
+            (
+                f"Core note '{label}' YAML frontmatter failed to parse: {exc}. "
+                f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(file_path),
             cause=exc,
+            details={
+                "file": label,
+                "issues": [{"code": "yaml_parse_error"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         ) from exc
 
     if not isinstance(meta, dict):
         raise CoreResolutionError(
             CoreFailureCategory.FRONTMATTER_MALFORMED,
-            "Core note YAML frontmatter must evaluate to a dictionary mapping",
+            (
+                f"Core note '{label}' YAML frontmatter must be a key-value mapping. "
+                f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(file_path),
+            details={
+                "file": label,
+                "issues": [{"code": "frontmatter_not_mapping"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     return meta, body
@@ -858,15 +917,31 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
     if not core_dir.exists():
         raise CoreResolutionError(
             CoreFailureCategory.DIRECTORY_MISSING,
-            f"Core directory '{core_folder_name}' does not exist in Vault",
+            (
+                f"Core directory '{core_folder_name}' does not exist in Vault. "
+                f"Create '{core_folder_name}/<note>.md' with header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(core_dir),
+            details={
+                "file": core_folder_name,
+                "issues": [{"code": "directory_missing", "folder": core_folder_name}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     if not core_dir.is_dir():
         raise CoreResolutionError(
             CoreFailureCategory.DIRECTORY_MISSING,
-            f"Core path '{core_folder_name}' exists but is not a directory",
+            (
+                f"Core path '{core_folder_name}' exists but is not a directory. "
+                f"Create folder '{core_folder_name}' with one note using header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(core_dir),
+            details={
+                "file": core_folder_name,
+                "issues": [{"code": "directory_missing", "folder": core_folder_name}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     try:
@@ -900,6 +975,9 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
                 cause=exc,
             ) from exc
 
+        if entry.is_file() and entry.name.lower() in _IGNORED_OS_METADATA_FILES:
+            continue
+
         if entry.is_dir():
             unexpected_entries.append(entry)
         elif entry.is_file():
@@ -911,26 +989,50 @@ def _validate_vault_mode_core(vault_root: str, pipeline: Any = None) -> Validate
             unexpected_entries.append(entry)
 
     if unexpected_entries:
-        names = ", ".join(e.name for e in unexpected_entries)
+        entry_names = [e.name for e in unexpected_entries]
+        names = ", ".join(entry_names)
         raise CoreResolutionError(
             CoreFailureCategory.UNEXPECTED_ENTRIES,
-            f"Core directory contains unexpected subdirectories or non-markdown files: {names}",
+            f"Core directory '{core_folder_name}' contains unexpected subdirectories or non-markdown files: {names}",
             path=str(core_dir),
+            details={
+                "file": core_folder_name,
+                "issues": [{"code": "unexpected_entries", "entries": entry_names}],
+                "required_header": "",
+            },
         )
 
     if not md_files:
         raise CoreResolutionError(
             CoreFailureCategory.DIRECTORY_EMPTY,
-            f"Core directory '{core_folder_name}' contains no active markdown notes",
+            (
+                f"Core directory '{core_folder_name}' contains no active markdown notes. "
+                f"Add one .md note with header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(core_dir),
+            details={
+                "file": core_folder_name,
+                "issues": [{"code": "directory_empty", "folder": core_folder_name}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     if len(md_files) > 1:
-        names = ", ".join(f.name for f in md_files)
+        file_names = [f.name for f in md_files]
+        names = ", ".join(file_names)
         raise CoreResolutionError(
             CoreFailureCategory.MULTIPLE_ACTIVE_NOTES,
-            f"Core directory contains {len(md_files)} active notes ({names}); singleton policy requires exactly 1 active note",
+            (
+                f"Core directory '{core_folder_name}' contains {len(md_files)} active notes ({names}); "
+                f"singleton policy requires exactly 1 active note. "
+                f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
+            ),
             path=str(core_dir),
+            details={
+                "file": core_folder_name,
+                "issues": [{"code": "multiple_active_notes", "files": file_names}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     active_note = md_files[0]
@@ -995,6 +1097,11 @@ def _validate_examples_mode_core(
             CoreFailureCategory.DIRECTORY_MISSING,
             f"Test Mode Core directory does not exist: {core_dir}",
             path=str(core_dir),
+            details={
+                "file": "core",
+                "issues": [{"code": "directory_missing", "folder": "core"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     if not core_dir.is_dir():
@@ -1002,6 +1109,11 @@ def _validate_examples_mode_core(
             CoreFailureCategory.DIRECTORY_MISSING,
             f"Test Mode Core path exists but is not a directory: {core_dir}",
             path=str(core_dir),
+            details={
+                "file": "core",
+                "issues": [{"code": "directory_missing", "folder": "core"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     try:
@@ -1019,6 +1131,11 @@ def _validate_examples_mode_core(
             CoreFailureCategory.DIRECTORY_EMPTY,
             f"Test Mode Core directory '{core_dir}' contains no files",
             path=str(core_dir),
+            details={
+                "file": "core",
+                "issues": [{"code": "directory_empty", "folder": "core"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     unexpected: list[str] = []
@@ -1057,6 +1174,11 @@ def _validate_examples_mode_core(
             CoreFailureCategory.UNEXPECTED_ENTRIES,
             f"Test Mode Core directory contains unexpected subdirectories or non-markdown files: {names}",
             path=str(core_dir),
+            details={
+                "file": "core",
+                "issues": [{"code": "unexpected_entries", "entries": list(unexpected)}],
+                "required_header": "",
+            },
         )
 
     # Check for the explicitly designated Core note
@@ -1066,14 +1188,25 @@ def _validate_examples_mode_core(
             CoreFailureCategory.NOTE_MISSING,
             f"Designated Test Mode Core note '{designated_filename}' does not exist in '{core_dir}'",
             path=str(designated_path),
+            details={
+                "file": f"core/{designated_filename}",
+                "issues": [{"code": "note_missing"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     if len(md_files) > 1:
-        names = ", ".join(p.name for p in md_files)
+        file_names = [p.name for p in md_files]
+        names = ", ".join(file_names)
         raise CoreResolutionError(
             CoreFailureCategory.MULTIPLE_ACTIVE_NOTES,
             f"Test Mode Core directory contains {len(md_files)} notes ({names}); singleton contract requires exactly 1 designated note ('{designated_filename}')",
             path=str(core_dir),
+            details={
+                "file": "core",
+                "issues": [{"code": "multiple_active_notes", "files": file_names}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     return _validate_core_note_file(designated_path, source_mode="examples", pipeline=pipeline)
@@ -1102,15 +1235,22 @@ def _validate_core_note_file(
             cause=exc,
         ) from exc
 
+    target_label = _safe_core_target_label(file_path, source_mode)
+
     if not raw_bytes or not raw_bytes.strip():
         raise CoreResolutionError(
             CoreFailureCategory.NOTE_EMPTY,
-            "Core note file is 0 bytes or empty",
+            f"Core note '{target_label}' is 0 bytes or empty. Required header: {REQUIRED_CORE_HEADER_INLINE}",
             path=str(file_path),
+            details={
+                "file": target_label,
+                "issues": [{"code": "note_empty"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
     try:
-        text = raw_bytes.decode("utf-8")
+        text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise CoreResolutionError(
             CoreFailureCategory.INACCESSIBLE,
@@ -1122,51 +1262,75 @@ def _validate_core_note_file(
     if not text.strip():
         raise CoreResolutionError(
             CoreFailureCategory.NOTE_EMPTY,
-            "Core note content contains only whitespace",
+            f"Core note '{target_label}' contains only whitespace. Required header: {REQUIRED_CORE_HEADER_INLINE}",
             path=str(file_path),
+            details={
+                "file": target_label,
+                "issues": [{"code": "note_empty"}],
+                "required_header": REQUIRED_CORE_HEADER,
+            },
         )
 
-    meta, body = _parse_frontmatter(text, file_path)
+    meta, body = _parse_frontmatter(text, file_path, target_label=target_label)
 
-    if not body.strip():
-        raise CoreResolutionError(
-            CoreFailureCategory.NOTE_EMPTY,
-            "Core note body contains no text outside frontmatter",
-            path=str(file_path),
-        )
+    # Collect ALL validation issues in one pass so the user never hits a multi-round fix loop.
+    issues: list[dict[str, Any]] = []
+    issue_texts: list[str] = []
 
     # In both Vault Mode and Test Mode, validate canonical_type strictly against Knowledge-Schema.yaml
-    raw_type = str(meta.get("canonical_type", "")).strip()
-    if raw_type.lower() != "core":
-        # Rule: tags: [core] cannot substitute for missing or incompatible canonical_type
-        raise CoreResolutionError(
-            CoreFailureCategory.CANONICAL_TYPE_INVALID,
-            f"Core note declares invalid canonical_type='{raw_type}'; must be 'Core'",
-            path=str(file_path),
-        )
-    canon_type = "Core"
+    # Rule: tags: [core] cannot substitute for missing or incompatible canonical_type
+    raw_ct = meta.get("canonical_type")
+    raw_type = str(raw_ct).strip() if raw_ct is not None else ""
+    if "canonical_type" not in meta or not raw_type:
+        issues.append({"code": "missing_canonical_type"})
+        issue_texts.append("missing canonical_type (must be 'Core')")
+    elif raw_type.lower() != "core":
+        issues.append({"code": "invalid_canonical_type", "actual": raw_type})
+        issue_texts.append(f"declares invalid canonical_type='{raw_type}' (must be 'Core')")
 
-    # Validate draft status: Core note must explicitly declare 'draft: false' (boolean)
-    if "draft" not in meta:
-        raise CoreResolutionError(
-            CoreFailureCategory.DRAFT_NOTE_REJECTED,
-            "Core note is missing required 'draft' frontmatter field (must be explicitly 'draft: false')",
-            path=str(file_path),
-        )
-    draft_val = meta.get("draft")
-    if not isinstance(draft_val, bool) or draft_val is not False:
-        raise CoreResolutionError(
-            CoreFailureCategory.DRAFT_NOTE_REJECTED,
-            f"Core note declares invalid draft={repr(draft_val)}; must explicitly be boolean 'draft: false'",
-            path=str(file_path),
-        )
+    # Optional draft field: missing key means active (non-draft).
+    # When present, reject draft: true and any non-boolean value.
+    if "draft" in meta:
+        draft_val = meta.get("draft")
+        if draft_val is True:
+            issues.append({"code": "draft_true"})
+            issue_texts.append("draft: true is not allowed (omit 'draft' or set 'draft: false')")
+        elif not isinstance(draft_val, bool):
+            issues.append({"code": "draft_non_boolean", "actual": repr(draft_val)})
+            issue_texts.append(f"invalid draft={repr(draft_val)} (must explicitly be boolean 'draft: false' or omitted)")
+
     status_val = str(meta.get("status", "")).strip().lower()
     if status_val == "draft":
-        raise CoreResolutionError(
-            CoreFailureCategory.DRAFT_NOTE_REJECTED,
-            "Core note status is 'draft'; draft notes cannot serve as active authoritative Core",
-            path=str(file_path),
+        issues.append({"code": "status_draft"})
+        issue_texts.append("status: draft is not allowed for active Core")
+
+    if not body.strip():
+        issues.append({"code": "note_body_empty"})
+        issue_texts.append("body is empty outside frontmatter")
+
+    if issues:
+        issue_codes = {item["code"] for item in issues}
+        if issue_codes & {"missing_canonical_type", "invalid_canonical_type"}:
+            cat = CoreFailureCategory.CANONICAL_TYPE_INVALID
+        elif issue_codes & {"draft_true", "draft_non_boolean", "status_draft"}:
+            cat = CoreFailureCategory.DRAFT_NOTE_REJECTED
+        else:
+            cat = CoreFailureCategory.NOTE_EMPTY
+        msg = (
+            f"Core note '{target_label}' failed validation: {'; '.join(issue_texts)}. "
+            f"Required header: {REQUIRED_CORE_HEADER_INLINE}"
         )
+        raise CoreResolutionError(
+            cat,
+            msg,
+            path=str(file_path),
+            details={
+                "file": target_label,
+                "issues": issues,
+                "required_header": REQUIRED_CORE_HEADER,
+            },
+        )
+    canon_type = "Core"
 
     title = str(meta.get("title", "")).strip() or file_path.stem
     sha256 = hashlib.sha256(raw_bytes).hexdigest()

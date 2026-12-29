@@ -2889,7 +2889,7 @@ def _verify_persisted_snapshot_baseline(
 
     if not index_dir.exists():
         return _fail(
-            "core_missing" if validated_core is not None else "index_corrupted_or_unreadable",
+            "vault_index_empty" if validated_core is not None else "index_corrupted_or_unreadable",
             f"dedicated Vault index for {vault_id} does not exist yet",
             empty=True,
         )
@@ -2921,7 +2921,7 @@ def _verify_persisted_snapshot_baseline(
 
     if state in ("genuine_first_init", "uninitialized_empty") and v_count == 0:
         return _fail(
-            "core_missing" if validated_core is not None else "index_corrupted_or_unreadable",
+            "vault_index_empty" if validated_core is not None else "index_corrupted_or_unreadable",
             f"dedicated Vault index for {vault_id} holds 0 vectors",
             empty=True,
         )
@@ -2934,7 +2934,7 @@ def _verify_persisted_snapshot_baseline(
     if state != "valid" or str(meta.get("status", "")) != SYNC_STATE_FRESH:
         return _fail("snapshot_integrity_failure", f"Vector index status is not verified fresh ('{meta.get('status', state)}')")
     if v_count == 0:
-        return _fail("core_missing" if validated_core is not None else "index_corrupted_or_unreadable", f"Vector index holds 0 rows (state='{state}')")
+        return _fail("vault_index_empty" if validated_core is not None else "index_corrupted_or_unreadable", f"Vector index holds 0 rows (state='{state}')")
 
     meta_vault_id = str(meta.get("vault_id", "") or "").strip()
     if meta_vault_id and meta_vault_id != vault_id:

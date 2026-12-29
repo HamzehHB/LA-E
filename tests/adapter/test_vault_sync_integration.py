@@ -223,7 +223,94 @@ def test_semantic_retrieval_fails_closed_when_vault_index_empty(tmp_path: Path):
             ),
         )
     assert exc_info.value.kind == "validation_error"
+    assert exc_info.value.error_code == "vault_index_empty"
     assert "holds 0 vectors" in str(exc_info.value).lower() or "synchronize the vault first" in str(exc_info.value).lower()
+    launcher.close()
+
+
+def test_core_preflight_pause_and_retry_preserve_fa_audit_language_and_details(tmp_path: Path):
+    """Core pre-flight pause & failed Retry preserve audit_language='fa' and expose safe core_error_details."""
+    import json as _json
+    import time as _time
+    from typing import Any as _Any
+
+    vault = tmp_path / "vault_core_fa"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    core_file = core_dir / "Core Anchor.md"
+    core_file.write_text("# Core without frontmatter\nPlain text only.", encoding="utf-8")
+
+    staging = tmp_path / "staging"
+    audit = tmp_path / "audit"
+    staging.mkdir()
+    audit.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault)},
+            "staging": {"root": str(staging)},
+            "audit": {"root": str(audit)},
+            "vector_db": {"lancedb": str(tmp_path / "vdb")},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    events: list[dict] = []
+    orig_sink = launcher._sink
+
+    def _capture_sink(payload: _Any) -> None:
+        events.append(payload)
+        orig_sink(payload)
+
+    launcher._sink = _capture_sink
+
+    res = launcher.start_run(
+        "من متوجه شدم که مشاهده صادقانه در آغاز روز و تمرین خودآگاهی تأملی به همسویی کنش روزمره کمک می‌کند.",
+        source_mode="personal_vault",
+        app_language="fa",
+        audit_language="fa",
+        staging_language="fa",
+    )
+    deadline = _time.time() + 10.0
+    while launcher.state().get("active_run_id") and _time.time() < deadline:
+        _time.sleep(0.05)
+
+    st = launcher.state()
+    paused = st["paused_run"]
+    assert paused is not None
+    assert paused["error_code"] == "core_frontmatter_malformed"
+    details = paused["core_error_details"]
+    assert details["file"] == "01 Core/Core Anchor.md"
+    assert [i["code"] for i in details["issues"]] == ["missing_frontmatter"]
+    assert details["required_header"] == "---\ncanonical_type: Core\n---"
+
+    rej_events = [e for e in events if e.get("kind") == "run_rejected" and e.get("stage") == "paused"]
+    assert rej_events
+    assert rej_events[-1]["core_error_details"] == details
+
+    err_log = audit / "errors" / "audit.jsonl"
+    records = [_json.loads(line) for line in err_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) >= 1
+    assert records[-1]["narrative_language"] == "fa"
+
+    # Change Core to multi-issue failure and retry -> must update error_code, details, and fa narrative
+    launcher._audit_language = "fa"
+    core_file.write_text(
+        "---\ncanonical_type: Observation\ndraft: true\n---\n\nStill broken.",
+        encoding="utf-8",
+    )
+    with pytest.raises(AdapterError) as exc_retry:
+        launcher.retry_paused_run(res["run_id"])
+    assert exc_retry.value.error_code == "core_canonical_type_invalid"
+
+    paused2 = launcher.state()["paused_run"]
+    assert paused2["error_code"] == "core_canonical_type_invalid"
+    assert [i["code"] for i in paused2["core_error_details"]["issues"]] == [
+        "invalid_canonical_type",
+        "draft_true",
+    ]
+    records2 = [_json.loads(line) for line in err_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records2) >= 2
+    assert records2[-1]["narrative_language"] == "fa"
     launcher.close()
 
 

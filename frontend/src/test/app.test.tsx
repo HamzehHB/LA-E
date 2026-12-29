@@ -7902,10 +7902,10 @@ describe("Part A — Paused-run recovery shows Retry / Fix / Stop (not Dismiss-o
             input_text: "Observation: Sufficient text for paused recovery verification test.",
             source_mode: "personal_vault",
             retrieval_mode: "lexical",
-            error: "CoreResolutionError",
-            error_code: "core_directory_empty",
-            error_message: "Core directory '01 Core' contains no active markdown notes",
-            recovery_options: ["retry", "fix_core", "stop"],
+            error: "AdapterError",
+            error_code: "missing_audit_root",
+            error_message: "personal_vault mode requires a configured audit.root before Stage 2",
+            recovery_options: ["retry", "fix_input", "stop"],
             timestamp: "2026-12-28T00:00:00Z",
           },
         }), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -9112,5 +9112,139 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
     expect(screen.getByTestId("mtx-err").textContent).toContain("Cannot start a run while Full Re-index is in progress");
 
     fetchSpy.mockRestore();
+  });
+
+  it("renders single-shot EN/FA Core error details without #fix-input and localizes vault_index_empty", async () => {
+    const { translate, ERROR_CODE_TO_KEY } = await import("../i18n/resources");
+    const { deriveWorkflow } = await import("../components/workflowStages");
+
+    // 1. vault_index_empty localized in EN & FA and distinct from core_missing
+    const emptyIdxKey = ERROR_CODE_TO_KEY.vault_index_empty;
+    expect(emptyIdxKey).toBe("input.error.vault_index_empty");
+    expect(translate("en", emptyIdxKey)).toContain("0 vectors");
+    expect(translate("fa", emptyIdxKey)).toContain("۰ بردار");
+
+    // 2. deriveWorkflow must NOT mark INGESTION stopped when paused at core_preflight
+    const stages = deriveWorkflow(
+      { run_id: "run-core-fail", current_stage: "paused", stopped: true, status: "paused" },
+      [
+        { seq: 1, run_seq: 1, kind: "run_started", stage: "", message: "started", run_id: "run-core-fail", timestamp: "2026-12-29T00:00:00Z" },
+        { seq: 2, run_seq: 2, kind: "stage_completed", stage: "input", message: "input accepted", run_id: "run-core-fail", timestamp: "2026-12-29T00:00:01Z" },
+        { seq: 3, run_seq: 3, kind: "stage_started", stage: "core_preflight", message: "validating core", run_id: "run-core-fail", timestamp: "2026-12-29T00:00:02Z" },
+        { seq: 4, run_seq: 4, kind: "audit_persisted", stage: "audit", message: "error persisted", run_id: "run-core-fail", audit_mode: "normal", audit_partition: "errors", timestamp: "2026-12-29T00:00:03Z" },
+        { seq: 5, run_seq: 5, kind: "run_rejected", stage: "paused", message: "core failed", run_id: "run-core-fail", error_code: "core_frontmatter_malformed", timestamp: "2026-12-29T00:00:04Z" },
+      ],
+    );
+    expect(stages.find((s) => s.key === "input")?.state).toBe("completed");
+    expect(stages.find((s) => s.key === "ingestion")?.state).toBe("pending");
+    expect(stages.find((s) => s.key === "audit")?.state).toBe("logged");
+
+    // 3. Multi-issue Core error UI in EN and FA hides #fix-input and Fix & Resume
+    let mockLang: "en" | "fa" = "fa";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "LA-E",
+            version: "0.1.0",
+            instance_id: "inst-core-err",
+            modes: {
+              source_mode: "personal_vault",
+              retrieval_mode: "lexical",
+              app_language: mockLang,
+              staging_language: mockLang,
+              audit_language: mockLang,
+            },
+            folders: {
+              vault: { status: "configured", display: "vault", configured: true },
+              staging: { status: "configured", display: "staging", configured: true },
+              audit: { status: "configured", display: "audit", configured: true },
+              vector_db: { status: "not_configured", display: "", configured: false },
+              local_llm: { status: "not_configured", display: "", configured: false },
+              embedding_model: { status: "not_configured", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: {
+              run_id: "run-paused-core-fa",
+              input_text: "Sample input",
+              source_mode: "personal_vault",
+              retrieval_mode: "lexical",
+              error: "CoreResolutionError",
+              error_code: "core_canonical_type_invalid",
+              error_message: "Core note failed validation",
+              recovery_options: ["retry", "fix_core", "stop"],
+              core_error_details: {
+                file: "01 Core/Core Anchor.md",
+                issues: [
+                  { code: "invalid_canonical_type", actual: "Observation" },
+                  { code: "draft_true" },
+                ],
+                required_header: "---\ncanonical_type: Core\n---",
+              },
+              timestamp: "2026-12-29T00:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "core-err-tok",
+      instanceId: "inst-core-err",
+      version: "0.1.0",
+    };
+
+    const viewFa = render(
+      <StoreProvider>
+        <ProcessingResult />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(viewFa.getByTestId("core-error-message")).toBeInTheDocument();
+    });
+    const msgTextFa = viewFa.getByTestId("core-error-message").textContent || "";
+    expect(msgTextFa).toContain("01 Core/Core Anchor.md");
+    expect(msgTextFa).toContain("Observation");
+    expect(msgTextFa).toContain("draft: true");
+    expect(msgTextFa).toContain("canonical_type: Core");
+    expect(viewFa.getByTestId("core-fix-guidance").textContent).toContain("تلاش مجدد");
+    expect(viewFa.container.querySelector("#fix-input")).toBeNull();
+    expect(viewFa.queryByRole("button", { name: /Fix & Resume|اصلاح و ادامه/ })).toBeNull();
+    expect(viewFa.queryByRole("button", { name: "تلاش مجدد" })).toBeInTheDocument();
+    expect(viewFa.queryByRole("button", { name: "توقف اجرا" })).toBeInTheDocument();
+    viewFa.unmount();
+
+    mockLang = "en";
+    const viewEn = render(
+      <StoreProvider>
+        <ProcessingResult />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(viewEn.getByTestId("core-error-message")).toBeInTheDocument();
+    });
+    const msgTextEn = viewEn.getByTestId("core-error-message").textContent || "";
+    expect(msgTextEn).toContain("01 Core/Core Anchor.md");
+    expect(msgTextEn).toContain("Observation");
+    expect(msgTextEn).toContain("draft: true");
+    expect(msgTextEn).toContain("canonical_type: Core");
+    expect(viewEn.getByTestId("core-fix-guidance").textContent).toContain("Retry");
+    expect(viewEn.container.querySelector("#fix-input")).toBeNull();
+    expect(viewEn.queryByRole("button", { name: /Fix & Resume|اصلاح و ادامه/ })).toBeNull();
+    expect(viewEn.queryByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(viewEn.queryByRole("button", { name: "Stop Run" })).toBeInTheDocument();
+    viewEn.unmount();
+
+    fetchSpy.mockRestore();
+    delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
   });
 });

@@ -179,6 +179,22 @@ export interface JournalsResponse {
   staging: JournalItem[];
 }
 
+/** @category transport — Structured Core validation issue */
+export interface CoreErrorIssue {
+  code: string;
+  actual?: string;
+  folder?: string;
+  files?: string[];
+  entries?: string[];
+}
+
+/** @category transport — Structured privacy-safe Core validation error details */
+export interface CoreErrorDetails {
+  file: string;
+  issues: CoreErrorIssue[];
+  required_header: string;
+}
+
 /** @category transport — GET /api/state response */
 export interface StateResponse {
   app: string;
@@ -217,6 +233,7 @@ export interface StateResponse {
     error_code?: string;
     error_category?: string;
     recovery_options?: string[];
+    core_error_details?: CoreErrorDetails | null;
     timestamp: string;
   } | null;
   pending_sync_approval?: PendingSyncApprovalInfo | null;
@@ -425,6 +442,7 @@ export interface RunEvent {
   outcome?: "ACCEPTED" | "REJECTED" | "NEEDS_CLARIFICATION" | "STOPPED" | "ERROR";
   error_code?: string;
   recovery_options?: string[];
+  core_error_details?: CoreErrorDetails | null;
   source_type?: string;
   input_type?: string;
   input_id?: string;

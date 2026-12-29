@@ -1220,13 +1220,22 @@ export function deriveWorkflow(
   let decisiveAuditEvent = false;
   let emergencyAuditObserved = false;
   let ambiguousAuditMetadata = false;
+  let sawCorePreflightStarted = false;
+  let sawCorePreflightCompleted = false;
+  let sawIngestionStarted = false;
+  let hasCoreError = false;
 
   for (const e of events) {
     switch (e.kind) {
       case "run_started":
         sawRun = true;
         break;
+      case "stage_started":
+        if (e.stage === "core_preflight") sawCorePreflightStarted = true;
+        if (e.stage === "ingestion") sawIngestionStarted = true;
+        break;
       case "stage_completed": {
+        if (e.stage === "core_preflight") sawCorePreflightCompleted = true;
         const key = STAGE_TO_TIMELINE[e.stage];
         if (key) completed.add(key);
         break;
@@ -1314,6 +1323,13 @@ export function deriveWorkflow(
       case "stopped":
       case "error":
         stopped = true;
+        if (
+          (e.kind === "run_rejected" || e.kind === "error") &&
+          typeof e.error_code === "string" &&
+          e.error_code.startsWith("core_")
+        ) {
+          hasCoreError = true;
+        }
         if (e.stage === "audit_persistence") {
           explicitAuditFailure = true;
           decisiveAuditEvent = true;
@@ -1419,7 +1435,11 @@ export function deriveWorkflow(
 
   // Stop boundary index: precisely where the run halted
   let stopStageIndex = -1;
-  if (stopped) {
+  const stoppedAtCorePreflight =
+    !sawIngestionStarted &&
+    !cancelledStage &&
+    ((sawCorePreflightStarted && !sawCorePreflightCompleted) || hasCoreError);
+  if (stopped && !stoppedAtCorePreflight) {
     if (cancelledStage) {
       stopStageIndex = ORDER.indexOf(cancelledStage);
     } else if (run.current_stage && STAGE_TO_TIMELINE[run.current_stage]) {

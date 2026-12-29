@@ -7,7 +7,7 @@ import type {
   FilterVerdict,
   ProposalAction,
 } from "./backend";
-import type { FolderPurpose, InputSourceType, InputType, RunEvent } from "./transport";
+import type { CoreErrorDetails, FolderPurpose, InputSourceType, InputType, RunEvent } from "./transport";
 
 /** @category ui-model — typed error categories */
 export type AppErrorKind =
@@ -258,6 +258,7 @@ export interface AppState {
   inputOutcome?: "ACCEPTED" | "REJECTED" | "NEEDS_CLARIFICATION" | "STOPPED" | "ERROR" | null;
   inputErrorCode?: string | null;
   inputRecoveryOptions?: string[];
+  coreErrorDetails?: CoreErrorDetails | null;
 }
 
 /**

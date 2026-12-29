@@ -3047,7 +3047,7 @@ def test_regression_normalized_text_mutation_alone_invalidates_unit_validation(t
 
 
 def test_regression_frontmatter_strictness_vault_and_test_mode(tmp_path: Path):
-    """Missing draft, string draft: 'false', invalid canonical_type must fail closed."""
+    """Omitted draft is allowed (active); draft: 'false', draft: true, status: draft, and invalid canonical_type fail closed."""
     from src.living_authenticity.knowledge.vault.core_validator import (
         validate_and_load_core,
         CoreResolutionError,
@@ -3058,20 +3058,21 @@ def test_regression_frontmatter_strictness_vault_and_test_mode(tmp_path: Path):
     core_dir.mkdir(parents=True)
     core_file = core_dir / "core.md"
 
-    # 1. Missing draft field
+    # 1. Missing draft field -> treated as active (non-draft)
     core_file.write_text(
         "---\ncanonical_type: Core\ntitle: No Draft\n---\n# Body\nCore content.",
         encoding="utf-8",
     )
-    with pytest.raises(CoreResolutionError, match="missing required 'draft' frontmatter field"):
-        validate_and_load_core("personal_vault", vault_root=str(vault))
+    loaded = validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert loaded.canonical_type == "Core"
+    assert loaded.title == "No Draft"
 
-    # 2. String draft: "false" (must be boolean false)
+    # 2. String draft: "false" (must be boolean false or omitted)
     core_file.write_text(
         "---\ncanonical_type: Core\ndraft: \"false\"\ntitle: String Draft\n---\n# Body\nCore content.",
         encoding="utf-8",
     )
-    with pytest.raises(CoreResolutionError, match="must explicitly be boolean 'draft: false'"):
+    with pytest.raises(CoreResolutionError, match="must explicitly be boolean 'draft: false' or omitted"):
         validate_and_load_core("personal_vault", vault_root=str(vault))
 
     # 3. Invalid canonical_type
@@ -3081,6 +3082,16 @@ def test_regression_frontmatter_strictness_vault_and_test_mode(tmp_path: Path):
     )
     with pytest.raises(CoreResolutionError, match="declares invalid canonical_type='Observation'"):
         validate_and_load_core("personal_vault", vault_root=str(vault))
+
+    # 4. draft: None and status: draft rejected
+    core_file.write_text(
+        "---\ncanonical_type: Core\ndraft: null\nstatus: draft\ntitle: Null Draft\n---\n# Body\nCore content.",
+        encoding="utf-8",
+    )
+    with pytest.raises(CoreResolutionError) as exc_null:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert "draft=None" in str(exc_null.value)
+    assert "status: draft" in str(exc_null.value)
 
 
 def test_regression_file_mutation_during_validation_pass_fails_closed(tmp_path: Path):

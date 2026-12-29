@@ -895,7 +895,7 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       }
       await expect(vaultTabOk).toBeVisible({ timeout: 15000 });
 
-      // 1) Pause on missing Core -> UI must show Retry / Fix & Resume / Stop Run (NOT Dismiss-only)
+      // 1) Pause on missing Core -> UI must show Core error guidance + Retry / Stop Run (NO #fix-input, NO Fix & Resume)
       moveCoreOut();
       const origText =
         "Observation: People often share calm morning rituals and daily sequence repeats across community notes.";
@@ -906,9 +906,12 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       const fixBtn = page.locator(".safestop-card button").filter({ hasText: /Fix & Resume|اصلاح و ادامه/ });
       const stopBtn = page.locator(".safestop-card button").filter({ hasText: /Stop Run|توقف اجرا/ });
       await expect(retryBtn).toBeVisible({ timeout: 15000 });
-      await expect(fixBtn).toBeVisible();
       await expect(stopBtn).toBeVisible();
+      await expect(fixBtn).toHaveCount(0);
+      await expect(page.locator("#fix-input")).toHaveCount(0);
+      await expect(page.locator('[data-testid="core-fix-guidance"]')).toBeVisible();
       await expect(page.locator(".recovery-card button.dismiss-btn")).toHaveCount(0);
+      await expect(page.locator("ol.timeline li:has-text('INGESTION')").first()).toHaveAttribute("data-state", "pending");
 
       // Capture paused run_id from /api/state
       const pausedState1 = await page.evaluate(async () => {
@@ -942,13 +945,36 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       expect(retryRec).toBeDefined();
       expect(retryRec?.resumed_from_run_id).toBe(pausedRunId1);
 
-      // 3) Pause again -> restore Core -> enter modified text in #fix-input -> click Fix & Resume -> Approve
-      moveCoreOut();
-      const beforeFixText =
-        "Observation: Initial paused draft before UI fix replaces it with updated research phrasing.";
-      await page.locator("#chat-composer-textarea").fill(beforeFixText);
-      await page.locator("button.submit-btn").click();
-      await expect(fixBtn).toBeVisible({ timeout: 15000 });
+      // 3) Non-Core pause (temporarily remove staging_dir after backing up any staged .md files) -> restore staging_dir -> enter modified text in #fix-input -> Fix & Resume -> Approve
+      const stagingBackupDir = path.join(tempTestDir, "_e2e_staging_backup");
+      fs.mkdirSync(stagingBackupDir, { recursive: true });
+      const backedUpStaging: string[] = [];
+      for (const f of fs.readdirSync(info.staging_dir)) {
+        const src = path.join(info.staging_dir, f);
+        if (fs.statSync(src).isFile()) {
+          fs.writeFileSync(path.join(stagingBackupDir, f), fs.readFileSync(src, "utf-8"), "utf-8");
+          backedUpStaging.push(f);
+        }
+      }
+      fs.rmSync(info.staging_dir, { recursive: true, force: true });
+      try {
+        const beforeFixText =
+          "Observation: Initial paused draft before UI fix replaces it with updated research phrasing.";
+        await page.locator("#chat-composer-textarea").fill(beforeFixText);
+        await page.locator("button.submit-btn").click();
+        await expect(fixBtn).toBeVisible({ timeout: 15000 });
+        await expect(page.locator("#fix-input")).toBeVisible();
+      } finally {
+        fs.mkdirSync(info.staging_dir, { recursive: true });
+        for (const f of backedUpStaging) {
+          const dst = path.join(info.staging_dir, f);
+          const src = path.join(stagingBackupDir, f);
+          if (fs.existsSync(src)) {
+            fs.writeFileSync(dst, fs.readFileSync(src, "utf-8"), "utf-8");
+          }
+        }
+        fs.rmSync(stagingBackupDir, { recursive: true, force: true });
+      }
 
       const pausedState2 = await page.evaluate(async () => {
         const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
@@ -958,7 +984,6 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       const pausedRunId2 = String(pausedState2?.paused_run?.run_id || "");
       const oldInputId = String(pausedState2?.paused_run?.input_id || "");
 
-      restoreCore();
       const fixedText =
         "Observation: People often share calm morning rituals and updated UI fix sequence repeats across notes.";
       await page.locator("#fix-input").fill(fixedText);
@@ -985,6 +1010,82 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       }
     } finally {
       restoreCore();
+    }
+  });
+
+  test("BROKEN CORE RECOVERY: missing frontmatter pauses with file+header -> fix with BOM and no draft -> Retry passes pre-flight", async ({ page }) => {
+    expect(serverInfo).not.toBeNull();
+    const info = serverInfo!;
+    expect(info.vault_dir).toBeTruthy();
+
+    const coreDir = path.join(info.vault_dir!, "01 Core");
+    const coreFiles = fs.readdirSync(coreDir).filter((f) => f.endsWith(".md"));
+    expect(coreFiles.length).toBe(1);
+    const coreFileName = coreFiles[0];
+    const coreFilePath = path.join(coreDir, coreFileName);
+    const originalCoreContent = fs.readFileSync(coreFilePath, "utf-8");
+
+    try {
+      const statePromise = page.waitForResponse(
+        (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+        { timeout: 15000 }
+      );
+      await page.goto(info.url);
+      await statePromise;
+      await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
+
+      // Ensure Vault mode is active
+      const vaultTabOk = page.locator("button.tab-vault.ok");
+      if (!(await vaultTabOk.isVisible())) {
+        const pickPromise = page.waitForResponse(
+          (resp) => resp.url().includes("/api/folders/pick") && resp.request().method() === "POST",
+          { timeout: 15000 }
+        );
+        await page.locator("button.tab-test").click();
+        expect((await pickPromise).status()).toBe(200);
+      }
+      await expect(vaultTabOk).toBeVisible({ timeout: 15000 });
+
+      // Break the Core note: remove YAML frontmatter completely
+      fs.writeFileSync(coreFilePath, "# Core Research Anchor\n\nNo YAML frontmatter present.\n", "utf-8");
+
+      const obsText =
+        "Observation: People often share calm morning rituals and daily sequence repeats across community notes.";
+      await page.locator("#chat-composer-textarea").fill(obsText);
+      await page.locator("button.submit-btn").click();
+
+      const coreMsg = page.locator('[data-testid="core-error-message"]');
+      await expect(coreMsg).toBeVisible({ timeout: 15000 });
+      await expect(coreMsg).toContainText("core_frontmatter_malformed");
+      await expect(coreMsg).toContainText(`01 Core/${coreFileName}`);
+      await expect(coreMsg).toContainText("canonical_type: Core");
+      await expect(page.locator('[data-testid="core-fix-guidance"]')).toBeVisible();
+      await expect(page.locator("#fix-input")).toHaveCount(0);
+      await expect(page.locator(".safestop-card button").filter({ hasText: /Fix & Resume|اصلاح و ادامه/ })).toHaveCount(0);
+      await expect(page.locator("ol.timeline li:has-text('INGESTION')").first()).toHaveAttribute("data-state", "pending");
+
+      // Fix the Core file using UTF-8 BOM and omitting optional `draft` key
+      fs.writeFileSync(
+        coreFilePath,
+        "\uFEFF---\ntitle: Repaired Core Anchor\ncanonical_type: Core\n---\n\n# Repaired Core Anchor\n\nCalm morning rituals strengthen reflective self-awareness.\n",
+        "utf-8"
+      );
+
+      await page.locator(".safestop-card button").filter({ hasText: /Retry|تلاش مجدد/ }).click();
+      await expect(page.locator(".proposal-content")).toBeVisible({ timeout: 20000 });
+      await expect(page.locator("ol.timeline li:has-text('INGESTION')").first()).toHaveAttribute("data-state", "completed");
+
+      // Cancel active review cleanly so subsequent tests start idle
+      await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const hdr = { "X-LAE-Token": boot?.token || "", "Content-Type": "application/json" };
+        const st = await fetch("/api/state", { headers: hdr }).then((r) => r.json());
+        if (st?.active_run_id) {
+          await fetch("/api/cancel", { method: "POST", headers: hdr, body: JSON.stringify({ run_id: st.active_run_id }) });
+        }
+      });
+    } finally {
+      fs.writeFileSync(coreFilePath, originalCoreContent, "utf-8");
     }
   });
 });

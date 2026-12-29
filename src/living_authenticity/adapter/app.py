@@ -135,6 +135,53 @@ class _Pending:
         return self._result
 
 
+def _extract_safe_core_error_details(exc: BaseException) -> dict[str, Any] | None:
+    """Return a sanitized, privacy-safe structured Core error payload if present."""
+    raw = getattr(exc, "details", None)
+    if not isinstance(raw, dict):
+        return None
+    raw_file = raw.get("file", "")
+    raw_issues = raw.get("issues", ())
+    if not raw_file and not raw_issues:
+        return None
+    from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
+    safe_file = sanitize_diagnostic_text(str(raw_file), max_length=120) if raw_file else ""
+    safe_issues: list[dict[str, Any]] = []
+    if isinstance(raw_issues, (list, tuple)):
+        for item in raw_issues:
+            if not isinstance(item, dict):
+                continue
+            code = sanitize_diagnostic_text(str(item.get("code", "")), max_length=64)
+            if not code:
+                continue
+            entry: dict[str, Any] = {"code": code}
+            for str_key in ("actual", "folder"):
+                val = item.get(str_key)
+                if isinstance(val, str) and val:
+                    entry[str_key] = sanitize_diagnostic_text(val, max_length=80)
+            for list_key in ("files", "entries"):
+                vals = item.get(list_key)
+                if isinstance(vals, (list, tuple)) and vals:
+                    entry[list_key] = [
+                        sanitize_diagnostic_text(str(v), max_length=80)
+                        for v in vals
+                        if str(v).strip()
+                    ]
+            safe_issues.append(entry)
+    req_hdr = raw.get("required_header", "")
+    safe_hdr = (
+        "---\ncanonical_type: Core\n---"
+        if req_hdr == "---\ncanonical_type: Core\n---"
+        else ""
+    )
+    return {
+        "file": safe_file,
+        "issues": safe_issues,
+        "required_header": safe_hdr,
+    }
+
+
 class _PendingSyncApproval:
     """One pending human Vault sync approval decision, run-bound."""
 
@@ -1746,6 +1793,7 @@ class Launcher:
                             validation_result="FAILED",
                             stop_reason=safe_stop_reason,
                             errors=safe_errors,
+                            narrative_language=audit_language,
                             resumed_from_run_id=resumed_from_run_id,
                             resumed_from_record_id=resumed_from_record_id,
                         )
@@ -1815,6 +1863,7 @@ class Launcher:
                     is_core_error = False
                     err_cat = ""
                     recovery_opts = ["fix_input", "stop"]
+            core_error_details = _extract_safe_core_error_details(exc) if is_core_error else None
             with self._lock:
                 existing = self._reports.get(run_id, {})
                 rep = {
@@ -1853,6 +1902,8 @@ class Launcher:
                     "recovery_options": recovery_opts,
                     "timestamp": _utcnow(),
                 }
+                if core_error_details is not None:
+                    self._paused_run["core_error_details"] = core_error_details
                 if resumed_from_run_id:
                     self._paused_run["resumed_from_run_id"] = resumed_from_run_id
                 if resumed_from_record_id:
@@ -1870,6 +1921,8 @@ class Launcher:
             }
             if err_cat:
                 rej_ev["error_code"] = err_cat
+            if core_error_details is not None:
+                rej_ev["core_error_details"] = core_error_details
             self._sink(rej_ev)
         finally:
             with self._lock:
@@ -3126,7 +3179,7 @@ class Launcher:
                         raise AdapterError(
                             "validation_error",
                             f"semantic retrieval requested but dedicated Vault index for {active_vault_id} holds 0 vectors. Please synchronize the Vault first.",
-                            error_code="core_missing",
+                            error_code="vault_index_empty",
                         )
                     else:
                         raise AdapterError(
@@ -3247,7 +3300,7 @@ class Launcher:
                         raise AdapterError(
                             "validation_error",
                             f"semantic retrieval requested but dedicated Vault index for {active_vault_id} holds 0 vectors. Please synchronize the Vault first.",
-                            error_code="core_missing",
+                            error_code="vault_index_empty",
                         )
             except Exception as exc:
                 if not retrieval_val_emitted_failed:
@@ -4541,6 +4594,7 @@ class Launcher:
                         validation_result="FAILED",
                         stop_reason=safe_reason,
                         errors=safe_errs,
+                        narrative_language=self._audit_language,
                         resumed_from_run_id=prev_run_id,
                         resumed_from_record_id=prev_record_id,
                     )
@@ -4561,16 +4615,23 @@ class Launcher:
                     "audit_partition": "errors",
                 })
 
+            err_cat = getattr(c_err.category, "value", str(c_err.category))
+            core_error_details = _extract_safe_core_error_details(c_err)
             with self._lock:
                 if self._paused_run and self._paused_run.get("run_id") == prev_run_id:
                     if new_record_id:
                         self._paused_run["error_record_id"] = new_record_id
                     self._paused_run["error_message"] = safe_reason
-                    self._paused_run["error_category"] = getattr(c_err.category, "value", str(c_err.category))
+                    self._paused_run["error_code"] = err_cat
+                    self._paused_run["error_category"] = err_cat
+                    if core_error_details is not None:
+                        self._paused_run["core_error_details"] = core_error_details
+                    else:
+                        self._paused_run.pop("core_error_details", None)
                     self._paused_run["audit_persisted"] = audit_persisted
                     self._paused_run["recovering"] = False
 
-            self._sink({
+            retry_rej_ev: dict[str, Any] = {
                 "kind": "run_rejected",
                 "stage": "paused",
                 "run_id": prev_run_id,
@@ -4578,10 +4639,18 @@ class Launcher:
                 "outcome": "FAILED",
                 "terminal_outcome": "infrastructure_error",
                 "recovery_options": ["retry", "fix_core", "stop"],
-                "error_category": getattr(c_err.category, "value", str(c_err.category)),
+                "error_code": err_cat,
+                "error_category": err_cat,
                 "audit_persisted": audit_persisted,
-            })
-            raise AdapterError("validation_error", f"Core revalidation failed: {safe_reason}") from c_err
+            }
+            if core_error_details is not None:
+                retry_rej_ev["core_error_details"] = core_error_details
+            self._sink(retry_rej_ev)
+            raise AdapterError(
+                "validation_error",
+                f"Core revalidation failed: {safe_reason}",
+                error_code=err_cat,
+            ) from c_err
         except Exception:
             with self._lock:
                 if self._paused_run and self._paused_run.get("run_id") == prev_run_id:

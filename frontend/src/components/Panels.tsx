@@ -19,7 +19,8 @@ export function TranslateAction({
   sourceLang?: string;
 }) {
   const { state, liveTranslate } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   const [loading, setLoading] = useState(false);
   const [record, setRecord] = useState<TranslateResponse | null>(null);
   const [open, setOpen] = useState(false);
@@ -181,7 +182,8 @@ export function ProcessingResult() {
     liveDecideVaultSync,
   } = useStore();
 
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.run.proposal_body);
   const [draftTitle, setDraftTitle] = useState(state.run.proposal_title);
@@ -203,6 +205,25 @@ export function ProcessingResult() {
   const isClarification = state.inputOutcome === "NEEDS_CLARIFICATION";
   const hasSyncApproval = Boolean(pendingSyncApproval);
   const safeStop = !hasInputOutcome && !hasSyncApproval && (state.safeStop || (state.run.stopped && state.run.stop_reason));
+  const isCoreError = Boolean(
+    (state.inputErrorCode && state.inputErrorCode.startsWith("core_")) ||
+    (state.inputRecoveryOptions && state.inputRecoveryOptions.includes("fix_core"))
+  );
+  const coreDetails = state.coreErrorDetails ?? null;
+  const fallbackCoreHeader =
+    isCoreError &&
+    !coreDetails &&
+    state.inputErrorCode &&
+    [
+      "core_frontmatter_malformed",
+      "core_canonical_type_invalid",
+      "core_directory_missing",
+      "core_directory_empty",
+      "core_note_missing",
+      "core_note_empty",
+    ].includes(state.inputErrorCode)
+      ? "---\ncanonical_type: Core\n---"
+      : "";
 
   const isRunning =
     liveAvailable &&
@@ -462,13 +483,96 @@ export function ProcessingResult() {
             <span className="error-icon" aria-hidden="true">⚠</span>
             <div>
               <p className="err-title">{t("ui.safestop.title")}</p>
-              <p className="err-desc">
-                stage: <strong>{state.run.current_stage || "pipeline"}</strong>
-                {state.inputErrorCode && (
-                  <> · <code>{state.inputErrorCode}</code></>
-                )}
-                {" · "}reason: {localizedErrorMessage}
-              </p>
+              {isCoreError ? (
+                <div className="err-desc core-error-message" data-testid="core-error-message">
+                  <p style={{ margin: "0 0 0.35rem 0" }}>
+                    {state.inputErrorCode && (
+                      <code dir="ltr">{state.inputErrorCode}</code>
+                    )}
+                  </p>
+                  {coreDetails ? (
+                    <>
+                      {coreDetails.file && (
+                        <p style={{ margin: "0 0 0.25rem 0" }}>
+                          {t("ui.core.errorFile", { file: "" }).trim()}{" "}
+                          <code dir="ltr">{coreDetails.file}</code>
+                        </p>
+                      )}
+                      {coreDetails.issues && coreDetails.issues.length > 0 && (
+                        <div style={{ margin: "0.25rem 0" }}>
+                          <strong>{t("ui.core.errorIssues")}</strong>
+                          <ul style={{ margin: "0.25rem 0 0.35rem 1.25rem", padding: 0 }}>
+                            {coreDetails.issues.map((issue, idx) => {
+                              const issueKey = `ui.core.issue.${issue.code}`;
+                              const issueText = hasUiKey(issueKey)
+                                ? t(issueKey as UiKey, {
+                                    actual: issue.actual ?? "",
+                                    folder: issue.folder ?? "01 Core",
+                                    files: (issue.files ?? []).join(", "),
+                                    entries: (issue.entries ?? []).join(", "),
+                                  })
+                                : issue.code;
+                              return <li key={`${issue.code}-${idx}`}>{issueText}</li>;
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                      {coreDetails.required_header && (
+                        <div style={{ marginTop: "0.35rem" }}>
+                          <span>{t("ui.core.requiredHeader")}</span>
+                          <pre
+                            dir="ltr"
+                            className="core-required-header"
+                            style={{
+                              margin: "0.25rem 0 0 0",
+                              padding: "0.4rem 0.6rem",
+                              borderRadius: "4px",
+                              background: "rgba(255,255,255,0.06)",
+                              border: "1px solid var(--border-color, #444)",
+                              fontSize: "0.8rem",
+                              overflowX: "auto",
+                            }}
+                          >
+                            {coreDetails.required_header}
+                          </pre>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p style={{ margin: "0.25rem 0" }}>{localizedErrorMessage}</p>
+                      {fallbackCoreHeader && (
+                        <div style={{ marginTop: "0.35rem" }}>
+                          <span>{t("ui.core.requiredHeader")}</span>
+                          <pre
+                            dir="ltr"
+                            className="core-required-header"
+                            style={{
+                              margin: "0.25rem 0 0 0",
+                              padding: "0.4rem 0.6rem",
+                              borderRadius: "4px",
+                              background: "rgba(255,255,255,0.06)",
+                              border: "1px solid var(--border-color, #444)",
+                              fontSize: "0.8rem",
+                              overflowX: "auto",
+                            }}
+                          >
+                            {fallbackCoreHeader}
+                          </pre>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <p className="err-desc">
+                  stage: <strong>{state.run.current_stage || "pipeline"}</strong>
+                  {state.inputErrorCode && (
+                    <> · <code>{state.inputErrorCode}</code></>
+                  )}
+                  {" · "}reason: {localizedErrorMessage}
+                </p>
+              )}
             </div>
           </div>
           {state.safeStop && state.safeStop.userChoice !== "undecided" ? (
@@ -479,26 +583,34 @@ export function ProcessingResult() {
             </p>
           ) : (
             <>
-              <div className="safestop-fix-box">
-                <label htmlFor="fix-input">{t("ui.recovery.correctInputHeading")}</label>
-                <input
-                  id="fix-input"
-                  type="text"
-                  className="input-field"
-                  value={fixQueryInput}
-                  onChange={(e) => setFixQueryInput(e.target.value)}
-                  placeholder={t("ui.recovery.correctInputPlaceholder")}
-                />
-              </div>
+              {isCoreError ? (
+                <p className="safestop-core-guidance" data-testid="core-fix-guidance" style={{ margin: "0.5rem 0" }}>
+                  {t("ui.core.fixGuidance")}
+                </p>
+              ) : (
+                <div className="safestop-fix-box">
+                  <label htmlFor="fix-input">{t("ui.recovery.correctInputHeading")}</label>
+                  <input
+                    id="fix-input"
+                    type="text"
+                    className="input-field"
+                    value={fixQueryInput}
+                    onChange={(e) => setFixQueryInput(e.target.value)}
+                    placeholder={t("ui.recovery.correctInputPlaceholder")}
+                  />
+                </div>
+              )}
               <div className="safestop-actions">
                 {liveAvailable ? (
                   <>
                     <button type="button" className="btn approve" onClick={() => void liveRetry()}>
                       {t("ui.recovery.retry")}
                     </button>
-                    <button type="button" className="btn approve" onClick={() => void liveFix(fixQueryInput)}>
-                      {t("ui.recovery.fixResume")}
-                    </button>
+                    {!isCoreError && (
+                      <button type="button" className="btn approve" onClick={() => void liveFix(fixQueryInput)}>
+                        {t("ui.recovery.fixResume")}
+                      </button>
+                    )}
                     <button type="button" className="btn reject" onClick={() => void liveStop()}>
                       {t("ui.recovery.stopRun")}
                     </button>
@@ -873,7 +985,8 @@ export function ProcessingResult() {
 
 export function Journals() {
   const { state, liveAvailable, stepJournal, refreshJournals } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
 
   const [viewAllOpen, setViewAllOpen] = useState(false);
 
@@ -1108,7 +1221,8 @@ export function Journals() {
 
 export function Welcome() {
   const { state, setAppLanguage, setWelcomed } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   if (state.welcomed) return null;
 
   interface GuideItem {
@@ -1221,7 +1335,8 @@ export function Composer() {
     liveError,
     setRetrievalType,
   } = useStore();
-  const t = (k: Parameters<typeof translate>[1]) => translate(state.appLanguage, k);
+  const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+    translate(state.appLanguage, k, params);
   const semanticReady =
     state.resources.vector_db.validity === "configured_valid" &&
     state.resources.embedding_model.validity === "configured_valid";

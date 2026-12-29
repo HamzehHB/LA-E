@@ -131,6 +131,7 @@ const initialState: AppState = {
   inputOutcome: null,
   inputErrorCode: null,
   inputRecoveryOptions: [],
+  coreErrorDetails: null,
 };
 
 interface Store {
@@ -1368,6 +1369,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             inputOutcome: null,
             inputErrorCode: event.error_code ?? null,
             inputRecoveryOptions: event.recovery_options ?? ["retry", "fix_input", "stop"],
+            coreErrorDetails: event.core_error_details ?? null,
             safeStop: null,
             run: {
               ...s.run,
@@ -1390,6 +1392,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           inputOutcome: outcome,
           inputErrorCode: event.error_code ?? null,
           inputRecoveryOptions: event.recovery_options ?? ["fix_input", "stop"],
+          coreErrorDetails: null,
           ...(restoreDraft
             ? { composerOpen: true, composerText: s.lastSubmittedText }
             : {}),
@@ -1489,6 +1492,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       lastSubmittedText: inputText,
       inputOutcome: null,
       inputErrorCode: null,
+      coreErrorDetails: null,
     }));
     if (!live.available) {
       setLiveError("connection_unavailable");
@@ -1516,6 +1520,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       localHistoryTruncation: null,
       inputOutcome: null,
       inputErrorCode: null,
+      coreErrorDetails: null,
       run: {
         ...s.run,
         run_id: "",
@@ -1951,6 +1956,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           runEvents: [],
           inputOutcome: null,
           inputErrorCode: null,
+          coreErrorDetails: null,
           run: {
             ...IDLE_RUN,
             run_id: "",
@@ -2135,6 +2141,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             inputOutcome: null,
             inputErrorCode: null,
             inputRecoveryOptions: [],
+            coreErrorDetails: null,
             safeStop: null,
             run: {
               ...s.run,
@@ -2183,6 +2190,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               inputOutcome: null,
               inputErrorCode: null,
               inputRecoveryOptions: [],
+              coreErrorDetails: null,
               safeStop: null,
               run: {
                 ...s.run,
@@ -2233,6 +2241,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             ...s,
             inputErrorCode: null,
             inputRecoveryOptions: [],
+            coreErrorDetails: null,
             safeStop: {
               runId: s.run.run_id,
               stage: s.run.current_stage || "paused",
@@ -2795,6 +2804,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                     inputOutcome: null,
                     inputErrorCode: st.paused_run.error_code ?? null,
                     inputRecoveryOptions: st.paused_run.recovery_options ?? ["retry", "fix_input", "stop"],
+                    coreErrorDetails: st.paused_run.core_error_details ?? null,
                   }
                 : {}),
               run: st?.paused_run

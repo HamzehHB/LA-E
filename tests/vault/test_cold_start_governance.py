@@ -701,3 +701,127 @@ def test_scenario_23_no_false_successful_frontend_completion(tmp_path):
     assert rejected_events[0].get("terminal_outcome") == "infrastructure_error"
     assert rejected_events[0].get("outcome") == "FAILED"
     assert "retry" in rejected_events[0].get("recovery_options", [])
+
+
+# ==============================================================================
+# Scenario 24: Core UTF-8 BOM, optional draft, OS metadata, and single-shot multi-issue errors
+# ==============================================================================
+def test_scenario_24_core_utf8_bom_and_optional_draft_pass(tmp_path):
+    vault = tmp_path / "vault_bom_no_draft"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    core_file = core_dir / "Core Anchor.md"
+    core_file.write_bytes(
+        "\ufeff---\ntitle: BOM Anchor\ncanonical_type: Core\n---\n\nCore research thesis body.".encode("utf-8")
+    )
+
+    loaded = validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert loaded.canonical_type == "Core"
+    assert loaded.title == "BOM Anchor"
+    assert len(loaded.units) >= 1
+
+
+@pytest.mark.parametrize(
+    "fm_snippet",
+    [
+        "draft: true",
+        "status: draft",
+        'draft: "false"',
+        "draft: 1",
+        "draft: null",
+    ],
+)
+def test_scenario_25_core_draft_and_non_bool_rejected(tmp_path, fm_snippet):
+    vault = tmp_path / "vault_draft_variants"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        f"---\ncanonical_type: Core\n{fm_snippet}\n---\n\nCore thesis content.",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CoreResolutionError) as exc_info:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert exc_info.value.category == CoreFailureCategory.DRAFT_NOTE_REJECTED
+    assert "01 Core/core.md" in exc_info.value.message
+    assert "canonical_type: Core" in exc_info.value.message
+    assert exc_info.value.details["file"] == "01 Core/core.md"
+    assert exc_info.value.details["required_header"] == "---\ncanonical_type: Core\n---"
+
+
+def test_scenario_26_os_metadata_ignored_but_symlink_or_pdf_rejected(tmp_path, monkeypatch):
+    vault = tmp_path / "vault_os_meta"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        "---\ncanonical_type: Core\n---\n\nValid Core thesis.",
+        encoding="utf-8",
+    )
+    for name in ("desktop.ini", "Thumbs.db", ".DS_Store"):
+        (core_dir / name).write_text("meta", encoding="utf-8")
+
+    loaded = validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert loaded.canonical_type == "Core"
+
+    # A symlink/junction named desktop.ini must still fail closed with SECURITY_VIOLATION
+    from src.living_authenticity.knowledge.vault import core_validator as _cv
+    orig_is_link = _cv.is_symlink_or_junction
+
+    def _fake_is_link(p):
+        if Path(p).name.lower() == "desktop.ini":
+            return True
+        return orig_is_link(p)
+
+    monkeypatch.setattr(_cv, "is_symlink_or_junction", _fake_is_link)
+    with pytest.raises(CoreResolutionError) as exc_sec:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert exc_sec.value.category == CoreFailureCategory.SECURITY_VIOLATION
+
+
+def test_scenario_27_core_multi_issue_and_missing_frontmatter_single_message(tmp_path):
+    vault = tmp_path / "vault_multi_issue"
+    core_dir = vault / "01 Core"
+    core_dir.mkdir(parents=True)
+    core_file = core_dir / "Core Anchor.md"
+
+    # 1. Missing frontmatter names file, missing canonical_type: Core, and required header
+    core_file.write_text("# Core Anchor\nNo YAML header here.", encoding="utf-8")
+    with pytest.raises(CoreResolutionError) as exc_missing:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert exc_missing.value.category == CoreFailureCategory.FRONTMATTER_MALFORMED
+    assert "01 Core/Core Anchor.md" in exc_missing.value.message
+    assert "canonical_type: Core" in exc_missing.value.message
+    assert exc_missing.value.details["file"] == "01 Core/Core Anchor.md"
+    assert [i["code"] for i in exc_missing.value.details["issues"]] == ["missing_frontmatter"]
+    assert exc_missing.value.details["required_header"] == "---\ncanonical_type: Core\n---"
+
+    # 2. Multiple issues reported together in ONE message and structured details
+    core_file.write_text(
+        "---\ntitle: Broken Core\ndraft: true\nstatus: draft\n---\n\nCore body.",
+        encoding="utf-8",
+    )
+    with pytest.raises(CoreResolutionError) as exc_multi:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert exc_multi.value.category == CoreFailureCategory.CANONICAL_TYPE_INVALID
+    assert "01 Core/Core Anchor.md" in exc_multi.value.message
+    assert "missing canonical_type" in exc_multi.value.message
+    assert "draft: true" in exc_multi.value.message
+    assert "status: draft" in exc_multi.value.message
+    assert "canonical_type: Core" in exc_multi.value.message
+    issue_codes = [i["code"] for i in exc_multi.value.details["issues"]]
+    assert issue_codes == ["missing_canonical_type", "draft_true", "status_draft"]
+
+    # 3. Invalid canonical_type + non-boolean draft in ONE message
+    core_file.write_text(
+        '---\ncanonical_type: Observation\ndraft: "false"\n---\n\nCore body.',
+        encoding="utf-8",
+    )
+    with pytest.raises(CoreResolutionError) as exc_combo:
+        validate_and_load_core("personal_vault", vault_root=str(vault))
+    assert exc_combo.value.category == CoreFailureCategory.CANONICAL_TYPE_INVALID
+    assert "canonical_type='Observation'" in exc_combo.value.message
+    assert "draft='false'" in exc_combo.value.message
+    assert [i["code"] for i in exc_combo.value.details["issues"]] == [
+        "invalid_canonical_type",
+        "draft_non_boolean",
+    ]
