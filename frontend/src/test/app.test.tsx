@@ -76,6 +76,49 @@ describe("workflow timeline mapping (Invariant: real events only)", () => {
     expect(by.audit).not.toBe("completed");
   });
 
+  it("keeps INPUT stopped (never implicitly completed) when Stage 1 stop is followed by normal failed-partition audit_persisted", () => {
+    const seq: RunEvent[] = [
+      { kind: "run_started", run_id: "run-s1-stop", stage: "input", message: "run initiated", timestamp: "2026-12-30T00:00:00Z" },
+      { kind: "stage_started", run_id: "run-s1-stop", stage: "input", message: "validating input", timestamp: "2026-12-30T00:00:01Z" },
+      { kind: "stopped", run_id: "run-s1-stop", stage: "input", outcome: "NEEDS_CLARIFICATION", message: "insufficient letters", timestamp: "2026-12-30T00:00:02Z" },
+      { kind: "run_rejected", run_id: "run-s1-stop", stage: "input", outcome: "NEEDS_CLARIFICATION", error_code: "insufficient_letter_count", message: "insufficient letters", timestamp: "2026-12-30T00:00:03Z" },
+      {
+        kind: "audit_persisted",
+        run_id: "run-s1-stop",
+        stage: "audit",
+        message: "input clarification audit persisted",
+        timestamp: "2026-12-30T00:00:04Z",
+        audit_mode: "normal",
+        audit_partition: "failed",
+      },
+    ];
+    for (const current_stage of ["input", ""]) {
+      const stages = deriveWorkflow(
+        { run_id: "run-s1-stop", current_stage, stopped: true, status: "stopped", audit_status: "normal_persisted" },
+        seq,
+      );
+      const by = Object.fromEntries(stages.map((s) => [s.key, s.state]));
+      expect(by.input).toBe("stopped");
+      expect(by.ingestion).toBe("pending");
+      expect(by.audit).toBe("completed");
+      expect(by.output).toBe("pending");
+    }
+
+    const rejectedStages = deriveWorkflow(
+      { run_id: "run-s1-rej", current_stage: "input", stopped: true, status: "rejected", audit_status: "normal_persisted" },
+      seq.map((e) => ({
+        ...e,
+        run_id: "run-s1-rej",
+        ...(e.outcome ? { outcome: "REJECTED" as const } : {}),
+      })),
+    );
+    const byRej = Object.fromEntries(rejectedStages.map((s) => [s.key, s.state]));
+    expect(byRej.input).toBe("stopped");
+    expect(byRej.ingestion).toBe("pending");
+    expect(byRej.audit).toBe("completed");
+    expect(byRej.output).toBe("pending");
+  });
+
   it("a full executed run completes through OUTPUT", () => {
     const stages = deriveWorkflow(
       { run_id: "run-1", current_stage: "", stopped: false, status: "", audit_status: "normal_persisted" },

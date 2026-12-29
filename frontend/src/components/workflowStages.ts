@@ -1224,6 +1224,7 @@ export function deriveWorkflow(
   let sawCorePreflightCompleted = false;
   let sawIngestionStarted = false;
   let hasCoreError = false;
+  let stoppedAtInputStage = false;
 
   for (const e of events) {
     switch (e.kind) {
@@ -1324,6 +1325,12 @@ export function deriveWorkflow(
       case "error":
         stopped = true;
         if (
+          (e.stage === "input" || e.outcome === "NEEDS_CLARIFICATION") &&
+          !completed.has("input")
+        ) {
+          stoppedAtInputStage = true;
+        }
+        if (
           (e.kind === "run_rejected" || e.kind === "error") &&
           typeof e.error_code === "string" &&
           e.error_code.startsWith("core_")
@@ -1364,7 +1371,17 @@ export function deriveWorkflow(
   if (reviewRequired && approvalDecided && cancelledStage !== "human_review") {
     completed.add("human_review");
   }
-  if (completed.size > 0) completed.add("input");
+  // INPUT completes ONLY from an explicit backend stage_completed("input") event
+  // or when a genuine downstream operational stage (excluding cross-cutting audit/output)
+  // completed without an input-stage stop/rejection. Audit persistence alone
+  // (e.g., persisting a failed/clarification Stage 1 audit record) must NEVER
+  // implicitly mark INPUT as completed.
+  const hasDownstreamPipelineCompletion = Array.from(completed).some(
+    (k) => k !== "input" && k !== "audit" && k !== "output",
+  );
+  if (hasDownstreamPipelineCompletion && !stoppedAtInputStage) {
+    completed.add("input");
+  }
 
   // Precedence 2: Authoritative run.audit_status when no decisive audit event exists.
   // Invariant: A successful snapshot (normal_persisted) must NEVER override explicit failure evidence
@@ -1427,10 +1444,10 @@ export function deriveWorkflow(
     completed.delete("output");
   }
 
-  // Furthest reached index = last completed stage (in canonical order).
+  // Furthest reached index = last completed pipeline stage (excluding cross-cutting audit).
   let reached = -1;
   ORDER.forEach((k, i) => {
-    if (completed.has(k)) reached = i;
+    if (k !== "audit" && completed.has(k)) reached = i;
   });
 
   // Stop boundary index: precisely where the run halted
@@ -1440,7 +1457,9 @@ export function deriveWorkflow(
     !cancelledStage &&
     ((sawCorePreflightStarted && !sawCorePreflightCompleted) || hasCoreError);
   if (stopped && !stoppedAtCorePreflight) {
-    if (cancelledStage) {
+    if (stoppedAtInputStage) {
+      stopStageIndex = 0; // Stopped at input (even if cross-cutting audit succeeded)
+    } else if (cancelledStage) {
       stopStageIndex = ORDER.indexOf(cancelledStage);
     } else if (run.current_stage && STAGE_TO_TIMELINE[run.current_stage]) {
       stopStageIndex = ORDER.indexOf(STAGE_TO_TIMELINE[run.current_stage]);

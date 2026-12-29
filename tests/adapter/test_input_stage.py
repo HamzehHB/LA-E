@@ -2259,3 +2259,144 @@ def test_stop_paused_run_after_stage1_completion_not_misclassified_as_stage1_hal
     assert tr["status"] == "current"
     assert "Stage 1 Input Audit Narrative" not in tr["translated_text"]
     assert "Processing halted at Stage 1" not in tr["translated_text"]
+
+
+def test_api_run_fix_rejects_non_string_input_text_and_client_input_id_with_privacy_audit(tmp_path, monkeypatch):
+    """POST /api/run/fix rejects non-string input_text and client input_id fail-closed, audits without raw leaks, and preserves valid Fix & Resume."""
+    import time
+    from src.living_authenticity.adapter.server import LauncherServer
+    from tests.adapter.test_launcher_transport import _request
+
+    audit_dir = tmp_path / "fix_audit"
+    staging_dir = tmp_path / "fix_staging"
+    audit_dir.mkdir()
+    staging_dir.mkdir()
+
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_dir)}, "staging": {"root": str(staging_dir)}},
+        llm_config={"llm": {"provider": "disabled"}},
+        open_browser=False,
+    )
+    server = LauncherServer(launcher, port=0)
+    server.serve_in_thread()
+
+    orig_execute = launcher._execute_run
+    should_fail = [True]
+
+    def _cond_execute(*args, **kwargs):
+        if should_fail[0]:
+            raise RuntimeError("transient_pause_for_fix_test")
+        return orig_execute(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_execute_run", _cond_execute)
+    try:
+        initial_text = (
+            "Observation: Initial private research draft FIX_INIT_CANARY_442 paused before downstream "
+            "execution to verify strict Fix & Resume validation and audit privacy."
+        )
+        code_start, raw_start = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": initial_text,
+                "source_mode": "examples",
+                "source_type": "chat_input",
+                "input_type": "text",
+                "audit_language": "en",
+            },
+            token=launcher.token,
+        )
+        assert code_start == 202
+        paused_run_id = json.loads(raw_start)["run_id"]
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            with launcher._lock:
+                if launcher._paused_run and launcher._paused_run.get("run_id") == paused_run_id and not launcher._active_run_id:
+                    break
+            time.sleep(0.05)
+        assert launcher._paused_run is not None
+
+        # 1. Numeric input_text rejected with invalid_input_type
+        code_num, raw_num = _request(
+            server,
+            "POST",
+            "/api/run/fix",
+            body={"run_id": paused_run_id, "input_text": 123456},
+            token=launcher.token,
+        )
+        assert code_num == 400
+        assert json.loads(raw_num)["error"]["error_code"] == "invalid_input_type"
+
+        # 2. Object input_text rejected with invalid_input_type and zero raw payload leak
+        code_obj, raw_obj = _request(
+            server,
+            "POST",
+            "/api/run/fix",
+            body={"run_id": paused_run_id, "input_text": {"secret": "FIX_CANARY_OBJ_881"}},
+            token=launcher.token,
+        )
+        assert code_obj == 400
+        assert json.loads(raw_obj)["error"]["error_code"] == "invalid_input_type"
+        assert "FIX_CANARY_OBJ_881" not in raw_obj
+
+        # 3. Client-supplied input_id rejected with client_input_id_not_allowed
+        code_cid, raw_cid = _request(
+            server,
+            "POST",
+            "/api/run/fix",
+            body={"run_id": paused_run_id, "input_id": "inp-0123456789ab"},
+            token=launcher.token,
+        )
+        assert code_cid == 400
+        assert json.loads(raw_cid)["error"]["error_code"] == "client_input_id_not_allowed"
+
+        # Verify synchronous rejection audits exist without leaking private canary text
+        failed_log = audit_dir / "failed" / "audit.jsonl"
+        assert failed_log.is_file()
+        raw_failed = failed_log.read_text(encoding="utf-8")
+        assert "FIX_CANARY_OBJ_881" not in raw_failed
+        assert "FIX_INIT_CANARY_442" not in raw_failed
+        failed_recs = [json.loads(line) for line in raw_failed.splitlines() if line.strip()]
+        failed_codes = [r.get("validation_result") for r in failed_recs if r.get("resumed_from_run_id") == paused_run_id]
+        assert failed_codes.count("invalid_input_type") == 2
+        assert failed_codes.count("client_input_id_not_allowed") == 1
+
+        # Paused run remains intact and ready for valid recovery
+        assert launcher._paused_run is not None
+        assert launcher._paused_run.get("recovering") is False
+
+        # 4. Valid Fix & Resume succeeds cleanly
+        should_fail[0] = False
+        fixed_text = (
+            "Observation: Updated valid research phrasing accepted by Fix & Resume after previous "
+            "invalid payloads were safely rejected and audited."
+        )
+        code_ok, raw_ok = _request(
+            server,
+            "POST",
+            "/api/run/fix",
+            body={"run_id": paused_run_id, "input_text": fixed_text},
+            token=launcher.token,
+        )
+        assert code_ok == 202
+        ok_payload = json.loads(raw_ok)
+        assert ok_payload["accepted"] is True
+        assert ok_payload["resumed_from_run_id"] == paused_run_id
+
+        resumed_id = ok_payload["run_id"]
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            evs_ok = [e for e in launcher.events.since(0) if e.get("run_id") == resumed_id]
+            if any(e.get("stage") == "ingestion" and e.get("kind") == "stage_started" for e in evs_ok):
+                break
+            time.sleep(0.05)
+        try:
+            launcher.request_cancel(resumed_id)
+        except Exception:
+            pass
+        deadline = time.time() + 5.0
+        while launcher._active_run_id and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        server.shutdown()

@@ -612,7 +612,15 @@ def test_paused_run_recovery_provenance_matrix(tmp_path, monkeypatch):
             if failed_log.exists()
             else []
         )
-        assert len(failed_lines_after) == len(failed_lines_before)
+        # F-02: synchronous /api/run/fix rejections (voice_note, pdf, None) are audited without raw text
+        assert len(failed_lines_after) == len(failed_lines_before) + 3
+        new_audit_recs = [json.loads(line) for line in failed_lines_after[len(failed_lines_before):]]
+        assert [r.get("validation_result") for r in new_audit_recs] == [
+            "unsupported_source_type",
+            "unsupported_input_type",
+            "unsupported_input_type",
+        ]
+        assert all("Updated text" not in line for line in failed_lines_after[len(failed_lines_before):])
     finally:
         server.shutdown()
 
@@ -1625,3 +1633,79 @@ def test_execute_validated_run_token_mode_spoof_and_toctou_reverification(tmp_pa
     assert exc_toctou.value.error_code == "unsafe_path_boundary"
     evs_toctou = [e for e in launcher_a.events.since(0) if e.get("run_id") == "run-toctou"]
     assert not any(e.get("stage") == "ingestion" for e in evs_toctou)
+
+
+def test_retry_paused_run_core_failure_preserves_provenance_narrative_and_privacy(tmp_path):
+    """Core failure during retry_paused_run preserves historical provenance, generates localized narrative, leaks no raw text, and is not misclassified as Stage 1 failure."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    import pytest
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.governance.audit.narrative import _is_stage1_input_audit
+
+    vault_dir = tmp_path / "vault_no_core"
+    vault_dir.mkdir()
+    staging_dir = tmp_path / "staging_retry_core"
+    audit_dir = tmp_path / "audit_retry_core"
+    staging_dir.mkdir()
+    audit_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(audit_dir)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher._audit_language = "fa"
+
+    canary = "RETRY_CORE_PRIVATE_CANARY_9517"
+    valid_text = (
+        f"Observation: Private research reflection containing {canary} that completes Stage 1 "
+        "and then pauses on missing Core to verify Retry audit provenance and narrative."
+    )
+    expected_hash = hashlib.sha256(valid_text.encode("utf-8")).hexdigest()
+    expected_id = f"inp-{expected_hash[:12]}"
+    run_id = "run-retry-core-prov-1"
+
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=valid_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+        audit_language="fa",
+    )
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["input_provenance_stage"] == "stage1_completed"
+    first_err_rec_id = launcher._paused_run["error_record_id"]
+    assert first_err_rec_id
+
+    # Keep Core missing and retry -> must fail with Core error and preserve provenance + FA narrative
+    with pytest.raises(AdapterError) as exc_info:
+        launcher.retry_paused_run(run_id=run_id)
+    assert exc_info.value.error_code == "core_directory_missing"
+
+    err_log = audit_dir / "errors" / "audit.jsonl"
+    raw_log = err_log.read_text(encoding="utf-8")
+    assert canary not in raw_log
+    assert canary not in json.dumps(launcher.events.since(0), ensure_ascii=False)
+
+    recs = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+    retry_recs = [
+        r for r in recs
+        if r.get("resumed_from_run_id") == run_id and r.get("resumed_from_record_id") == first_err_rec_id
+    ]
+    assert len(retry_recs) == 1
+    rrec = retry_recs[0]
+    assert rrec["input_hash"] == expected_hash
+    assert rrec["input_hash_source"] == "input_provenance"
+    assert rrec["query_source"] == f"chat_input:{expected_id}"
+    assert f"input_id:{expected_id}" in rrec["provenance"]
+    assert "source_type:chat_input" in rrec["provenance"]
+    assert "input_type:text" in rrec["provenance"]
+    assert rrec["narrative_language"] == "fa"
+    assert "گزارش حسابرسی پیوسته و شفاف" in rrec["narrative"]
+    assert "گزارش حسابرسی مرحله ۱ ورودی" not in rrec["narrative"]
+    assert _is_stage1_input_audit(SimpleNamespace(**rrec)) is False

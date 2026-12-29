@@ -707,10 +707,12 @@ def _make_handler(launcher: Launcher):
                 raw_retrieval = data.get("retrieval_mode")
                 kwargs = {
                     "run_id": run_id,
-                    "input_text": str(raw_input) if raw_input is not None else None,
-                    "source_mode": str(raw_source) if raw_source is not None else None,
-                    "retrieval_mode": str(raw_retrieval) if raw_retrieval is not None else None,
+                    "input_text": raw_input,
+                    "source_mode": raw_source,
+                    "retrieval_mode": raw_retrieval,
                 }
+                if "input_id" in data:
+                    kwargs["input_id"] = data["input_id"]
                 if "source_type" in data:
                     kwargs["source_type"] = data["source_type"]
                 if "input_type" in data:

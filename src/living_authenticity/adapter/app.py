@@ -4803,20 +4803,51 @@ class Launcher:
                 )
             if auth_audit and audit_safe and Path(auth_audit).is_dir():
                 try:
+                    from dataclasses import replace as _dc_replace
+                    from src.living_authenticity.knowledge.governance.audit.narrative import (
+                        generate_lifecycle_narrative,
+                    )
                     from src.living_authenticity.knowledge.governance.audit.persistence import (
                         persist_record_resilient,
                     )
+                    hist_hash_raw = paused_snapshot.get("input_hash", "")
+                    hist_hash = (
+                        hist_hash_raw
+                        if isinstance(hist_hash_raw, str) and len(hist_hash_raw) == 64
+                        else ""
+                    )
+                    retry_prov_items: list[str] = [f"source_type:{hist_source_type}"]
+                    if hist_input_id:
+                        retry_prov_items.append(f"input_id:{hist_input_id}")
+                    if hist_input_type:
+                        retry_prov_items.append(f"input_type:{hist_input_type}")
+                    retry_query_source = (
+                        f"{hist_source_type}:{hist_input_id}"
+                        if hist_input_id
+                        else hist_source_type
+                    )
                     writer = AuditWriter(auth_audit)
-                    rec = AuditRecord(
+                    base_rec = AuditRecord(
+                        record_id="aud-" + uuid.uuid4().hex[:12],
                         run_id=prev_run_id,
                         operating_mode=src_mode,
+                        input_hash=hist_hash,
+                        input_hash_source="input_provenance" if hist_hash else "",
+                        query_source=retry_query_source,
                         terminal_outcome="infrastructure_error",
                         validation_result="FAILED",
                         stop_reason=safe_reason,
                         errors=safe_errs,
+                        provenance=tuple(retry_prov_items),
                         narrative_language=self._audit_language,
                         resumed_from_run_id=prev_run_id,
                         resumed_from_record_id=prev_record_id,
+                    )
+                    rec = _dc_replace(
+                        base_rec,
+                        narrative=generate_lifecycle_narrative(
+                            base_rec, language=self._audit_language
+                        ),
                     )
                     receipt = persist_record_resilient(writer, rec)
                     audit_persisted = bool(receipt.get("persisted", False))
@@ -4902,11 +4933,12 @@ class Launcher:
     def fix_paused_run(
         self,
         run_id: str = "",
-        input_text: str | None = None,
-        source_mode: str | None = None,
-        retrieval_mode: str | None = None,
+        input_text: object = None,
+        source_mode: object = None,
+        retrieval_mode: object = None,
         source_type: object = _UNSET,
         input_type: object = _UNSET,
+        input_id: object = _UNSET,
     ) -> dict:
         """Fix input or config for a paused/errored run and restart it."""
         from src.living_authenticity.knowledge.analysis.retrieval.strategy import (
@@ -4914,8 +4946,11 @@ class Launcher:
             UnsupportedStrategyError,
         )
         from src.living_authenticity.knowledge.input.processor import (
-            _sanitize_input_type,
-            _sanitize_source_type,
+            build_client_input_id_rejected_result,
+            build_invalid_input_type_result,
+            build_invalid_source_mode_result,
+            build_unsupported_input_type_result,
+            build_unsupported_source_result,
             is_input_type_allowed_for_source,
             is_supported_input_type,
             is_supported_source_type,
@@ -4947,30 +4982,118 @@ class Launcher:
         try:
             # Fail-closed historical provenance validation FIRST (Path 4 removed).
             hist_source_type, hist_input_type, hist_input_id = self._validate_paused_provenance(paused_snapshot)
-            if source_type is not _UNSET and not is_supported_source_type(source_type):
-                safe_src = _sanitize_source_type(source_type)
+            if input_id is not _UNSET:
+                rej = build_client_input_id_rejected_result(
+                    source_type=hist_source_type,
+                    input_type=hist_input_type,
+                    operating_mode=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    run_id="run-rej-" + uuid.uuid4().hex[:12],
+                )
+                self._audit_synchronous_input_rejection(
+                    run_id=rej.run_id,
+                    validation_result=rej,
+                    mode_value=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    resumed_from_run_id=prev_run_id,
+                    audit_language=self._audit_language,
+                )
                 raise AdapterError(
                     "validation_error",
-                    f"unsupported source_type '{safe_src}': only 'chat_input' is currently accepted",
+                    rej.reason,
+                    error_code="client_input_id_not_allowed",
+                )
+            if source_type is not _UNSET and not is_supported_source_type(source_type):
+                rej = build_unsupported_source_result(
+                    source_type=source_type,
+                    operating_mode=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    run_id="run-rej-" + uuid.uuid4().hex[:12],
+                )
+                self._audit_synchronous_input_rejection(
+                    run_id=rej.run_id,
+                    validation_result=rej,
+                    mode_value=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    resumed_from_run_id=prev_run_id,
+                    audit_language=self._audit_language,
+                )
+                raise AdapterError(
+                    "validation_error",
+                    rej.reason,
                     error_code="unsupported_source_type",
                 )
             if input_type is not _UNSET and (
                 not is_supported_input_type(input_type)
                 or not is_input_type_allowed_for_source(hist_source_type, input_type)
             ):
-                safe_type = _sanitize_input_type(input_type)
+                rej = build_unsupported_input_type_result(
+                    input_type=input_type,
+                    source_type=hist_source_type,
+                    operating_mode=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    run_id="run-rej-" + uuid.uuid4().hex[:12],
+                )
+                self._audit_synchronous_input_rejection(
+                    run_id=rej.run_id,
+                    validation_result=rej,
+                    mode_value=src_mode if isinstance(src_mode, str) else "",
+                    input_text=text if isinstance(text, str) else None,
+                    resumed_from_run_id=prev_run_id,
+                    audit_language=self._audit_language,
+                )
                 raise AdapterError(
                     "validation_error",
-                    f"unsupported input_type '{safe_type}': only 'text' is currently accepted",
+                    rej.reason,
                     error_code="unsupported_input_type",
                 )
             # Pre-validate before clearing paused state to preserve run on invalid corrections
-            if not isinstance(text, str) or not text.strip():
-                raise AdapterError("validation_error", "input_text is required and cannot be empty")
-            if src_mode not in SOURCE_MODES:
+            if not isinstance(text, str):
+                rej = build_invalid_input_type_result(
+                    input_text=text,
+                    source_type=hist_source_type,
+                    input_type=hist_input_type,
+                    operating_mode=src_mode if isinstance(src_mode, str) else "",
+                    run_id="run-rej-" + uuid.uuid4().hex[:12],
+                )
+                self._audit_synchronous_input_rejection(
+                    run_id=rej.run_id,
+                    validation_result=rej,
+                    mode_value=rej.operating_mode,
+                    input_text=text,
+                    resumed_from_run_id=prev_run_id,
+                    audit_language=self._audit_language,
+                )
                 raise AdapterError(
                     "validation_error",
-                    "source_mode must be one of: " + ", ".join(SOURCE_MODES))
+                    rej.reason,
+                    error_code="invalid_input_type",
+                )
+            if not text.strip():
+                raise AdapterError("validation_error", "input_text is required and cannot be empty")
+            if not isinstance(src_mode, str) or src_mode not in SOURCE_MODES:
+                rej = build_invalid_source_mode_result(
+                    source_mode=src_mode,
+                    source_type=hist_source_type,
+                    input_type=hist_input_type,
+                    input_text=text,
+                    run_id="run-rej-" + uuid.uuid4().hex[:12],
+                )
+                self._audit_synchronous_input_rejection(
+                    run_id=rej.run_id,
+                    validation_result=rej,
+                    mode_value=rej.operating_mode,
+                    input_text=text,
+                    resumed_from_run_id=prev_run_id,
+                    audit_language=self._audit_language,
+                )
+                raise AdapterError(
+                    "validation_error",
+                    rej.reason,
+                    error_code="invalid_source_mode",
+                )
+            if not isinstance(ret_mode, str):
+                raise AdapterError("validation_error", "retrieval_mode must be a string")
             try:
                 strategy_defn = RetrievalStrategyRegistry().validate(ret_mode)
                 effective_retrieval_mode = strategy_defn.name
