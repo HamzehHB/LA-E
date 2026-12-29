@@ -1304,3 +1304,324 @@ def test_safety_checks_pause_missing_audit_root_then_fix_config_and_retry_reache
             if not launcher._active_run_id:
                 break
         time.sleep(0.05)
+
+
+def test_validated_input_payload_seal_immutability_and_invariants(tmp_path):
+    """PathSafetyCheckResult is immutable; ValidatedInputPayload rejects unsealed, dict, wrong-token, and inconsistent results."""
+    from dataclasses import FrozenInstanceError
+    import hashlib
+    import pytest
+    from src.living_authenticity.knowledge.input.processor import (
+        InputEvaluationResult,
+        InputOutcome,
+        PathSafetyCheckResult,
+        SafetyCheckStatus,
+        ValidatedInputPayload,
+        build_validated_input_payload,
+        process_input,
+    )
+
+    valid_text = (
+        "Observation: Sufficient authentic English text used to verify sealed payload invariants "
+        "and safety-check token verification."
+    )
+    ev_examples = process_input(valid_text, source_type="chat_input", source_mode="examples", run_id="run-inv-ex")
+    assert ev_examples.valid and ev_examples.provenance is not None
+    ev_vault = process_input(valid_text, source_type="chat_input", source_mode="personal_vault", run_id="run-inv-pv")
+    assert ev_vault.valid and ev_vault.provenance is not None
+
+    tok = object()
+    other_tok = object()
+    ok_safety = PathSafetyCheckResult(
+        operating_mode="examples",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=("audit", "staging"),
+        disjoint_status=SafetyCheckStatus.PASSED,
+        audit_status=SafetyCheckStatus.PASSED,
+        staging_status=SafetyCheckStatus.PASSED,
+        _authority_token=tok,
+    )
+
+    # 1. PathSafetyCheckResult is immutable
+    with pytest.raises(FrozenInstanceError):
+        ok_safety.operating_mode = "personal_vault"  # type: ignore[misc]
+
+    # 2. Direct unsealed ValidatedInputPayload construction fails closed
+    with pytest.raises(ValueError, match="build_validated_input_payload"):
+        ValidatedInputPayload(
+            text=valid_text,
+            provenance=ev_examples.provenance,
+            validation_status="valid",
+            safety_check=ok_safety,
+            _seal=object(),
+        )
+
+    # 3. Ordinary dict/Mapping rejected
+    with pytest.raises(TypeError, match="PathSafetyCheckResult"):
+        build_validated_input_payload(
+            valid_text,
+            ev_examples,
+            {  # type: ignore[arg-type]
+                "operating_mode": "examples",
+                "configured_roles": ("audit", "staging"),
+                "disjoint_checked": True,
+                "audit_checked": True,
+                "staging_checked": True,
+            },
+            expected_safety_token=tok,
+        )
+
+    # 4. Missing or wrong authority token rejected
+    with pytest.raises(ValueError, match="authority token"):
+        build_validated_input_payload(valid_text, ev_examples, ok_safety, expected_safety_token=None)
+    with pytest.raises(ValueError, match="authority token"):
+        build_validated_input_payload(valid_text, ev_examples, ok_safety, expected_safety_token=other_tok)
+
+    # 5. Non-ACCEPTED evaluation rejected
+    short_ev = process_input("too short", source_type="chat_input", source_mode="examples", run_id="run-short")
+    with pytest.raises(ValueError, match="ACCEPTED"):
+        build_validated_input_payload("too short", short_ev, ok_safety, expected_safety_token=tok)
+
+    # 6. Mismatched text SHA-256 rejected
+    with pytest.raises(ValueError, match="SHA-256"):
+        build_validated_input_payload(valid_text + " tampered", ev_examples, ok_safety, expected_safety_token=tok)
+
+    # 7. Unknown or duplicate roles rejected
+    bad_role = PathSafetyCheckResult(
+        operating_mode="examples",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=("audit", "unknown_role"),
+        disjoint_status=SafetyCheckStatus.PASSED,
+        audit_status=SafetyCheckStatus.PASSED,
+        staging_status=SafetyCheckStatus.NOT_APPLICABLE,
+        _authority_token=tok,
+    )
+    with pytest.raises(ValueError, match="invalid role"):
+        build_validated_input_payload(valid_text, ev_examples, bad_role, expected_safety_token=tok)
+
+    dup_role = PathSafetyCheckResult(
+        operating_mode="examples",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=("audit", "audit"),
+        disjoint_status=SafetyCheckStatus.PASSED,
+        audit_status=SafetyCheckStatus.PASSED,
+        staging_status=SafetyCheckStatus.NOT_APPLICABLE,
+        _authority_token=tok,
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        build_validated_input_payload(valid_text, ev_examples, dup_role, expected_safety_token=tok)
+
+    # 8. Inconsistent check-vs-role statuses rejected
+    inconsistent_audit = PathSafetyCheckResult(
+        operating_mode="examples",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=("audit", "staging"),
+        disjoint_status=SafetyCheckStatus.PASSED,
+        audit_status=SafetyCheckStatus.NOT_APPLICABLE,
+        staging_status=SafetyCheckStatus.PASSED,
+        _authority_token=tok,
+    )
+    with pytest.raises(ValueError, match="audit_status"):
+        build_validated_input_payload(valid_text, ev_examples, inconsistent_audit, expected_safety_token=tok)
+
+    false_passed = PathSafetyCheckResult(
+        operating_mode="examples",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=(),
+        disjoint_status=SafetyCheckStatus.NOT_APPLICABLE,
+        audit_status=SafetyCheckStatus.NOT_APPLICABLE,
+        staging_status=SafetyCheckStatus.NOT_APPLICABLE,
+        _authority_token=tok,
+    )
+    with pytest.raises(ValueError, match="status is inconsistent"):
+        build_validated_input_payload(valid_text, ev_examples, false_passed, expected_safety_token=tok)
+
+    # 9. personal_vault rejects missing audit/staging or any NOT_APPLICABLE check
+    pv_no_audit = PathSafetyCheckResult(
+        operating_mode="personal_vault",
+        status=SafetyCheckStatus.PASSED,
+        configured_roles=("vault", "staging"),
+        disjoint_status=SafetyCheckStatus.PASSED,
+        audit_status=SafetyCheckStatus.NOT_APPLICABLE,
+        staging_status=SafetyCheckStatus.PASSED,
+        _authority_token=tok,
+    )
+    with pytest.raises(ValueError, match="personal_vault"):
+        build_validated_input_payload(valid_text, ev_vault, pv_no_audit, expected_safety_token=tok)
+
+    # 10. Valid payload delegates properties to InputProvenance without duplicating fields
+    payload = build_validated_input_payload(valid_text, ev_examples, ok_safety, expected_safety_token=tok)
+    assert payload.input_hash == hashlib.sha256(valid_text.encode("utf-8")).hexdigest()
+    assert payload.input_id == f"inp-{payload.input_hash[:12]}"
+    assert payload.source_type == "chat_input"
+    assert payload.input_type == "text"
+    assert payload.operating_mode == "examples"
+    assert payload.run_id == "run-inv-ex"
+    assert payload.configured_roles == ("audit", "staging")
+
+
+def test_option_a_safety_check_applicability_examples_and_personal_vault(tmp_path):
+    """Option A: examples preserves NOT_APPLICABLE when no roots configured, executes PASSED when configured, and never turns failed checks into NOT_APPLICABLE."""
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.input.processor import (
+        SafetyCheckStatus,
+        build_validated_input_payload,
+        process_input,
+    )
+    from tests.vault.test_vault_mode_e2e import create_synthetic_obsidian_vault
+
+    valid_text = (
+        "Observation: Option A applicability test verifying explicit distinction between PASSED "
+        "and NOT_APPLICABLE safety checks across operating modes."
+    )
+
+    # 1) examples with NO configured roots -> explicit NOT_APPLICABLE
+    ex_empty = Launcher(
+        paths={
+            "obsidian": {"vault": ""},
+            "vault": {"root": ""},
+            "staging": {"root": ""},
+            "audit": {"root": "", "passed": "", "failed": ""},
+            "vector_db": {"lancedb": "", "root": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    sr_empty = ex_empty._run_path_boundary_safety_checks("examples", ex_empty.paths())
+    assert sr_empty.status == SafetyCheckStatus.NOT_APPLICABLE
+    assert sr_empty.disjoint_status == SafetyCheckStatus.NOT_APPLICABLE
+    assert sr_empty.audit_status == SafetyCheckStatus.NOT_APPLICABLE
+    assert sr_empty.staging_status == SafetyCheckStatus.NOT_APPLICABLE
+    assert sr_empty.disjoint_checked is False
+    assert sr_empty.audit_checked is False
+    assert sr_empty.staging_checked is False
+    ev_ex_empty = process_input(valid_text, source_mode="examples", run_id="run-ex-na")
+    payload_na = build_validated_input_payload(
+        valid_text,
+        ev_ex_empty,
+        sr_empty,
+        expected_safety_token=ex_empty._safety_check_token,
+    )
+    assert payload_na.safety_check.status == SafetyCheckStatus.NOT_APPLICABLE
+
+    # 2) examples with configured disjoint staging + audit -> checks ACTUALLY execute and return PASSED
+    ex_audit = tmp_path / "ex_audit"
+    ex_staging = tmp_path / "ex_staging"
+    ex_audit.mkdir()
+    ex_staging.mkdir()
+    ex_cfg = Launcher(
+        paths={"audit": {"root": str(ex_audit)}, "staging": {"root": str(ex_staging)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    sr_cfg = ex_cfg._run_path_boundary_safety_checks("examples", ex_cfg.paths())
+    assert sr_cfg.status == SafetyCheckStatus.PASSED
+    assert sr_cfg.disjoint_status == SafetyCheckStatus.PASSED
+    assert sr_cfg.audit_status == SafetyCheckStatus.PASSED
+    assert sr_cfg.staging_status == SafetyCheckStatus.PASSED
+
+    # 3) examples with overlapping configured roots -> FAILS CLOSED (never NOT_APPLICABLE)
+    ov_dir = tmp_path / "ex_overlap"
+    ov_dir.mkdir()
+    ex_ov = Launcher(
+        paths={"audit": {"root": str(ov_dir)}, "staging": {"root": str(ov_dir)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    with pytest.raises(AdapterError) as exc_ov:
+        ex_ov._run_path_boundary_safety_checks("examples", ex_ov.paths())
+    assert exc_ov.value.error_code == "unsafe_path_boundary"
+
+    # 4) personal_vault with missing audit or staging root -> FAILS CLOSED before Stage 2
+    vault_dir = tmp_path / "pv_vault"
+    create_synthetic_obsidian_vault(vault_dir)
+    pv_missing = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": ""},
+            "audit": {"root": ""},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    with pytest.raises(AdapterError) as exc_pv:
+        pv_missing._run_path_boundary_safety_checks("personal_vault", pv_missing.paths())
+    assert exc_pv.value.error_code == "missing_audit_root"
+
+    pv_missing._run_thread("run-pv-missing", valid_text, "personal_vault")
+    pv_evs = [e for e in pv_missing.events.since(0) if e.get("run_id") == "run-pv-missing"]
+    assert not any(e.get("kind") == "stage_completed" and e.get("stage") == "input" for e in pv_evs)
+    assert not any(e.get("stage") == "ingestion" for e in pv_evs)
+
+
+def test_execute_validated_run_token_mode_spoof_and_toctou_reverification(tmp_path):
+    """Cross-instance tokens, mode mismatches, spoofed payloads, mismatched text, and TOCTOU overlaps fail closed before Stage 2."""
+    from types import SimpleNamespace
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.input.processor import (
+        build_validated_input_payload,
+        process_input,
+    )
+
+    audit_a = tmp_path / "a_audit"
+    staging_a = tmp_path / "a_staging"
+    audit_b = tmp_path / "b_audit"
+    staging_b = tmp_path / "b_staging"
+    for d in (audit_a, staging_a, audit_b, staging_b):
+        d.mkdir()
+
+    launcher_a = Launcher(
+        paths={"audit": {"root": str(audit_a)}, "staging": {"root": str(staging_a)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher_b = Launcher(
+        paths={"audit": {"root": str(audit_b)}, "staging": {"root": str(staging_b)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    valid_text = (
+        "Observation: Valid research statement verifying cross-instance token rejection, "
+        "operating-mode mismatch, and live TOCTOU safety re-check before ingestion."
+    )
+    ev = process_input(valid_text, source_mode="examples", run_id="run-xinst")
+    sr_a = launcher_a._run_path_boundary_safety_checks("examples", launcher_a.paths())
+    payload_a = build_validated_input_payload(
+        valid_text, ev, sr_a, expected_safety_token=launcher_a._safety_check_token
+    )
+
+    # 1. Cross-instance token rejected
+    with pytest.raises(AdapterError) as exc_xinst:
+        launcher_b._execute_validated_run(payload_a, run_id="run-xinst", mode_value="examples")
+    assert exc_xinst.value.error_code == "invalid_input_provenance"
+
+    # 2. Operating-mode mismatch rejected
+    with pytest.raises(AdapterError) as exc_mode:
+        launcher_a._execute_validated_run(payload_a, run_id="run-xinst", mode_value="personal_vault")
+    assert exc_mode.value.error_code == "invalid_input_provenance"
+
+    # 3. Duck-typed fake object rejected
+    fake_payload = SimpleNamespace(
+        text=valid_text,
+        provenance=ev.provenance,
+        safety_check=sr_a,
+        _seal=object(),
+    )
+    with pytest.raises(AdapterError) as exc_fake:
+        launcher_a._execute_validated_run(fake_payload, run_id="run-xinst", mode_value="examples")
+    assert exc_fake.value.error_code == "invalid_input_provenance"
+
+    # 4. Mismatched text passed alongside genuine validated_payload fails closed
+    with pytest.raises(AdapterError) as exc_txt:
+        launcher_a._execute_run(
+            "run-xinst",
+            valid_text + " swapped",
+            "examples",
+            input_provenance=payload_a.provenance,
+            validated_payload=payload_a,
+            emit_localization_status=False,
+        )
+    assert exc_txt.value.error_code == "invalid_input_provenance"
+
+    # 5. Live TOCTOU path re-verification: overlap introduced after payload mint still blocks Stage 2
+    launcher_a._session_destinations["staging"] = str(audit_a)
+    with pytest.raises(AdapterError) as exc_toctou:
+        launcher_a._execute_validated_run(payload_a, run_id="run-toctou", mode_value="examples")
+    assert exc_toctou.value.error_code == "unsafe_path_boundary"
+    evs_toctou = [e for e in launcher_a.events.since(0) if e.get("run_id") == "run-toctou"]
+    assert not any(e.get("stage") == "ingestion" for e in evs_toctou)

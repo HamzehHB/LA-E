@@ -12,7 +12,7 @@ It enforces:
 8. Audit privacy: never persists raw private input text into the audit log.
 """
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
 import re
@@ -33,6 +33,15 @@ MAX_INPUT_ID_LENGTH = 64
 MAX_SOURCE_TYPE_LENGTH = 64
 MAX_INPUT_TYPE_LENGTH = 64
 DEFAULT_MIN_LETTERS = 50
+VALID_SAFETY_ROLES = frozenset({
+    "vault",
+    "staging",
+    "audit",
+    "vector_db",
+    "embedding_model",
+    "local_llm",
+})
+_VALIDATION_SEAL = object()
 _INTERNAL_INPUT_ID_SENTINELS = frozenset({
     "inp-invalid",
     "inp-cancelled",
@@ -333,6 +342,49 @@ def build_invalid_source_mode_result(
     )
 
 
+def build_invalid_input_type_result(
+    input_text: object,
+    source_type: object = "chat_input",
+    input_type: object = "text",
+    operating_mode: object = "examples",
+    run_id: str = "",
+) -> "InputEvaluationResult":
+    """Construct a fail-closed InputEvaluationResult for a non-string input_text payload.
+
+    Never inspects or leaks raw payload contents; records only the Python type name.
+    """
+    safe_source = (
+        source_type
+        if is_supported_source_type(source_type)
+        else _sanitize_source_type(source_type)
+    )
+    safe_type = (
+        input_type
+        if is_supported_input_type(input_type)
+        else _sanitize_input_type(input_type)
+    )
+    safe_mode = operating_mode if isinstance(operating_mode, str) else ""
+    reason = f"input_text must be a string, got {type(input_text).__name__}"
+    return InputEvaluationResult(
+        outcome=InputOutcome.REJECTED,
+        valid=False,
+        can_proceed=False,
+        input_id="",
+        run_id=run_id,
+        source_type=safe_source,
+        operating_mode=safe_mode,
+        content_type=safe_type,
+        validation_status="invalid",
+        classification_category="structural_invalidity",
+        reason=reason,
+        error_code="invalid_input_type",
+        message_key="input.error.invalid_type",
+        recovery_options=(),
+        suggested_action="",
+        content_hash="",
+    )
+
+
 def count_letters(text: str) -> int:
     """Count authentic Unicode letters (NFC-normalized category L, excluding U+0640 Tatweel)."""
     if not isinstance(text, str):
@@ -360,6 +412,42 @@ class InputOutcome(str, Enum):
     ERROR = "ERROR"
 
 
+class SafetyCheckStatus(str, Enum):
+    PASSED = "passed"
+    NOT_APPLICABLE = "not_applicable"
+
+
+@dataclass(frozen=True)
+class PathSafetyCheckResult:
+    """Immutable result of Stage 1 path-boundary and root-eligibility checks.
+
+    ``_authority_token`` is an in-process contract guard against accidental
+    internal misuse and orchestration drift (e.g., passing an unverified dict
+    or mixing results across Launcher instances). It is NOT a cryptographic
+    boundary against arbitrary malicious code executing inside the Python process.
+    """
+
+    operating_mode: str
+    status: SafetyCheckStatus
+    configured_roles: tuple[str, ...]
+    disjoint_status: SafetyCheckStatus
+    audit_status: SafetyCheckStatus
+    staging_status: SafetyCheckStatus
+    _authority_token: object = field(repr=False, compare=False)
+
+    @property
+    def disjoint_checked(self) -> bool:
+        return self.disjoint_status == SafetyCheckStatus.PASSED
+
+    @property
+    def audit_checked(self) -> bool:
+        return self.audit_status == SafetyCheckStatus.PASSED
+
+    @property
+    def staging_checked(self) -> bool:
+        return self.staging_status == SafetyCheckStatus.PASSED
+
+
 @dataclass(frozen=True)
 class InputProvenance:
     """Provenance and identification metadata for submitted input."""
@@ -374,6 +462,191 @@ class InputProvenance:
     operating_mode: str
     run_id: str = ""
     input_type: str = ""
+
+
+@dataclass(frozen=True)
+class ValidatedInputPayload:
+    """Immutable Stage 1 output contract handed off to Stage 2 (INGESTION).
+
+    Wraps ``InputProvenance`` and ``PathSafetyCheckResult`` by composition
+    without duplicating provenance fields. ``_seal`` is an in-process contract
+    guard against accidental unsealed construction and orchestration bypass;
+    it is NOT a cryptographic boundary against hostile in-process Python code.
+    """
+
+    text: str
+    provenance: InputProvenance
+    validation_status: str
+    safety_check: PathSafetyCheckResult
+    _seal: object = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._seal is not _VALIDATION_SEAL:
+            raise ValueError(
+                "ValidatedInputPayload must be created via build_validated_input_payload()"
+            )
+        if not isinstance(self.provenance, InputProvenance):
+            raise TypeError("provenance must be an InputProvenance instance")
+        if not isinstance(self.safety_check, PathSafetyCheckResult):
+            raise TypeError("safety_check must be a PathSafetyCheckResult instance")
+        if self.validation_status != "valid":
+            raise ValueError(
+                f"validation_status must be 'valid', got {self.validation_status!r}"
+            )
+
+    @property
+    def input_id(self) -> str:
+        return self.provenance.input_id
+
+    @property
+    def input_hash(self) -> str:
+        return self.provenance.input_hash
+
+    @property
+    def source_type(self) -> str:
+        return self.provenance.source_type
+
+    @property
+    def input_type(self) -> str:
+        return self.provenance.input_type
+
+    @property
+    def operating_mode(self) -> str:
+        return self.provenance.operating_mode
+
+    @property
+    def run_id(self) -> str:
+        return self.provenance.run_id
+
+    @property
+    def configured_roles(self) -> tuple[str, ...]:
+        return self.safety_check.configured_roles
+
+
+def build_validated_input_payload(
+    text: str,
+    evaluation: "InputEvaluationResult",
+    safety_result: PathSafetyCheckResult,
+    *,
+    expected_safety_token: object,
+) -> ValidatedInputPayload:
+    """Construct a sealed ValidatedInputPayload after verifying all Stage 1 invariants.
+
+    The authority token and payload seal guard against accidental internal
+    misuse and orchestration drift; they are NOT a cryptographic defense
+    against hostile code already running in the same Python process.
+    """
+    if not isinstance(safety_result, PathSafetyCheckResult):
+        raise TypeError("safety_result must be a PathSafetyCheckResult instance")
+    if expected_safety_token is None or safety_result._authority_token is not expected_safety_token:
+        raise ValueError("safety_result carries a missing or invalid authority token")
+
+    if not isinstance(evaluation, InputEvaluationResult):
+        raise TypeError("evaluation must be an InputEvaluationResult instance")
+    if (
+        evaluation.outcome != InputOutcome.ACCEPTED
+        or evaluation.valid is not True
+        or evaluation.can_proceed is not True
+        or evaluation.validation_status != "valid"
+        or not isinstance(evaluation.provenance, InputProvenance)
+    ):
+        raise ValueError("evaluation must be an ACCEPTED, valid InputEvaluationResult with provenance")
+
+    prov = evaluation.provenance
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    try:
+        actual_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as exc:
+        raise ValueError("text must be valid UTF-8") from exc
+    if actual_hash != prov.input_hash:
+        raise ValueError("text SHA-256 does not match provenance.input_hash")
+
+    if not is_supported_source_type(prov.source_type):
+        raise ValueError(f"unsupported source_type in provenance: {prov.source_type!r}")
+    if not is_supported_input_type(prov.input_type) or not is_input_type_allowed_for_source(
+        prov.source_type, prov.input_type
+    ):
+        raise ValueError(f"unsupported input_type in provenance: {prov.input_type!r}")
+    if not is_valid_input_id(prov.input_id) or prov.input_id != f"inp-{prov.input_hash[:12]}":
+        raise ValueError("provenance.input_id is invalid or does not match provenance.input_hash")
+
+    if prov.operating_mode not in OPERATING_MODES:
+        raise ValueError(f"unsupported operating_mode in provenance: {prov.operating_mode!r}")
+    if safety_result.operating_mode != prov.operating_mode:
+        raise ValueError(
+            f"safety_result operating_mode ({safety_result.operating_mode!r}) does not match "
+            f"provenance operating_mode ({prov.operating_mode!r})"
+        )
+
+    roles = safety_result.configured_roles
+    if not isinstance(roles, tuple):
+        raise TypeError("safety_result.configured_roles must be a tuple")
+    if any(not isinstance(r, str) or r not in VALID_SAFETY_ROLES for r in roles):
+        raise ValueError("safety_result.configured_roles contains an invalid role name")
+    if len(set(roles)) != len(roles):
+        raise ValueError("safety_result.configured_roles contains duplicate role names")
+
+    for attr_name in ("status", "disjoint_status", "audit_status", "staging_status"):
+        if not isinstance(getattr(safety_result, attr_name), SafetyCheckStatus):
+            raise TypeError(f"safety_result.{attr_name} must be a SafetyCheckStatus")
+
+    expected_disjoint = (
+        SafetyCheckStatus.PASSED if len(roles) >= 2 else SafetyCheckStatus.NOT_APPLICABLE
+    )
+    expected_audit = (
+        SafetyCheckStatus.PASSED if "audit" in roles else SafetyCheckStatus.NOT_APPLICABLE
+    )
+    expected_staging = (
+        SafetyCheckStatus.PASSED if "staging" in roles else SafetyCheckStatus.NOT_APPLICABLE
+    )
+    expected_overall = (
+        SafetyCheckStatus.PASSED
+        if any(s == SafetyCheckStatus.PASSED for s in (expected_disjoint, expected_audit, expected_staging))
+        else SafetyCheckStatus.NOT_APPLICABLE
+    )
+    if safety_result.disjoint_status != expected_disjoint:
+        raise ValueError("safety_result.disjoint_status is inconsistent with configured_roles")
+    if safety_result.audit_status != expected_audit:
+        raise ValueError("safety_result.audit_status is inconsistent with configured_roles")
+    if safety_result.staging_status != expected_staging:
+        raise ValueError("safety_result.staging_status is inconsistent with configured_roles")
+    if safety_result.status != expected_overall:
+        raise ValueError("safety_result.status is inconsistent with component check statuses")
+
+    if prov.operating_mode == "personal_vault":
+        if (
+            "audit" not in roles
+            or "staging" not in roles
+            or safety_result.status != SafetyCheckStatus.PASSED
+            or safety_result.disjoint_status != SafetyCheckStatus.PASSED
+            or safety_result.audit_status != SafetyCheckStatus.PASSED
+            or safety_result.staging_status != SafetyCheckStatus.PASSED
+        ):
+            raise ValueError(
+                "personal_vault mode requires audit and staging roots and all path checks PASSED"
+            )
+    elif safety_result.status == SafetyCheckStatus.NOT_APPLICABLE:
+        if (
+            prov.operating_mode != "examples"
+            or safety_result.disjoint_status != SafetyCheckStatus.NOT_APPLICABLE
+            or safety_result.audit_status != SafetyCheckStatus.NOT_APPLICABLE
+            or safety_result.staging_status != SafetyCheckStatus.NOT_APPLICABLE
+            or "audit" in roles
+            or "staging" in roles
+            or len(roles) >= 2
+        ):
+            raise ValueError(
+                "NOT_APPLICABLE safety result is permitted only in examples mode when no path checks apply"
+            )
+
+    return ValidatedInputPayload(
+        text=text,
+        provenance=prov,
+        validation_status="valid",
+        safety_check=safety_result,
+        _seal=_VALIDATION_SEAL,
+    )
 
 
 @dataclass(frozen=True)

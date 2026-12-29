@@ -352,6 +352,11 @@ class Launcher:
         # Per-launch, memory-only credentials (never logged/persisted).
         self.token = secrets.token_urlsafe(32)
         self.instance_id = f"inst-{uuid.uuid4().hex[:12]}"
+        # Per-instance in-process capability token minted exclusively on
+        # successful completion of _run_path_boundary_safety_checks().
+        # Guards against accidental internal misuse / orchestration drift;
+        # NOT a cryptographic boundary against hostile in-process Python code.
+        self._safety_check_token = object()
         # Run-scoped cancellation flags (memory only). A run_id present in
         # this set means the user requested cancellation; the run observes
         # it at the next safe boundary and must not execute afterwards.
@@ -896,12 +901,17 @@ class Launcher:
             "local_llm": self._configured_path_for("local_llm", cfg),
         }
 
-    def _run_path_boundary_safety_checks(self, mode_value: str, paths: dict) -> dict:
+    def _run_path_boundary_safety_checks(self, mode_value: str, paths: dict):
         """Validate configured root presence, disjointness, and eligibility (fail-closed).
 
-        Returns a privacy-safe summary containing only role labels and boolean flags;
-        never returns raw absolute filesystem paths.
+        Returns an immutable ``PathSafetyCheckResult`` containing only role labels,
+        explicit check applicability/outcome statuses, and this Launcher's private
+        in-process authority token; never returns raw absolute filesystem paths.
         """
+        from src.living_authenticity.knowledge.input.processor import (
+            PathSafetyCheckResult,
+            SafetyCheckStatus,
+        )
         from src.living_authenticity.knowledge.integration.guard import (
             resolve_data_root,
             resolve_guarded_roots,
@@ -909,7 +919,7 @@ class Launcher:
 
         roots = self._resolve_configured_roots(paths)
         all_roles = ("vault", "staging", "audit", "vector_db", "embedding_model", "local_llm")
-        configured_roles = [role for role in all_roles if roots[role]]
+        configured_roles = tuple(role for role in all_roles if roots[role])
         if mode_value == "personal_vault":
             if not roots["audit"]:
                 raise AdapterError(
@@ -923,13 +933,12 @@ class Launcher:
                     "personal_vault mode requires a configured staging.root before Stage 2",
                     error_code="missing_staging_root",
                 )
-        disjoint_checked = False
+        disjoint_status = SafetyCheckStatus.NOT_APPLICABLE
         non_empty_roots = [v for v in roots.values() if v]
         if len(non_empty_roots) >= 2:
             from src.living_authenticity.knowledge.integration.guard import (
                 check_roots_disjoint,
             )
-            disjoint_checked = True
             disjoint_ok, disjoint_reason, _dcheck = check_roots_disjoint(
                 staging_root=roots["staging"],
                 audit_root=roots["audit"],
@@ -944,10 +953,10 @@ class Launcher:
                     f"unsafe path boundary: {disjoint_reason}",
                     error_code="unsafe_path_boundary",
                 )
+            disjoint_status = SafetyCheckStatus.PASSED
         data_root = resolve_data_root(paths)
-        audit_checked = False
+        audit_status = SafetyCheckStatus.NOT_APPLICABLE
         if roots["audit"]:
-            audit_checked = True
             audit_safe, audit_reason = self._validate_audit_root_safe(roots["audit"], paths)
             if not audit_safe:
                 raise AdapterError(
@@ -955,7 +964,8 @@ class Launcher:
                     f"unsafe audit path boundary: {audit_reason}",
                     error_code="unsafe_path_boundary",
                 )
-        staging_checked = False
+            audit_status = SafetyCheckStatus.PASSED
+        staging_status = SafetyCheckStatus.NOT_APPLICABLE
         if roots["staging"]:
             from contextlib import nullcontext
             from src.living_authenticity.knowledge.integration.guard import (
@@ -963,7 +973,6 @@ class Launcher:
                 authorized_test_mode,
                 check_staging_eligible,
             )
-            staging_checked = True
             st_auth_ctx: ContextManager[TestOutputAuthorizationToken | None] = nullcontext()
             if self._is_test_mode and self._test_authorizer_factory is not None:
                 st_auth_ctx = authorized_test_mode(
@@ -984,13 +993,24 @@ class Launcher:
                     f"unsafe staging path boundary: {staging_reason}",
                     error_code="unsafe_path_boundary",
                 )
-        return {
-            "mode": mode_value,
-            "configured_roles": configured_roles,
-            "disjoint_checked": disjoint_checked,
-            "audit_checked": audit_checked,
-            "staging_checked": staging_checked,
-        }
+            staging_status = SafetyCheckStatus.PASSED
+        overall_status = (
+            SafetyCheckStatus.PASSED
+            if any(
+                st == SafetyCheckStatus.PASSED
+                for st in (disjoint_status, audit_status, staging_status)
+            )
+            else SafetyCheckStatus.NOT_APPLICABLE
+        )
+        return PathSafetyCheckResult(
+            operating_mode=mode_value,
+            status=overall_status,
+            configured_roles=configured_roles,
+            disjoint_status=disjoint_status,
+            audit_status=audit_status,
+            staging_status=staging_status,
+            _authority_token=self._safety_check_token,
+        )
 
     def _validate_audit_root_safe(
         self, audit_root: str, paths: dict | None = None
@@ -1177,6 +1197,7 @@ class Launcher:
         """
         from src.living_authenticity.knowledge.input.processor import (
             build_client_input_id_rejected_result,
+            build_invalid_input_type_result,
             build_invalid_source_mode_result,
             build_unsupported_input_type_result,
             build_unsupported_source_result,
@@ -1248,9 +1269,24 @@ class Launcher:
                 error_code="client_input_id_not_allowed",
             )
         if not isinstance(input_text, str):
+            rej = build_invalid_input_type_result(
+                input_text=input_text,
+                source_type=source_type,
+                input_type=input_type,
+                operating_mode=source_mode,
+                run_id="run-rej-" + uuid.uuid4().hex[:12],
+            )
+            self._audit_synchronous_input_rejection(
+                run_id=rej.run_id,
+                validation_result=rej,
+                mode_value=rej.operating_mode,
+                input_text=input_text,
+                resumed_from_run_id=resumed_from_run_id,
+                audit_language=audit_language if audit_language in LANGUAGE_MODES else "en",
+            )
             raise AdapterError(
                 "validation_error",
-                f"input_text must be a string, got {type(input_text).__name__}",
+                rej.reason,
                 error_code="invalid_input_type",
             )
         if not isinstance(source_mode, str) or source_mode not in SOURCE_MODES:
@@ -1291,7 +1327,9 @@ class Launcher:
                 raise AdapterError(
                     "validation_error",
                     "%s must be one of: %s"
-                    % (name, ", ".join(LANGUAGE_MODES)))
+                    % (name, ", ".join(LANGUAGE_MODES)),
+                    error_code="invalid_language_code",
+                )
         with self._lock:
             if self._active_run_id:
                 raise AdapterError("processing_error",
@@ -1409,13 +1447,17 @@ class Launcher:
                     input_id=None, resumed_from_run_id="", resumed_from_record_id="",
                     input_type="text"):
         from src.living_authenticity.knowledge.input.processor import (
+            build_validated_input_payload,
             process_input,
             InputEvaluationResult,
             InputOutcome,
+            SafetyCheckStatus,
         )
 
+        prov = None
         resolved_input_id = input_id
         input_prov_stage = "pre_input_validated"
+        stage1_safety_failed = False
 
         try:
             from contextlib import nullcontext
@@ -1491,6 +1533,17 @@ class Launcher:
                 self._sink({"kind": "stage_started", "stage": "input",
                             "message": "validating input and establishing provenance",
                             "run_id": run_id})
+
+                # Knowledge-language contract (honest): emit once per Stage 1 run
+                # so accepted, rejected, and clarification runs all record active
+                # language alignment and translator availability.
+                self._sink(
+                    self._build_localization_status_event(
+                        run_id=run_id,
+                        staging_language=staging_language,
+                        audit_language=audit_language,
+                    )
+                )
 
                 input_result = process_input(
                     input_text,
@@ -1645,8 +1698,9 @@ class Launcher:
                     "message": f"verifying initial path safety checks (mode: {mode_value})",
                 })
                 try:
-                    safety_summary = self._run_path_boundary_safety_checks(mode_value, self.paths())
+                    safety_result = self._run_path_boundary_safety_checks(mode_value, self.paths())
                 except AdapterError as safety_exc:
+                    stage1_safety_failed = True
                     err_code = safety_exc.error_code or "unsafe_path_boundary"
                     self._sink({
                         "kind": "status",
@@ -1666,13 +1720,8 @@ class Launcher:
                         "message": safety_exc.message,
                     })
                     raise
-                roles_label = ", ".join(safety_summary["configured_roles"]) or "none"
-                any_check_ran = bool(
-                    safety_summary["disjoint_checked"]
-                    or safety_summary["audit_checked"]
-                    or safety_summary["staging_checked"]
-                )
-                if any_check_ran:
+                roles_label = ", ".join(safety_result.configured_roles) or "none"
+                if safety_result.status == SafetyCheckStatus.PASSED:
                     self._sink({
                         "kind": "status",
                         "stage": "input",
@@ -1680,7 +1729,7 @@ class Launcher:
                         "phase": "completed",
                         "run_id": run_id,
                         "checked": "path_boundaries_and_root_eligibility",
-                        "observed": f"mode={mode_value}, roots={roles_label}, disjoint_checked={safety_summary['disjoint_checked']}",
+                        "observed": f"mode={mode_value}, roots={roles_label}, disjoint_checked={safety_result.disjoint_checked}",
                         "rule": "disjoint roots; valid audit/staging eligibility; personal_vault requires audit and staging roots",
                         "result": "passed",
                         "reason": "all applicable path boundary checks passed",
@@ -1689,9 +1738,9 @@ class Launcher:
                         "trace_data": {
                             "operating_mode": mode_value,
                             "roots": roles_label,
-                            "disjoint_checked": safety_summary["disjoint_checked"],
-                            "audit_checked": safety_summary["audit_checked"],
-                            "staging_checked": safety_summary["staging_checked"],
+                            "disjoint_checked": safety_result.disjoint_checked,
+                            "audit_checked": safety_result.audit_checked,
+                            "staging_checked": safety_result.staging_checked,
                         },
                         "message": f"initial safety checks passed (mode: {mode_value}, roots: {roles_label})",
                     })
@@ -1719,6 +1768,13 @@ class Launcher:
                         "message": f"initial safety checks not applicable: no path boundary checks ran (mode: {mode_value}, roots: {roles_label})",
                     })
 
+                validated_payload = build_validated_input_payload(
+                    text=input_text,
+                    evaluation=input_result,
+                    safety_result=safety_result,
+                    expected_safety_token=self._safety_check_token,
+                )
+
                 self._sink({"kind": "stage_completed", "stage": "input",
                             "message": f"input accepted (id={prov.input_id}, type={prov.input_type}, bytes={prov.byte_length})",
                             "run_id": run_id,
@@ -1729,12 +1785,14 @@ class Launcher:
                             "byte_length": prov.byte_length,
                             "outcome": "ACCEPTED"})
 
-                report = self._execute_run(
-                    run_id, input_text, mode_value,
+                input_prov_stage = "stage1_completed"
+                report = self._execute_validated_run(
+                    validated_payload,
+                    run_id=run_id,
+                    mode_value=mode_value,
                     retrieval_mode=retrieval_mode,
                     staging_language=staging_language,
                     audit_language=audit_language,
-                    input_provenance=prov,
                     resumed_from_run_id=resumed_from_run_id,
                     resumed_from_record_id=resumed_from_record_id,
                 )
@@ -1760,6 +1818,59 @@ class Launcher:
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
                 exc, stage="infrastructure", category="operational_error"
             )
+            stage1_safety_codes = (
+                "missing_audit_root",
+                "missing_staging_root",
+                "unsafe_path_boundary",
+            )
+            core_validator_mod = sys.modules.get(
+                "src.living_authenticity.knowledge.vault.core_validator"
+            )
+            core_resolution_err_cls = (
+                getattr(core_validator_mod, "CoreResolutionError", None)
+                if core_validator_mod is not None
+                else None
+            )
+            if isinstance(exc, AdapterError) and exc.error_code:
+                err_cat = exc.error_code
+                is_core_error = err_cat.startswith("core_")
+                is_safety_path_error = err_cat in stage1_safety_codes
+                if is_core_error:
+                    recovery_opts = ["retry", "fix_core", "stop"]
+                elif is_safety_path_error:
+                    recovery_opts = ["retry", "stop"]
+                else:
+                    recovery_opts = ["fix_input", "stop"]
+            elif core_resolution_err_cls is not None and isinstance(exc, core_resolution_err_cls):
+                is_core_error = True
+                is_safety_path_error = False
+                cat_obj = getattr(exc, "category", None)
+                err_cat = str(getattr(cat_obj, "value", cat_obj or ""))
+                recovery_opts = ["retry", "fix_core", "stop"]
+            else:
+                ec_attr = getattr(exc, "error_code", "")
+                cat_attr = getattr(exc, "category", None)
+                if ec_attr:
+                    err_cat = str(ec_attr)
+                    is_core_error = err_cat.startswith("core_")
+                    is_safety_path_error = err_cat in stage1_safety_codes
+                    if is_core_error:
+                        recovery_opts = ["retry", "fix_core", "stop"]
+                    elif is_safety_path_error:
+                        recovery_opts = ["retry", "stop"]
+                    else:
+                        recovery_opts = ["fix_input", "stop"]
+                elif cat_attr is not None:
+                    is_core_error = True
+                    is_safety_path_error = False
+                    err_cat = str(getattr(cat_attr, "value", cat_attr))
+                    recovery_opts = ["retry", "fix_core", "stop"]
+                else:
+                    is_core_error = False
+                    is_safety_path_error = False
+                    err_cat = ""
+                    recovery_opts = ["fix_input", "stop"]
+
             if getattr(exc, "_sync_audit_handled", False):
                 audit_persisted = bool(getattr(exc, "_sync_audit_persisted", False))
                 error_rec_id = str(getattr(exc, "_sync_audit_record_id", "") or "")
@@ -1780,22 +1891,48 @@ class Launcher:
                     )
                 if authorized_audit and audit_safe and Path(authorized_audit).is_dir():
                     try:
+                        from dataclasses import replace as _dc_replace
                         from src.living_authenticity.knowledge.governance.audit import AuditWriter
+                        from src.living_authenticity.knowledge.governance.audit.narrative import (
+                            generate_lifecycle_narrative,
+                        )
                         from src.living_authenticity.knowledge.governance.audit.outcome import AuditRecord
                         from src.living_authenticity.knowledge.governance.audit.persistence import (
                             validate_persistence_receipt,
                         )
                         writer = AuditWriter(authorized_audit)
-                        rec = AuditRecord(
+                        rec_input_hash = prov.input_hash if prov is not None else ""
+                        rec_input_hash_source = "input_provenance" if prov is not None and prov.input_hash else ""
+                        rec_query_source = f"{prov.source_type}:{prov.input_id}" if prov is not None else ""
+                        rec_provenance = (
+                            (
+                                f"source_type:{prov.source_type}",
+                                f"input_id:{prov.input_id}",
+                                f"input_type:{prov.input_type}",
+                            )
+                            if prov is not None
+                            else ()
+                        )
+                        rec_validation_result = err_cat if is_safety_path_error and err_cat else "FAILED"
+                        base_rec = AuditRecord(
+                            record_id="aud-" + uuid.uuid4().hex[:12],
                             run_id=run_id,
                             operating_mode=mode_value,
+                            input_hash=rec_input_hash,
+                            input_hash_source=rec_input_hash_source,
+                            query_source=rec_query_source,
                             terminal_outcome="infrastructure_error",
-                            validation_result="FAILED",
+                            validation_result=rec_validation_result,
                             stop_reason=safe_stop_reason,
                             errors=safe_errors,
+                            provenance=rec_provenance,
                             narrative_language=audit_language,
                             resumed_from_run_id=resumed_from_run_id,
                             resumed_from_record_id=resumed_from_record_id,
+                        )
+                        rec = _dc_replace(
+                            base_rec,
+                            narrative=generate_lifecycle_narrative(base_rec, language=audit_language),
                         )
                         receipt = writer.append(rec)
                         is_valid, _ = validate_persistence_receipt(
@@ -1831,38 +1968,6 @@ class Launcher:
                         "audit_partition": "errors",
                     })
 
-            core_validator_mod = sys.modules.get(
-                "src.living_authenticity.knowledge.vault.core_validator"
-            )
-            core_resolution_err_cls = (
-                getattr(core_validator_mod, "CoreResolutionError", None)
-                if core_validator_mod is not None
-                else None
-            )
-            if isinstance(exc, AdapterError) and exc.error_code:
-                is_core_error = exc.error_code.startswith("core_")
-                err_cat = exc.error_code
-                recovery_opts = ["retry", "fix_core", "stop"] if is_core_error else ["fix_input", "stop"]
-            elif core_resolution_err_cls is not None and isinstance(exc, core_resolution_err_cls):
-                is_core_error = True
-                cat_obj = getattr(exc, "category", None)
-                err_cat = str(getattr(cat_obj, "value", cat_obj or ""))
-                recovery_opts = ["retry", "fix_core", "stop"]
-            else:
-                ec_attr = getattr(exc, "error_code", "")
-                cat_attr = getattr(exc, "category", None)
-                if ec_attr:
-                    err_cat = str(ec_attr)
-                    is_core_error = err_cat.startswith("core_")
-                    recovery_opts = ["retry", "fix_core", "stop"] if is_core_error else ["fix_input", "stop"]
-                elif cat_attr is not None:
-                    is_core_error = True
-                    err_cat = str(getattr(cat_attr, "value", cat_attr))
-                    recovery_opts = ["retry", "fix_core", "stop"]
-                else:
-                    is_core_error = False
-                    err_cat = ""
-                    recovery_opts = ["fix_input", "stop"]
             core_error_details = _extract_safe_core_error_details(exc) if is_core_error else None
             with self._lock:
                 existing = self._reports.get(run_id, {})
@@ -1892,7 +1997,9 @@ class Launcher:
                     "source_type": source_type,
                     "input_type": input_type,
                     "input_id": resolved_input_id,
+                    "input_hash": prov.input_hash if prov is not None else "",
                     "input_provenance_stage": input_prov_stage,
+                    "stage1_safety_halt": stage1_safety_failed,
                     "source_mode": mode_value,
                     "retrieval_mode": retrieval_mode,
                     "error": type(exc).__name__,
@@ -1919,6 +2026,9 @@ class Launcher:
                 "recovery_options": recovery_opts,
                 "error_category": err_cat,
             }
+            if prov is not None:
+                rej_ev["input_id"] = prov.input_id
+                rej_ev["input_hash"] = prov.input_hash
             if err_cat:
                 rej_ev["error_code"] = err_cat
             if core_error_details is not None:
@@ -2585,10 +2695,95 @@ class Launcher:
             ),
         }
 
+    def _verify_validated_payload(self, validated_payload: Any, mode_value: str) -> None:
+        """Fail-closed in-process contract check on ValidatedInputPayload.
+
+        Guards against accidental internal misuse, cross-instance mixing, and
+        mode mismatch. NOT a cryptographic defense against hostile code already
+        executing inside the Python process.
+        """
+        from src.living_authenticity.knowledge.input.processor import (
+            ValidatedInputPayload,
+            _VALIDATION_SEAL,
+        )
+
+        if not isinstance(validated_payload, ValidatedInputPayload):
+            raise AdapterError(
+                "validation_error",
+                "invalid or unverified ValidatedInputPayload",
+                error_code="invalid_input_provenance",
+            )
+        if validated_payload._seal is not _VALIDATION_SEAL:
+            raise AdapterError(
+                "validation_error",
+                "unsealed ValidatedInputPayload rejected",
+                error_code="invalid_input_provenance",
+            )
+        if validated_payload.safety_check._authority_token is not self._safety_check_token:
+            raise AdapterError(
+                "validation_error",
+                "ValidatedInputPayload safety token does not belong to this Launcher instance",
+                error_code="invalid_input_provenance",
+            )
+        if (
+            validated_payload.provenance.operating_mode != mode_value
+            or validated_payload.safety_check.operating_mode != mode_value
+        ):
+            raise AdapterError(
+                "validation_error",
+                "ValidatedInputPayload operating_mode does not match requested mode",
+                error_code="invalid_input_provenance",
+            )
+
+    def _execute_validated_run(
+        self,
+        validated_payload,
+        *,
+        run_id,
+        mode_value,
+        retrieval_mode="lexical",
+        staging_language="en",
+        audit_language="en",
+        resumed_from_run_id="",
+        resumed_from_record_id="",
+    ):
+        """Production handoff from Stage 1 (_run_thread) into _execute_run."""
+        self._verify_validated_payload(validated_payload, mode_value)
+        return self._execute_run(
+            run_id,
+            validated_payload.text,
+            mode_value,
+            retrieval_mode=retrieval_mode,
+            staging_language=staging_language,
+            audit_language=audit_language,
+            input_provenance=validated_payload.provenance,
+            resumed_from_run_id=resumed_from_run_id,
+            resumed_from_record_id=resumed_from_record_id,
+            validated_payload=validated_payload,
+            emit_localization_status=False,
+        )
+
     def _execute_run(self, run_id, input_text, mode_value,
                      retrieval_mode="lexical", staging_language="en",
                      audit_language="en", input_provenance=None,
-                     resumed_from_run_id="", resumed_from_record_id=""):
+                     resumed_from_run_id="", resumed_from_record_id="",
+                     validated_payload=None, emit_localization_status=True):
+        if validated_payload is not None:
+            self._verify_validated_payload(validated_payload, mode_value)
+            if validated_payload.text != input_text:
+                raise AdapterError(
+                    "validation_error",
+                    "ValidatedInputPayload text does not match input_text",
+                    error_code="invalid_input_provenance",
+                )
+            if validated_payload.provenance != input_provenance:
+                raise AdapterError(
+                    "validation_error",
+                    "ValidatedInputPayload provenance does not match input_provenance",
+                    error_code="invalid_input_provenance",
+                )
+            input_text = validated_payload.text
+            input_provenance = validated_payload.provenance
         with self._lock:
             if not self._active_run_id and run_id:
                 self._active_run_id = run_id
@@ -2649,13 +2844,16 @@ class Launcher:
         # audit_language (en/fa); staging_language is recorded as preference
         # metadata while source knowledge and Staging drafts preserve their
         # original source language without automatic translation.
-        self._sink(
-            self._build_localization_status_event(
-                run_id=run_id,
-                staging_language=staging_language,
-                audit_language=audit_language,
+        # Emitted here only for direct _execute_run() callers; _run_thread()
+        # emits it once during Stage 1 and passes emit_localization_status=False.
+        if emit_localization_status:
+            self._sink(
+                self._build_localization_status_event(
+                    run_id=run_id,
+                    staging_language=staging_language,
+                    audit_language=audit_language,
+                )
             )
-        )
 
         custom_pipe = (
             self._pipeline_factory(self._sink)
@@ -4353,52 +4551,57 @@ class Launcher:
                     translator_name = "static-dictionary-v1"
                     translation_succeeded = True
 
-            if not translation_succeeded and kind == "audit_narrative" and src_id:
-                try:
-                    from src.living_authenticity.knowledge.integration.guard import (
-                        resolve_authorized_audit_root,
-                    )
-                    from src.living_authenticity.knowledge.governance.audit.narrative import (
-                        build_narrative_translation_record,
-                    )
-                    audit_base = self.session_destination("audit") or resolve_authorized_audit_root(self.paths())
-                    if audit_base and Path(audit_base).is_dir():
-                        matched_rec = None
-                        for sub in ("passed", "failed", "errors"):
-                            log_f = Path(audit_base) / sub / "audit.jsonl"
-                            if not log_f.is_file():
+        # Deterministic zero-network localization for verified local persisted
+        # audit narratives remains available even when Cloud LLM translation is
+        # privacy-blocked. Never calls any LLM or outbound HTTP endpoint; freeform
+        # dynamic_text, staging_note, proposal, and unmatched record IDs remain
+        # strictly blocked under cloud_privacy_blocked.
+        if not translation_succeeded and kind == "audit_narrative" and src_id:
+            try:
+                from src.living_authenticity.knowledge.integration.guard import (
+                    resolve_authorized_audit_root,
+                )
+                from src.living_authenticity.knowledge.governance.audit.narrative import (
+                    build_narrative_translation_record,
+                )
+                audit_base = self.session_destination("audit") or resolve_authorized_audit_root(self.paths())
+                if audit_base and Path(audit_base).is_dir():
+                    matched_rec = None
+                    for sub in ("passed", "failed", "errors"):
+                        log_f = Path(audit_base) / sub / "audit.jsonl"
+                        if not log_f.is_file():
+                            continue
+                        for raw_line in log_f.read_text(encoding="utf-8").splitlines():
+                            sline = raw_line.strip()
+                            if not sline:
                                 continue
-                            for raw_line in log_f.read_text(encoding="utf-8").splitlines():
-                                sline = raw_line.strip()
-                                if not sline:
-                                    continue
-                                try:
-                                    parsed = json.loads(sline)
-                                except ValueError:
-                                    continue
-                                if isinstance(parsed, dict) and parsed.get("record_id") == src_id:
-                                    matched_rec = parsed
-                                    break
-                            if matched_rec is not None:
+                            try:
+                                parsed = json.loads(sline)
+                            except ValueError:
+                                continue
+                            if isinstance(parsed, dict) and parsed.get("record_id") == src_id:
+                                matched_rec = parsed
                                 break
                         if matched_rec is not None:
-                            nav_rec = build_narrative_translation_record(
-                                SimpleNamespace(**matched_rec),
-                                target_language=effective_target,
-                            )
-                            if nav_rec.status == TranslationStatus.CURRENT and nav_rec.translated_text.strip():
-                                translated = nav_rec.translated_text
-                                translator_name = nav_rec.translator
-                                translation_succeeded = True
-                except Exception:
-                    pass
+                            break
+                    if matched_rec is not None:
+                        nav_rec = build_narrative_translation_record(
+                            SimpleNamespace(**matched_rec),
+                            target_language=effective_target,
+                        )
+                        if nav_rec.status == TranslationStatus.CURRENT and nav_rec.translated_text.strip():
+                            translated = nav_rec.translated_text
+                            translator_name = nav_rec.translator
+                            translation_succeeded = True
+            except Exception:
+                pass
 
-            if not translation_succeeded:
-                if effective_target == "fa":
-                    translated = f"«{text.strip()}» (ترجمه خودکار در دسترس نیست — مدل زبانی متصل نیست)"
-                else:
-                    translated = f"{text.strip()} (translation unavailable — LLM not connected)"
-                translator_name = "offline-fallback"
+        if not translation_succeeded and not cloud_privacy_blocked:
+            if effective_target == "fa":
+                translated = f"«{text.strip()}» (ترجمه خودکار در دسترس نیست — مدل زبانی متصل نیست)"
+            else:
+                translated = f"{text.strip()} (translation unavailable — LLM not connected)"
+            translator_name = "offline-fallback"
 
         status = (
             TranslationStatus.CURRENT
@@ -4835,23 +5038,74 @@ class Launcher:
                 )
             if auth_audit and audit_safe and Path(auth_audit).is_dir():
                 try:
+                    from dataclasses import replace as _dc_replace
+                    from src.living_authenticity.knowledge.governance.audit.narrative import (
+                        generate_lifecycle_narrative,
+                    )
                     from src.living_authenticity.knowledge.governance.audit.persistence import (
                         validate_persistence_receipt,
+                    )
+                    from src.living_authenticity.knowledge.input.processor import (
+                        _sanitize_input_type,
+                        _sanitize_source_type,
+                        is_valid_input_id,
                     )
                     from src.living_authenticity.security.diagnostic import (
                         sanitize_diagnostic_text,
                     )
                     safe_err_msg = sanitize_diagnostic_text(paused.get("error_message", ""))
+                    hist_src_raw = paused.get("source_type", "")
+                    hist_type_raw = paused.get("input_type", "")
+                    hist_id_raw = paused.get("input_id", "")
+                    hist_hash_raw = paused.get("input_hash", "")
+                    hist_src = _sanitize_source_type(hist_src_raw) if isinstance(hist_src_raw, str) and hist_src_raw else ""
+                    hist_type = _sanitize_input_type(hist_type_raw) if isinstance(hist_type_raw, str) and hist_type_raw else ""
+                    hist_id = hist_id_raw if isinstance(hist_id_raw, str) and is_valid_input_id(hist_id_raw) else ""
+                    hist_hash = hist_hash_raw if isinstance(hist_hash_raw, str) and len(hist_hash_raw) == 64 else ""
+                    stop_prov_items: list[str] = []
+                    if hist_src:
+                        stop_prov_items.append(f"source_type:{hist_src}")
+                    if hist_id:
+                        stop_prov_items.append(f"input_id:{hist_id}")
+                    if hist_type:
+                        stop_prov_items.append(f"input_type:{hist_type}")
+                    stage1_safety_codes = (
+                        "missing_audit_root",
+                        "missing_staging_root",
+                        "unsafe_path_boundary",
+                    )
+                    if (
+                        paused.get("stage1_safety_halt") is True
+                        and paused.get("input_provenance_stage") == "post_input_validated"
+                        and paused.get("error_code") in stage1_safety_codes
+                    ):
+                        stop_prov_items.append("stage1_halt:safety_checks")
+                    stop_query_source = (
+                        f"{hist_src}:{hist_id}"
+                        if (hist_src and hist_id)
+                        else hist_src
+                    )
+                    stop_lang = self._audit_language
                     writer = AuditWriter(auth_audit)
-                    rec = AuditRecord(
+                    base_rec = AuditRecord(
+                        record_id="aud-" + uuid.uuid4().hex[:12],
                         run_id=target_run_id,
                         operating_mode=paused.get("source_mode", self._active_source_mode),
+                        input_hash=hist_hash,
+                        input_hash_source="input_provenance" if hist_hash else "",
+                        query_source=stop_query_source,
                         terminal_outcome="stopped_by_user",
                         validation_result="STOPPED",
                         stop_reason="paused run stopped by user",
                         errors=(f"Paused on {paused.get('error', 'Error')}: {safe_err_msg}",) if safe_err_msg else ("paused run stopped by user",),
+                        provenance=tuple(stop_prov_items),
+                        narrative_language=stop_lang,
                         resumed_from_run_id=paused.get("resumed_from_run_id", ""),
                         resumed_from_record_id=paused.get("error_record_id", ""),
+                    )
+                    rec = _dc_replace(
+                        base_rec,
+                        narrative=generate_lifecycle_narrative(base_rec, language=stop_lang),
                     )
                     receipt = writer.append(rec)
                     is_valid, _ = validate_persistence_receipt(

@@ -506,6 +506,11 @@ export interface RunEvent {
   effective_context_length?: number;
   context_length_source?: string;
   reserved_output_tokens?: number;
+  staging_language?: string;
+  audit_language?: string;
+  audit_narrative_language?: string;
+  translation_provider?: string;
+  translation_provider_available?: boolean;
 }
 
 /** @category transport — GET /api/events SSE `event: error` transport eviction payload */

@@ -109,8 +109,12 @@ function isStage1LifecycleEvent(e: RunEvent): boolean {
   );
 }
 
+export function isLocalizationStatusEvent(e: RunEvent): boolean {
+  return e.kind === "status" && e.stage === "localization";
+}
+
 export function isStage1TraceEvent(e: RunEvent): boolean {
-  if (isStage1LifecycleEvent(e)) return true;
+  if (isStage1LifecycleEvent(e) || isLocalizationStatusEvent(e)) return true;
   return (
     e.stage === "input" &&
     e.kind === "status" &&
@@ -282,6 +286,45 @@ function renderLifecycleLine(event: RunEvent, auditLanguage: Lang): ReactNode {
   );
 }
 
+function renderLocalizationLine(event: RunEvent, auditLanguage: Lang): ReactNode {
+  const isRtl = auditLanguage === "fa";
+  const stagingLang = event.staging_language || "";
+  const auditLang = event.audit_narrative_language || event.audit_language || auditLanguage;
+  const providerKey = event.translation_provider || "none";
+  const providerText = isRtl
+    ? providerKey === "ollama"
+      ? <>مترجم درخواستی <bdi dir="ltr">Ollama</bdi> پیکربندی شده است (بدون ترجمه خودکار دانش مبدأ)</>
+      : providerKey === "ollama_incomplete"
+      ? <>مترجم <bdi dir="ltr">Ollama</bdi> بدون مدل پیکربندی شده است (بومی‌سازی قطعی گزارش حسابرسی فعال است؛ بدون ترجمه خودکار)</>
+      : providerKey === "cloud_privacy_blocked"
+      ? "ارائه‌دهنده ابری برای ترجمه درخواستی به‌دلیل حریم خصوصی مسدود است (بومی‌سازی قطعی گزارش حسابرسی فعال است؛ بدون ترجمه خودکار)"
+      : "مترجم زبانی درخواستی پیکربندی نشده است (بومی‌سازی قطعی گزارش حسابرسی فعال است؛ بدون ترجمه خودکار)"
+    : providerKey === "ollama"
+      ? <>on-demand translation provider configured (<bdi dir="ltr">ollama</bdi>); automatic translation of source knowledge is disabled</>
+      : providerKey === "ollama_incomplete"
+      ? <>ollama provider configured without a model (deterministic audit narrative localization remains available; no auto-translation)</>
+      : providerKey === "cloud_privacy_blocked"
+      ? <>cloud provider is privacy-blocked for on-demand translation (deterministic audit narrative localization remains available; no auto-translation)</>
+      : <>no LLM translation provider is configured (deterministic audit narrative localization remains available; no auto-translation)</>;
+
+  return (
+    <span className="ev-body ev-stage1-trace ev-localization-status" dir={isRtl ? "rtl" : "ltr"} data-trace-key="localization.status">
+      <span className="trace-op">[{isRtl ? "زبان دانش" : "localization"}]</span>{" "}
+      {isRtl ? (
+        <>
+          {stagingLang ? <>ترجیح پیش‌نویس: {ltr(stagingLang)} (حفظ زبان مبدأ) · </> : null}
+          زبان گزارش حسابرسی: {ltr(auditLang)} · {providerText}
+        </>
+      ) : (
+        <>
+          {stagingLang ? <>staging preference: {ltr(stagingLang)} (source language preserved) · </> : null}
+          audit narrative: {ltr(auditLang)} · {providerText}
+        </>
+      )}
+    </span>
+  );
+}
+
 export function Stage1TraceLine({
   event,
   auditLanguage,
@@ -289,6 +332,9 @@ export function Stage1TraceLine({
   event: RunEvent;
   auditLanguage: Lang;
 }) {
+  if (isLocalizationStatusEvent(event)) {
+    return renderLocalizationLine(event, auditLanguage);
+  }
   if (isStage1LifecycleEvent(event)) {
     return renderLifecycleLine(event, auditLanguage);
   }

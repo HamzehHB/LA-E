@@ -2701,7 +2701,12 @@ def test_d2_http_vault_sync_endpoints_preserve_snapshot_integrity_error_code(
 
         # 5. Ordinary AdapterError without error_code must NOT invent an error_code field
         status5, data5 = _http_post(
-            "/api/run", {"input_text": "hello", "source_mode": "examples", "app_language": "xx"}
+            "/api/run",
+            {
+                "input_text": "hello",
+                "source_mode": "examples",
+                "retrieval_mode": "unsupported_strategy_xyz",
+            },
         )
         assert status5 == 400, data5
         assert data5["error"]["kind"] == "validation_error"

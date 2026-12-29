@@ -2053,3 +2053,209 @@ def test_picker_validate_purpose_rejects_overlapping_session_selections(tmp_path
     assert r3[0] == STATUS_INVALID and "overlap" in r3[2].lower()
     r4 = launcher.pick_folder("staging")
     assert r4[0] == STATUS_CONFIGURED
+
+
+def test_safety_check_failure_and_stop_paused_run_preserve_provenance_narrative_and_privacy(tmp_path):
+    """Safety-check pause and stop_paused_run preserve provenance, truthful EN/FA Stage-1 narratives, and zero raw canary text."""
+    canary = "CANARY_SECRET_SAFETY_TOKEN_7391"
+    overlap_dir = tmp_path / "ov_vault_staging"
+    core_dir = overlap_dir / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Core\ncanonical_type: Core\ndraft: false\n---\n\nCore thesis.",
+        encoding="utf-8",
+    )
+    safe_audit = tmp_path / "safe_audit_fa"
+    safe_audit.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(overlap_dir)},
+            "staging": {"root": str(overlap_dir)},
+            "audit": {"root": str(safe_audit)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher._audit_language = "fa"
+
+    note_text = (
+        f"Observation: Private research reflection containing {canary} that must never leak "
+        "into audit records, narratives, or SSE payloads when safety checks fail."
+    )
+    expected_hash = hashlib.sha256(note_text.encode("utf-8")).hexdigest()
+    expected_id = f"inp-{expected_hash[:12]}"
+    run_id = "run-safety-prov-fa"
+
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=note_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+        audit_language="fa",
+    )
+
+    evs = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    rej_ev = next(e for e in evs if e.get("kind") == "run_rejected" and e.get("stage") == "paused")
+    assert rej_ev["error_code"] == "unsafe_path_boundary"
+    assert rej_ev["recovery_options"] == ["retry", "stop"]
+    assert rej_ev["input_id"] == expected_id
+    assert rej_ev["input_hash"] == expected_hash
+    assert canary not in json.dumps(evs, ensure_ascii=False)
+
+    err_log = safe_audit / "errors" / "audit.jsonl"
+    raw_err_log = err_log.read_text(encoding="utf-8")
+    assert canary not in raw_err_log
+    err_rec = next(
+        json.loads(line)
+        for line in raw_err_log.splitlines()
+        if line.strip() and json.loads(line).get("run_id") == run_id
+    )
+    assert err_rec["validation_result"] == "unsafe_path_boundary"
+    assert err_rec["input_hash"] == expected_hash
+    assert err_rec["input_hash_source"] == "input_provenance"
+    assert err_rec["query_source"] == f"chat_input:{expected_id}"
+    assert f"input_id:{expected_id}" in err_rec["provenance"]
+    assert err_rec["narrative_language"] == "fa"
+    assert "گزارش حسابرسی مرحله ۱ ورودی" in err_rec["narrative"]
+    assert "توقف موقت (بررسی ایمنی مسیر)" in err_rec["narrative"]
+    assert "Contextual Candidates" not in err_rec["narrative"]
+
+    # Deterministic EN translation of the Stage 1 safety-failure narrative
+    tr = launcher.translate_text(
+        err_rec["narrative"],
+        target_lang="en",
+        source_lang="fa",
+        source_kind="audit_narrative",
+        source_id=err_rec["record_id"],
+    )
+    assert tr["status"] == "current"
+    assert "Stage 1 Input Audit Narrative" in tr["translated_text"]
+    assert "PAUSED (INITIAL SAFETY CHECKS)" in tr["translated_text"]
+    assert canary not in tr["translated_text"]
+
+    # stop_paused_run() preserves historical provenance, narrative_language, and Stage-1 narrative
+    stop_res = launcher.stop_paused_run(run_id=run_id)
+    assert stop_res["stopped"] is True
+    all_audit_text = "\n".join(
+        p.read_text(encoding="utf-8") for p in safe_audit.rglob("audit.jsonl")
+    )
+    assert canary not in all_audit_text
+    stopped_recs = [
+        json.loads(line)
+        for p in safe_audit.rglob("audit.jsonl")
+        for line in p.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("terminal_outcome") == "stopped_by_user"
+    ]
+    assert len(stopped_recs) == 1
+    srec = stopped_recs[0]
+    assert srec["input_hash"] == expected_hash
+    assert srec["input_hash_source"] == "input_provenance"
+    assert f"input_id:{expected_id}" in srec["provenance"]
+    assert "source_type:chat_input" in srec["provenance"]
+    assert srec["narrative_language"] == "fa"
+    assert "گزارش حسابرسی مرحله ۱ ورودی" in srec["narrative"]
+
+
+def test_sync_invalid_input_type_is_audited_without_raw_payload_and_invalid_language_code(tmp_path):
+    """Non-string input_text rejection is audited without leaking contents; invalid language returns error_code."""
+    from src.living_authenticity.adapter.app import AdapterError
+
+    audit_root = tmp_path / "sync_audit"
+    audit_root.mkdir()
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_root)}},
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    with pytest.raises(AdapterError) as exc_type:
+        launcher.start_run({"secret": "PRIVATE_CANARY_PAYLOAD_99"}, source_mode="examples")
+    assert exc_type.value.error_code == "invalid_input_type"
+
+    failed_log = audit_root / "failed" / "audit.jsonl"
+    assert failed_log.is_file()
+    raw_failed = failed_log.read_text(encoding="utf-8")
+    assert "PRIVATE_CANARY_PAYLOAD_99" not in raw_failed
+    recs = [json.loads(line) for line in raw_failed.splitlines() if line.strip()]
+    assert any(r.get("validation_result") == "invalid_input_type" for r in recs)
+
+    with pytest.raises(AdapterError) as exc_lang:
+        launcher.start_run("Valid text string for language test.", source_mode="examples", audit_language="de")
+    assert exc_lang.value.error_code == "invalid_language_code"
+
+
+def test_stop_paused_run_after_stage1_completion_not_misclassified_as_stage1_halt(tmp_path, monkeypatch):
+    """A run that completes Stage 1 and pauses downstream must NOT be classified as a Stage-1-only halt when stopped."""
+    from types import SimpleNamespace
+    from src.living_authenticity.knowledge.governance.audit.narrative import _is_stage1_input_audit
+
+    vault_dir = tmp_path / "vault_ok"
+    core_dir = vault_dir / "01 Core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Core\ncanonical_type: Core\ndraft: false\n---\n\nCore thesis.",
+        encoding="utf-8",
+    )
+    staging_dir = tmp_path / "staging_ok"
+    audit_dir = tmp_path / "audit_ok"
+    staging_dir.mkdir()
+    audit_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(audit_dir)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher._audit_language = "fa"
+
+    def _fail_downstream(*_args, **_kwargs):
+        raise RuntimeError("simulated_stage2_operational_error")
+
+    monkeypatch.setattr(launcher, "_execute_run", _fail_downstream)
+
+    valid_text = (
+        "Observation: Authentic research entry completing Stage 1 cleanly before pausing "
+        "during downstream execution for negative narrative classification verification."
+    )
+    run_id = "run-downstream-pause-stop"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=valid_text,
+        mode_value="personal_vault",
+        source_type="chat_input",
+        audit_language="fa",
+    )
+
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["input_provenance_stage"] == "stage1_completed"
+    assert launcher._paused_run["stage1_safety_halt"] is False
+
+    stop_res = launcher.stop_paused_run(run_id=run_id)
+    assert stop_res["stopped"] is True
+
+    stopped_recs = [
+        json.loads(line)
+        for p in audit_dir.rglob("audit.jsonl")
+        for line in p.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("terminal_outcome") == "stopped_by_user"
+    ]
+    assert len(stopped_recs) == 1
+    srec = stopped_recs[0]
+    assert srec.get("resumed_from_record_id")
+    assert "stage1_halt:safety_checks" not in srec.get("provenance", [])
+    assert _is_stage1_input_audit(SimpleNamespace(**srec)) is False
+    assert "گزارش حسابرسی مرحله ۱ ورودی" not in srec["narrative"]
+    assert "Stage 1 Input Audit Narrative" not in srec["narrative"]
+
+    tr = launcher.translate_text(
+        srec["narrative"],
+        target_lang="en",
+        source_lang="fa",
+        source_kind="audit_narrative",
+        source_id=srec["record_id"],
+    )
+    assert tr["status"] == "current"
+    assert "Stage 1 Input Audit Narrative" not in tr["translated_text"]
+    assert "Processing halted at Stage 1" not in tr["translated_text"]

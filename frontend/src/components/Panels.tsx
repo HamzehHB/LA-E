@@ -209,6 +209,16 @@ export function ProcessingResult() {
     (state.inputErrorCode && state.inputErrorCode.startsWith("core_")) ||
     (state.inputRecoveryOptions && state.inputRecoveryOptions.includes("fix_core"))
   );
+  const isPathConfigError = Boolean(
+    state.inputErrorCode &&
+    ["missing_audit_root", "missing_staging_root", "unsafe_path_boundary"].includes(state.inputErrorCode)
+  );
+  const allowFixInput =
+    !isCoreError &&
+    !isPathConfigError &&
+    (!state.inputRecoveryOptions ||
+      state.inputRecoveryOptions.length === 0 ||
+      state.inputRecoveryOptions.includes("fix_input"));
   const coreDetails = state.coreErrorDetails ?? null;
   const fallbackCoreHeader =
     isCoreError &&
@@ -366,6 +376,16 @@ export function ProcessingResult() {
                   )}
                 </div>
                 <p className="err-desc">{localizedErrorMessage}</p>
+                {state.run.audit_status === "persistence_failed" && (
+                  <p
+                    className="err-text stage1-audit-warning"
+                    data-testid="stage1-audit-persistence-warning"
+                    role="alert"
+                    style={{ marginTop: "0.35rem", fontSize: "0.85rem" }}
+                  >
+                    {t("ui.recovery.auditPersistenceFailed")}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -587,6 +607,10 @@ export function ProcessingResult() {
                 <p className="safestop-core-guidance" data-testid="core-fix-guidance" style={{ margin: "0.5rem 0" }}>
                   {t("ui.core.fixGuidance")}
                 </p>
+              ) : !allowFixInput ? (
+                <p className="safestop-path-guidance" data-testid="path-config-fix-guidance" style={{ margin: "0.5rem 0" }}>
+                  {t("ui.recovery.pathConfigGuidance")}
+                </p>
               ) : (
                 <div className="safestop-fix-box">
                   <label htmlFor="fix-input">{t("ui.recovery.correctInputHeading")}</label>
@@ -606,7 +630,7 @@ export function ProcessingResult() {
                     <button type="button" className="btn approve" onClick={() => void liveRetry()}>
                       {t("ui.recovery.retry")}
                     </button>
-                    {!isCoreError && (
+                    {allowFixInput && (
                       <button type="button" className="btn approve" onClick={() => void liveFix(fixQueryInput)}>
                         {t("ui.recovery.fixResume")}
                       </button>

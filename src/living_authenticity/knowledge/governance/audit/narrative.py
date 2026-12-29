@@ -77,6 +77,14 @@ _STAGE1_INPUT_TERMINAL_OUTCOMES = frozenset({
     "stopped_by_user",
 })
 
+_STAGE1_SAFETY_ERROR_CODES = frozenset({
+    "missing_audit_root",
+    "missing_staging_root",
+    "unsafe_path_boundary",
+})
+
+_STAGE1_HALT_MARKER = "stage1_halt:safety_checks"
+
 _DOWNSTREAM_STRING_FIELDS = (
     "query_unit_id",
     "proposal_action",
@@ -101,9 +109,20 @@ _DOWNSTREAM_BOOL_FIELDS = (
 def _is_stage1_input_audit(record: Any) -> bool:
     """Return True iff record unambiguously represents a Stage 1 input outcome."""
     term_outcome = _safe_str(getattr(record, "terminal_outcome", ""))
-    if term_outcome not in _STAGE1_INPUT_TERMINAL_OUTCOMES:
+    is_safety_pause = (
+        term_outcome == "infrastructure_error"
+        and _safe_str(getattr(record, "validation_result", "")) in _STAGE1_SAFETY_ERROR_CODES
+    )
+    if term_outcome not in _STAGE1_INPUT_TERMINAL_OUTCOMES and not is_safety_pause:
         return False
+    prov = getattr(record, "provenance", ()) or ()
+    is_stage1_safety_stop = (
+        term_outcome == "stopped_by_user"
+        and _STAGE1_HALT_MARKER in prov
+    )
     for field_name in _DOWNSTREAM_STRING_FIELDS:
+        if field_name == "resumed_from_record_id" and is_stage1_safety_stop:
+            continue
         if _safe_str(getattr(record, field_name, "")):
             return False
     if getattr(record, "retrieval_candidates", ()) or ():
@@ -111,8 +130,7 @@ def _is_stage1_input_audit(record: Any) -> bool:
     for field_name in _DOWNSTREAM_BOOL_FIELDS:
         if bool(getattr(record, field_name, False)):
             return False
-    if term_outcome == "stopped_by_user":
-        prov = getattr(record, "provenance", ()) or ()
+    if term_outcome == "stopped_by_user" or is_safety_pause:
         if not any(isinstance(item, str) and item.startswith("source_type:") for item in prov):
             return False
     return True
@@ -143,6 +161,7 @@ def _generate_stage1_input_narrative(record: Any, lang: str) -> str:
             "input_clarification_required": "نیاز به شفاف‌سازی",
             "input_validation_failed": "رد شده",
             "stopped_by_user": "متوقف‌شده توسط کاربر",
+            "infrastructure_error": "توقف موقت (بررسی ایمنی مسیر)",
         }
         outcome_label = outcome_label_map_fa.get(term_outcome, term_outcome)
         fa_rec_label = wrap_ltr(rec_id) if rec_id else "نامشخص"
@@ -178,6 +197,7 @@ def _generate_stage1_input_narrative(record: Any, lang: str) -> str:
         "input_clarification_required": "NEEDS_CLARIFICATION",
         "input_validation_failed": "REJECTED",
         "stopped_by_user": "STOPPED",
+        "infrastructure_error": "PAUSED (INITIAL SAFETY CHECKS)",
     }
     outcome_label = outcome_label_map_en.get(term_outcome, term_outcome)
     header_meta = f"- **Run ID**: `{run_id}` | **Timestamp**: `{timestamp}`"

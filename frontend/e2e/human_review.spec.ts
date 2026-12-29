@@ -945,7 +945,7 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       expect(retryRec).toBeDefined();
       expect(retryRec?.resumed_from_run_id).toBe(pausedRunId1);
 
-      // 3) Non-Core pause (temporarily remove staging_dir after backing up any staged .md files) -> restore staging_dir -> enter modified text in #fix-input -> Fix & Resume -> Approve
+      // 3) Path-configuration pause (temporarily remove staging_dir after backing up any staged .md files) -> UI must show path-config guidance + Retry / Stop Run (NO #fix-input, NO Fix & Resume) -> restore staging_dir -> Retry -> Approve
       const stagingBackupDir = path.join(tempTestDir, "_e2e_staging_backup");
       fs.mkdirSync(stagingBackupDir, { recursive: true });
       const backedUpStaging: string[] = [];
@@ -958,12 +958,15 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       }
       fs.rmSync(info.staging_dir, { recursive: true, force: true });
       try {
-        const beforeFixText =
-          "Observation: Initial paused draft before UI fix replaces it with updated research phrasing.";
-        await page.locator("#chat-composer-textarea").fill(beforeFixText);
+        const pathPauseText =
+          "Observation: People often share calm morning rituals and path configuration retry sequence repeats across notes.";
+        await page.locator("#chat-composer-textarea").fill(pathPauseText);
         await page.locator("button.submit-btn").click();
-        await expect(fixBtn).toBeVisible({ timeout: 15000 });
-        await expect(page.locator("#fix-input")).toBeVisible();
+        await expect(page.locator('[data-testid="path-config-fix-guidance"]')).toBeVisible({ timeout: 15000 });
+        await expect(retryBtn).toBeVisible();
+        await expect(stopBtn).toBeVisible();
+        await expect(fixBtn).toHaveCount(0);
+        await expect(page.locator("#fix-input")).toHaveCount(0);
       } finally {
         fs.mkdirSync(info.staging_dir, { recursive: true });
         for (const f of backedUpStaging) {
@@ -982,32 +985,29 @@ test.describe("Human Review End-to-End Browser Suite", () => {
         return r.json();
       });
       const pausedRunId2 = String(pausedState2?.paused_run?.run_id || "");
-      const oldInputId = String(pausedState2?.paused_run?.input_id || "");
+      expect(pausedRunId2).toMatch(/^run-/);
+      expect(pausedState2?.paused_run?.error_code).toBe("unsafe_path_boundary");
+      expect(pausedState2?.paused_run?.recovery_options).toEqual(["retry", "stop"]);
 
-      const fixedText =
-        "Observation: People often share calm morning rituals and updated UI fix sequence repeats across notes.";
-      await page.locator("#fix-input").fill(fixedText);
-      await fixBtn.click();
+      await retryBtn.click();
       await expect(page.locator(".proposal-content")).toBeVisible({ timeout: 20000 });
-      const fixRunId = ((await page.locator(".run-id-label code").textContent()) || "").trim();
-      expect(fixRunId).toBeTruthy();
+      const retryRunId2 = ((await page.locator(".run-id-label code").textContent()) || "").trim();
+      expect(retryRunId2).toBeTruthy();
+      expect(retryRunId2).not.toBe(pausedRunId2);
 
       await page.locator("button.btn.approve").first().click();
       await expect(page.locator("ol.timeline li:has-text('AUDIT'), ol.timeline li:has-text('Audit')").first()).toHaveAttribute("data-state", "completed", {
         timeout: 15000,
       });
 
-      const fixLines: Record<string, unknown>[] = fs
+      const retryLines2: Record<string, unknown>[] = fs
         .readFileSync(passedPath, "utf-8")
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l) as Record<string, unknown>);
-      const fixRec = fixLines.find((r) => r.run_id === fixRunId);
-      expect(fixRec).toBeDefined();
-      expect(fixRec?.resumed_from_run_id).toBe(pausedRunId2);
-      if (oldInputId) {
-        expect(String(fixRec?.query_source || "")).not.toContain(oldInputId);
-      }
+      const retryRec2 = retryLines2.find((r) => r.run_id === retryRunId2);
+      expect(retryRec2).toBeDefined();
+      expect(retryRec2?.resumed_from_run_id).toBe(pausedRunId2);
     } finally {
       restoreCore();
     }

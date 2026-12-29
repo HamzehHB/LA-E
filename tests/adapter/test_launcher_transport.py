@@ -6766,3 +6766,160 @@ def test_http_clarification_then_supplemented_resubmission_and_translate(tmp_pat
             time.sleep(0.05)
     finally:
         server.shutdown()
+
+
+def test_cloud_zero_network_audit_narrative_translation_and_strict_freeform_blocking(tmp_path, monkeypatch):
+    """Under Cloud privacy block, verified local audit_narrative translates deterministically with 0 HTTP calls; freeform & unknown IDs stay blocked."""
+    from src.living_authenticity.knowledge.governance.audit import AuditWriter
+    from src.living_authenticity.knowledge.input.processor import (
+        process_input,
+        record_input_failure_audit,
+    )
+
+    audit_dir = tmp_path / "cloud_audit"
+    audit_dir.mkdir()
+    writer = AuditWriter(str(audit_dir))
+    short_ev = process_input("Too brief", source_type="chat_input", source_mode="examples", run_id="run-cloud-nav-1")
+    receipt = record_input_failure_audit(
+        writer,
+        run_id="run-cloud-nav-1",
+        validation_result=short_ev,
+        operating_mode="examples",
+        input_text="Too brief",
+        audit_language="fa",
+    )
+    assert receipt and receipt.get("persisted") is True
+    failed_lines = [
+        json.loads(line)
+        for line in (audit_dir / "failed" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rec = next(r for r in failed_lines if r["record_id"] == receipt["record_id"])
+
+    http_calls = []
+
+    def _forbid_http(*args, **kwargs):
+        http_calls.append((args, kwargs))
+        raise AssertionError("Outbound HTTP must NEVER be invoked under cloud_privacy_blocked")
+
+    monkeypatch.setattr("src.living_authenticity.llm.http.post_json", _forbid_http)
+    monkeypatch.setenv("LAE_TEST_KEY", "dummy-test-key")
+
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_dir)}},
+        llm_config={
+            "llm": {
+                "provider": "cloud",
+                "model": "gpt-test",
+                "endpoint": "https://api.example.invalid/v1/chat",
+                "credential_env": "LAE_TEST_KEY",
+            }
+        },
+        open_browser=False,
+    )
+
+    # 1. Verified local persisted audit_narrative translates deterministically with zero HTTP
+    res_nav = launcher.translate_text(
+        rec["narrative"],
+        target_lang="en",
+        source_lang="fa",
+        source_kind="audit_narrative",
+        source_id=rec["record_id"],
+    )
+    assert res_nav["status"] == "current"
+    assert res_nav["translator"] == "template-localization-v1"
+    assert "Stage 1 Input Audit Narrative" in res_nav["translated_text"]
+    assert "NEEDS_CLARIFICATION" in res_nav["translated_text"]
+
+    # 2. Freeform dynamic_text, staging_note, proposal, and unknown audit_narrative ID remain blocked
+    for kind, src_id, text in (
+        ("dynamic_text", "", "Summary Of Recent Audits"),
+        ("staging_note", "stg-1", "Sensitive staging draft text"),
+        ("proposal", "prop-1", "Sensitive proposal body"),
+        ("audit_narrative", "aud-nonexistent", rec["narrative"]),
+    ):
+        res_blk = launcher.translate_text(
+            text, target_lang="en", source_lang="fa", source_kind=kind, source_id=src_id
+        )
+        assert res_blk["status"] == "unavailable", f"expected unavailable for {kind}/{src_id}"
+        assert res_blk["translator"] == "cloud-privacy-blocked"
+        assert res_blk["translated_text"] == ""
+
+    assert http_calls == []
+
+
+def test_localization_event_uniqueness_across_stage1_outcomes_and_accepted_run(tmp_path):
+    """Exactly one stage='localization' event is emitted for NEEDS_CLARIFICATION, REJECTED, and accepted runs."""
+    audit_dir = tmp_path / "loc_audit"
+    staging_dir = tmp_path / "loc_staging"
+    audit_dir.mkdir()
+    staging_dir.mkdir()
+
+    launcher = Launcher(
+        paths={"audit": {"root": str(audit_dir)}, "staging": {"root": str(staging_dir)}},
+        llm_config={"llm": {"provider": "disabled"}},
+        open_browser=False,
+    )
+
+    def _wait_idle(rid):
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            with launcher._lock:
+                if rid in launcher._reports and not launcher._active_run_id:
+                    return
+            time.sleep(0.05)
+
+    # 1. NEEDS_CLARIFICATION
+    r_short = launcher.start_run("Too brief", source_mode="examples", audit_language="fa", staging_language="en")
+    _wait_idle(r_short["run_id"])
+    loc_short = [e for e in launcher.events.since(0) if e.get("run_id") == r_short["run_id"] and e.get("stage") == "localization"]
+    assert len(loc_short) == 1
+    assert loc_short[0]["audit_language"] == "fa"
+
+    # 2. REJECTED (noise)
+    r_noise = launcher.start_run("aaaaaaaaaaaaaaa", source_mode="examples", audit_language="en")
+    _wait_idle(r_noise["run_id"])
+    loc_noise = [e for e in launcher.events.since(0) if e.get("run_id") == r_noise["run_id"] and e.get("stage") == "localization"]
+    assert len(loc_noise) == 1
+
+    # 3. Accepted run entering Stage 2 via _run_thread -> _execute_validated_run -> _execute_run
+    valid_text = (
+        "Observation: Localization uniqueness verification ensuring exactly one localization "
+        "status event is emitted across Stage 1 and Stage 2 orchestration."
+    )
+    r_ok_id = "run-loc-accepted-1"
+    orig_execute = launcher._execute_run
+
+    def _stop_after_ingestion_check(*args, **kwargs):
+        assert kwargs.get("emit_localization_status") is False
+        return orig_execute(*args, **kwargs)
+
+    import src.living_authenticity.knowledge.integration as integration
+    real_rbi = integration.run_bounded_integration
+
+    def _fake_rbi(*args, **kwargs):
+        assert kwargs.get("emit_localization_status") is False
+        class _Rep:
+            accepted = True
+            rejection_reason = ""
+            files_processed = 0
+            units = ()
+        return _Rep()
+
+    integration.run_bounded_integration = _fake_rbi
+    launcher._execute_run = _stop_after_ingestion_check
+    try:
+        launcher._run_thread(
+            r_ok_id,
+            valid_text,
+            "examples",
+            staging_language="fa",
+            audit_language="fa",
+        )
+    finally:
+        integration.run_bounded_integration = real_rbi
+        launcher._execute_run = orig_execute
+
+    loc_ok = [e for e in launcher.events.since(0) if e.get("run_id") == r_ok_id and e.get("stage") == "localization"]
+    assert len(loc_ok) == 1
+    assert loc_ok[0]["audit_narrative_language"] == "fa"

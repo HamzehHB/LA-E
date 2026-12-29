@@ -2212,7 +2212,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 ...(isSupportedInputSource(res.source_type) ? { source_type: res.source_type } : {}),
                 ...(isSupportedInputType(res.input_type) ? { input_type: res.input_type } : {}),
                 current_stage: "input",
-                status: "retrying run after core resolution",
+                status: "retrying paused run",
                 stopped: false,
                 stop_reason: "",
                 error: null,

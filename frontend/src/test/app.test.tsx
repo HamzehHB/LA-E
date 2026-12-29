@@ -7903,8 +7903,8 @@ describe("Part A — Paused-run recovery shows Retry / Fix / Stop (not Dismiss-o
             source_mode: "personal_vault",
             retrieval_mode: "lexical",
             error: "AdapterError",
-            error_code: "missing_audit_root",
-            error_message: "personal_vault mode requires a configured audit.root before Stage 2",
+            error_code: "operational_error",
+            error_message: "transient operational failure requiring recovery",
             recovery_options: ["retry", "fix_input", "stop"],
             timestamp: "2026-12-28T00:00:00Z",
           },
@@ -9406,6 +9406,310 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
     expect(viewEn.queryByRole("button", { name: "Stop Run" })).toBeInTheDocument();
     viewEn.unmount();
 
+    fetchSpy.mockRestore();
+    delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
+  });
+
+  it("hides #fix-input and Fix & Resume for paused missing_audit_root, uses neutral retry status, and shows Stage 1 audit persistence warning", async () => {
+    const { translate, ERROR_CODE_TO_KEY } = await import("../i18n/resources");
+
+    expect(ERROR_CODE_TO_KEY.invalid_language_code).toBe("input.error.invalid_language_code");
+    expect(translate("en", ERROR_CODE_TO_KEY.invalid_language_code)).toContain("'en' and 'fa'");
+    expect(translate("fa", ERROR_CODE_TO_KEY.invalid_language_code)).toContain("فارسی");
+
+    let mockLang: "en" | "fa" = "en";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "LA-E",
+            version: "0.1.0",
+            instance_id: "inst-path-rec",
+            modes: {
+              source_mode: "personal_vault",
+              retrieval_mode: "lexical",
+              app_language: mockLang,
+              staging_language: mockLang,
+              audit_language: mockLang,
+            },
+            folders: {
+              vault: { status: "configured", display: "vault", configured: true },
+              staging: { status: "configured", display: "staging", configured: true },
+              audit: { status: "not_configured", display: "", configured: false },
+              vector_db: { status: "not_configured", display: "", configured: false },
+              local_llm: { status: "not_configured", display: "", configured: false },
+              embedding_model: { status: "not_configured", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: {
+              run_id: "run-paused-path-1",
+              input_text: "Sample input",
+              source_mode: "personal_vault",
+              retrieval_mode: "lexical",
+              error: "AdapterError",
+              error_code: "missing_audit_root",
+              error_message: "personal_vault mode requires a configured audit.root before Stage 2",
+              recovery_options: ["retry", "stop"],
+              timestamp: "2026-12-29T00:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/run/retry")) {
+        return new Response(
+          JSON.stringify({
+            run_id: "run-retried-path-2",
+            accepted: true,
+            reason: "",
+            source_type: "chat_input",
+            input_type: "text",
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "path-rec-tok",
+      instanceId: "inst-path-rec",
+      version: "0.1.0",
+    };
+
+    const viewEn = render(
+      <StoreProvider>
+        <ProcessingResult />
+      </StoreProvider>,
+    );
+    await waitFor(() => {
+      expect(viewEn.getByTestId("path-config-fix-guidance")).toBeInTheDocument();
+    });
+    expect(viewEn.getByTestId("path-config-fix-guidance").textContent).toContain("Settings");
+    expect(viewEn.container.querySelector("#fix-input")).toBeNull();
+    expect(viewEn.queryByRole("button", { name: /Fix & Resume|اصلاح و ادامه/ })).toBeNull();
+    expect(viewEn.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(viewEn.getByRole("button", { name: "Stop Run" })).toBeInTheDocument();
+
+    fireEvent.click(viewEn.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(viewEn.container.textContent).toContain("retrying paused run");
+    });
+    expect(viewEn.container.textContent).not.toContain("retrying run after core resolution");
+    viewEn.unmount();
+
+    mockLang = "fa";
+    const viewFa = render(
+      <StoreProvider>
+        <ProcessingResult />
+      </StoreProvider>,
+    );
+    await waitFor(() => {
+      expect(viewFa.getByTestId("path-config-fix-guidance")).toBeInTheDocument();
+    });
+    expect(viewFa.getByTestId("path-config-fix-guidance").textContent).toContain("تنظیمات");
+    expect(viewFa.container.querySelector("#fix-input")).toBeNull();
+    expect(viewFa.queryByRole("button", { name: /Fix & Resume|اصلاح و ادامه/ })).toBeNull();
+    viewFa.unmount();
+
+    fetchSpy.mockRestore();
+    delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
+  });
+
+  it("renders Stage 1 audit persistence warning in EN/FA and localizes CurrentAudit localization status event", async () => {
+    const enc = new TextEncoder();
+    const queue: string[] = [];
+    let pendingResolve: ((res: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    let streamClosed = false;
+    let sseConnected = false;
+    const closeStream = () => {
+      streamClosed = true;
+      if (pendingResolve) {
+        const r = pendingResolve;
+        pendingResolve = null;
+        r({ done: true, value: undefined });
+      }
+    };
+    const pushSse = (chunk: string) => {
+      if (pendingResolve) {
+        const r = pendingResolve;
+        pendingResolve = null;
+        r({ done: false, value: enc.encode(chunk) });
+      } else {
+        queue.push(chunk);
+      }
+    };
+    const sseBody = {
+      getReader: () => ({
+        read: () => {
+          if (streamClosed) return Promise.resolve({ done: true, value: undefined });
+          if (queue.length > 0) {
+            return Promise.resolve({ done: false, value: enc.encode(queue.shift()!) });
+          }
+          return new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            pendingResolve = resolve;
+          });
+        },
+        cancel: async () => {
+          streamClosed = true;
+          if (pendingResolve) {
+            const r = pendingResolve;
+            pendingResolve = null;
+            r({ done: true, value: undefined });
+          }
+        },
+      }),
+    } as unknown as ReadableStream<Uint8Array>;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/events")) {
+        sseConnected = true;
+        return { ok: true, body: sseBody } as Response;
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-loc-audit" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "LA-E",
+            version: "0.1.0",
+            instance_id: "inst-loc-audit",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "en",
+              staging_language: "en",
+              audit_language: "en",
+            },
+            folders: {
+              vault: { status: "not_configured", display: "", configured: false },
+              staging: { status: "not_configured", display: "", configured: false },
+              audit: { status: "not_configured", display: "", configured: false },
+              vector_db: { status: "not_configured", display: "", configured: false },
+              local_llm: { status: "not_configured", display: "", configured: false },
+              embedding_model: { status: "not_configured", display: "", configured: false },
+            },
+            llm: { provider: "cloud", model: "gpt-test", endpoint: "https://example.invalid", local_available: false, cloud_available: true },
+            active_run_id: "",
+            paused_run: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "loc-audit-tok",
+      instanceId: "inst-loc-audit",
+      version: "0.1.0",
+    };
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return null;
+    }
+
+    const view = render(
+      <StoreProvider>
+        <Capture />
+        <ProcessingResult />
+        <CurrentAudit />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(sseConnected).toBe(true);
+    });
+
+    act(() => {
+      pushSse(
+        `data: ${JSON.stringify({
+          seq: 1,
+          run_seq: 1,
+          kind: "run_started",
+          stage: "input",
+          run_id: "run-loc-ui-1",
+          message: "run initiated",
+          timestamp: "2026-12-29T00:00:00Z",
+        })}\n\n` +
+          `data: ${JSON.stringify({
+            seq: 2,
+            run_seq: 2,
+            kind: "status",
+            stage: "localization",
+            run_id: "run-loc-ui-1",
+            staging_language: "en",
+            audit_language: "en",
+            audit_narrative_language: "en",
+            translation_provider: "cloud_privacy_blocked",
+            translation_provider_available: false,
+            message: "raw english localization msg",
+            timestamp: "2026-12-29T00:00:01Z",
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            seq: 3,
+            run_seq: 3,
+            kind: "audit_failed",
+            stage: "audit",
+            run_id: "run-loc-ui-1",
+            message: "audit write failed",
+            timestamp: "2026-12-29T00:00:02Z",
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            seq: 4,
+            run_seq: 4,
+            kind: "run_rejected",
+            stage: "input",
+            run_id: "run-loc-ui-1",
+            outcome: "NEEDS_CLARIFICATION",
+            error_code: "insufficient_letter_count",
+            message: "minimum 50 authentic letters required",
+            timestamp: "2026-12-29T00:00:03Z",
+          })}\n\n`,
+      );
+    });
+
+    await waitFor(() => {
+      expect(view.getByTestId("stage1-audit-persistence-warning")).toBeInTheDocument();
+    });
+    expect(view.getByTestId("stage1-audit-persistence-warning").textContent).toContain("could not be persisted");
+    // Approved NEEDS_CLARIFICATION stays Dismiss-only
+    expect(view.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    expect(view.queryByRole("button", { name: "Fix & Resume" })).toBeNull();
+    // Exactly one localization status line in EN
+    const locLinesEn = view.container.querySelectorAll('[data-trace-key="localization.status"]');
+    expect(locLinesEn.length).toBe(1);
+    expect(locLinesEn[0].textContent).toContain("privacy-blocked");
+
+    // Switch to FA -> localization line and warning localize to Persian
+    await act(async () => {
+      ctx!.setAppLanguage("fa");
+      ctx!.setAuditLanguage("fa");
+    });
+    await waitFor(() => {
+      expect(view.getByTestId("stage1-audit-persistence-warning").textContent).toContain("ثبت نشد");
+    });
+    const locLinesFa = view.container.querySelectorAll('[data-trace-key="localization.status"]');
+    expect(locLinesFa.length).toBe(1);
+    expect(locLinesFa[0].textContent).toContain("حریم خصوصی");
+
+    closeStream();
+    view.unmount();
     fetchSpy.mockRestore();
     delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
   });
