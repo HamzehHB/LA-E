@@ -8,6 +8,7 @@ Performs no direct filesystem writes: staging artifacts are produced only
 by the existing ``ControlledExecutor`` and audit records only by the
 existing ``AuditWriter``, inside the runner.
 """
+import copy
 import hashlib
 import json
 import logging
@@ -133,6 +134,13 @@ class _Pending:
                     self._result = "timeout"
                     self._event.set()
         return self._result
+
+
+def _snapshot_paused_run(paused: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a detached copy of a JSON-safe paused_run dict (never locks/handles)."""
+    if not isinstance(paused, dict):
+        return None
+    return copy.deepcopy(paused)
 
 
 def _extract_safe_core_error_details(exc: BaseException) -> dict[str, Any] | None:
@@ -1340,9 +1348,25 @@ class Launcher:
                     "Cannot start a run while Full Re-index is in progress.",
                     error_code="run_blocked_reindex_in_progress",
                 )
-            if self._paused_run and self._paused_run.get("recovering"):
-                raise AdapterError("conflict",
-                                   "paused run recovery is already in progress")
+            if self._paused_run is not None:
+                if isinstance(self._paused_run, dict) and self._paused_run.get("recovering"):
+                    raise AdapterError("conflict",
+                                       "paused run recovery is already in progress")
+                raw_old_run_id = (
+                    self._paused_run.get("run_id")
+                    if isinstance(self._paused_run, dict)
+                    else None
+                )
+                if not isinstance(raw_old_run_id, str) or not raw_old_run_id.strip():
+                    raise AdapterError(
+                        "conflict",
+                        "paused run has invalid or missing run_id; stop the paused run before starting a new run",
+                        error_code="invalid_paused_run_state",
+                    )
+                old_run_id = raw_old_run_id.strip()
+                # Seal BEFORE clearing _paused_run or reserving _active_run_id (fail-closed if seal_run raises).
+                self.events.seal_run(old_run_id)
+                self._paused_run = None
             run_id = "run-" + uuid.uuid4().hex[:12]
             self._active_run_id = run_id
         return self._dispatch_run(
@@ -2045,7 +2069,8 @@ class Launcher:
                 is_paused = bool(self._paused_run and self._paused_run.get("run_id") == run_id)
                 if not is_paused:
                     self.events.seal_run(run_id)
-                self._active_run_id = ""
+                if self._active_run_id == run_id:
+                    self._active_run_id = ""
                 self._cancel_flags.discard(run_id)
 
     def request_cancel(self, run_id):
@@ -4293,41 +4318,55 @@ class Launcher:
         if not endpoint:
             endpoint = str(llm_section.get("endpoint", "") or "")
 
-        return {
-            "app": APP_NAME,
-            "version": VERSION,
-            "instance_id": self.instance_id,
-            "modes": {
+        with self._lock:
+            modes_snap = {
                 "source_mode": self._active_source_mode,
                 "retrieval_mode": self._active_retrieval_mode,
                 "app_language": self._app_language,
                 "staging_language": self._staging_language,
                 "audit_language": self._audit_language,
-            },
+            }
+            raw_local_llm = self._session_destinations.get("local_llm", "")
+            local_llm_dest = raw_local_llm.strip() if isinstance(raw_local_llm, str) else ""
+            active_run_id = self._active_run_id
+            reindex_in_progress = bool(self._reindex_in_progress)
+            paused_run_snap = _snapshot_paused_run(self._paused_run)
+            pending_sync = self._pending_vault_sync
+            pending_sync_snap = None
+            if pending_sync is not None:
+                with pending_sync._lock:
+                    if pending_sync.state == ApprovalState.PENDING:
+                        pending_sync_snap = {
+                            "run_id": pending_sync.run_id,
+                            "vault_id": pending_sync.vault_id,
+                            "approval_id": pending_sync.approval_id,
+                            "diff": (
+                                copy.deepcopy(pending_sync.diff)
+                                if isinstance(pending_sync.diff, dict)
+                                else pending_sync.diff
+                            ),
+                            "message": "Vault changes detected requiring synchronization approval",
+                            "created_at": pending_sync.created_at,
+                        }
+
+        return {
+            "app": APP_NAME,
+            "version": VERSION,
+            "instance_id": self.instance_id,
+            "modes": modes_snap,
             "folders": folders,
             "llm": {
                 "provider": provider,
                 "model": model_name,
                 "endpoint": endpoint,
-                "local_available": bool(self.session_destination("local_llm") or provider == "ollama"),
+                "local_available": bool(local_llm_dest or provider == "ollama"),
                 "cloud_available": bool(provider == "cloud" and endpoint),
                 "supported_providers": list(KNOWN_PROVIDERS),
             },
-            "active_run_id": self._active_run_id,
-            "reindex_in_progress": bool(self._reindex_in_progress),
-            "paused_run": self._paused_run,
-            "pending_sync_approval": (
-                {
-                    "run_id": self._pending_vault_sync.run_id,
-                    "vault_id": self._pending_vault_sync.vault_id,
-                    "approval_id": self._pending_vault_sync.approval_id,
-                    "diff": self._pending_vault_sync.diff,
-                    "message": "Vault changes detected requiring synchronization approval",
-                    "created_at": self._pending_vault_sync.created_at,
-                }
-                if self._pending_vault_sync and self._pending_vault_sync.state == ApprovalState.PENDING
-                else None
-            ),
+            "active_run_id": active_run_id,
+            "reindex_in_progress": reindex_in_progress,
+            "paused_run": paused_run_snap,
+            "pending_sync_approval": pending_sync_snap,
         }
 
     def update_config(self, updates: dict) -> dict:
@@ -5138,12 +5177,44 @@ class Launcher:
 
         with self._lock:
             paused = self._paused_run
-            if not paused or (run_id and paused.get("run_id") != run_id):
+            if paused is None:
                 return {"stopped": True, "run_id": run_id}
+            raw_paused_run_id = paused.get("run_id") if isinstance(paused, dict) else None
+            if not isinstance(raw_paused_run_id, str) or not raw_paused_run_id.strip():
+                if self._active_run_id:
+                    raise AdapterError("processing_error", "a run is already active")
+                if isinstance(paused, dict) and paused.get("recovering"):
+                    raise AdapterError("conflict", "paused run recovery is already in progress")
+                if not isinstance(run_id, str):
+                    raise AdapterError(
+                        "validation_error",
+                        "run_id must be a string",
+                        error_code="invalid_run_id",
+                    )
+                if run_id.strip():
+                    raise AdapterError(
+                        "conflict",
+                        "paused run has invalid or missing run_id; omit run_id to clear malformed paused state",
+                        error_code="invalid_paused_run_state",
+                    )
+                # Controlled cleanup of empty/malformed paused state when run_id="" and no active run.
+                # Never fabricate a run_id, persist a synthetic AuditRecord, emit _sink events, or call seal_run().
+                self._paused_run = None
+                return {
+                    "stopped": True,
+                    "run_id": "",
+                    "cleared_malformed_state": True,
+                }
+            valid_paused_run_id = raw_paused_run_id.strip()
+            if run_id and valid_paused_run_id != run_id:
+                return {"stopped": True, "run_id": run_id}
+            if self._active_run_id:
+                raise AdapterError("processing_error", "a run is already active")
             if paused.get("recovering"):
                 raise AdapterError("conflict", "paused run recovery is already in progress")
             paused["recovering"] = True
-            target_run_id = paused.get("run_id", "") or run_id
+            target_run_id = valid_paused_run_id
+            paused_snapshot = _snapshot_paused_run(paused) or {}
 
         try:
             cfg = self.paths()
@@ -5176,11 +5247,11 @@ class Launcher:
                     from src.living_authenticity.security.diagnostic import (
                         sanitize_diagnostic_text,
                     )
-                    safe_err_msg = sanitize_diagnostic_text(paused.get("error_message", ""))
-                    hist_src_raw = paused.get("source_type", "")
-                    hist_type_raw = paused.get("input_type", "")
-                    hist_id_raw = paused.get("input_id", "")
-                    hist_hash_raw = paused.get("input_hash", "")
+                    safe_err_msg = sanitize_diagnostic_text(paused_snapshot.get("error_message", ""))
+                    hist_src_raw = paused_snapshot.get("source_type", "")
+                    hist_type_raw = paused_snapshot.get("input_type", "")
+                    hist_id_raw = paused_snapshot.get("input_id", "")
+                    hist_hash_raw = paused_snapshot.get("input_hash", "")
                     hist_src = _sanitize_source_type(hist_src_raw) if isinstance(hist_src_raw, str) and hist_src_raw else ""
                     hist_type = _sanitize_input_type(hist_type_raw) if isinstance(hist_type_raw, str) and hist_type_raw else ""
                     hist_id = hist_id_raw if isinstance(hist_id_raw, str) and is_valid_input_id(hist_id_raw) else ""
@@ -5198,9 +5269,9 @@ class Launcher:
                         "unsafe_path_boundary",
                     )
                     if (
-                        paused.get("stage1_safety_halt") is True
-                        and paused.get("input_provenance_stage") == "post_input_validated"
-                        and paused.get("error_code") in stage1_safety_codes
+                        paused_snapshot.get("stage1_safety_halt") is True
+                        and paused_snapshot.get("input_provenance_stage") == "post_input_validated"
+                        and paused_snapshot.get("error_code") in stage1_safety_codes
                     ):
                         stop_prov_items.append("stage1_halt:safety_checks")
                     stop_query_source = (
@@ -5213,18 +5284,18 @@ class Launcher:
                     base_rec = AuditRecord(
                         record_id="aud-" + uuid.uuid4().hex[:12],
                         run_id=target_run_id,
-                        operating_mode=paused.get("source_mode", self._active_source_mode),
+                        operating_mode=paused_snapshot.get("source_mode", self._active_source_mode),
                         input_hash=hist_hash,
                         input_hash_source="input_provenance" if hist_hash else "",
                         query_source=stop_query_source,
                         terminal_outcome="stopped_by_user",
                         validation_result="STOPPED",
                         stop_reason="paused run stopped by user",
-                        errors=(f"Paused on {paused.get('error', 'Error')}: {safe_err_msg}",) if safe_err_msg else ("paused run stopped by user",),
+                        errors=(f"Paused on {paused_snapshot.get('error', 'Error')}: {safe_err_msg}",) if safe_err_msg else ("paused run stopped by user",),
                         provenance=tuple(stop_prov_items),
                         narrative_language=stop_lang,
-                        resumed_from_run_id=paused.get("resumed_from_run_id", ""),
-                        resumed_from_record_id=paused.get("error_record_id", ""),
+                        resumed_from_run_id=paused_snapshot.get("resumed_from_run_id", ""),
+                        resumed_from_record_id=paused_snapshot.get("error_record_id", ""),
                     )
                     rec = _dc_replace(
                         base_rec,
@@ -5291,7 +5362,7 @@ class Launcher:
             return {"stopped": True, "run_id": target_run_id, "terminal_outcome": "stopped_by_user"}
         except Exception:
             with self._lock:
-                if self._paused_run and self._paused_run.get("run_id") == target_run_id:
+                if isinstance(self._paused_run, dict) and self._paused_run.get("run_id") == raw_paused_run_id:
                     self._paused_run["recovering"] = False
             raise
 

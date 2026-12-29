@@ -9756,4 +9756,142 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
     fetchSpy.mockRestore();
     delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
   });
+
+  it("clears stale safeStop and inputRecoveryOptions when submitting a new run from Composer after a paused run", async () => {
+    let mockPausedRun: Record<string, unknown> | null = {
+      run_id: "run-paused-f04-1",
+      input_text: "Old paused text",
+      source_mode: "examples",
+      retrieval_mode: "lexical",
+      error: "CoreResolutionError",
+      error_code: "core_directory_missing",
+      error_message: "Core directory missing",
+      recovery_options: ["retry", "fix_core", "stop"],
+      timestamp: "2026-12-30T00:00:00Z",
+    };
+    const postedRuns: Record<string, unknown>[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/state")) {
+        return new Response(
+          JSON.stringify({
+            app: "living-authenticity",
+            version: "0.1.0",
+            instance_id: "inst-f04-ui",
+            modes: {
+              source_mode: "examples",
+              retrieval_mode: "lexical",
+              app_language: "en",
+              staging_language: "en",
+              audit_language: "en",
+            },
+            folders: {
+              vault: { status: "not_configured", display: "", configured: false },
+              staging: { status: "configured", display: "staging", configured: true },
+              audit: { status: "configured", display: "audit", configured: true },
+              vector_db: { status: "not_configured", display: "", configured: false },
+              local_llm: { status: "not_configured", display: "", configured: false },
+              embedding_model: { status: "not_configured", display: "", configured: false },
+            },
+            llm: { provider: "disabled", model: "", endpoint: "", local_available: false, cloud_available: false },
+            active_run_id: "",
+            paused_run: mockPausedRun,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/run") && init?.method === "POST" && !url.includes("/api/run/")) {
+        postedRuns.push(JSON.parse(String(init.body || "{}")));
+        mockPausedRun = null;
+        return new Response(
+          JSON.stringify({
+            run_id: "run-new-f04-2",
+            accepted: true,
+            reason: "",
+            retrieval_mode: "lexical",
+            source_type: "chat_input",
+            input_type: "text",
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/health")) {
+        return new Response(
+          JSON.stringify({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-f04-ui" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ audits: [], staging: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__ = {
+      token: "f04-tok",
+      instanceId: "inst-f04-ui",
+      version: "0.1.0",
+    };
+
+    let ctx: ReturnType<typeof useStore> | null = null;
+    function Capture() {
+      ctx = useStore();
+      return null;
+    }
+
+    const view = render(
+      <StoreProvider>
+        <Capture />
+        <ProcessingResult />
+        <Composer />
+      </StoreProvider>,
+    );
+
+    await waitFor(() => {
+      expect(view.getByTestId("core-fix-guidance")).toBeInTheDocument();
+    });
+    // Also populate safeStop to simulate a previously stopped recovery card
+    await act(async () => {
+      ctx!.mockSafeStop("paused", "stale stopped reason", "core");
+    });
+    expect(ctx!.state.safeStop).not.toBeNull();
+    expect(ctx!.state.inputRecoveryOptions).toEqual(["retry", "fix_core", "stop"]);
+
+    // Composer remains usable during recoverable pause
+    const textarea = view.container.querySelector("#chat-composer-textarea") as HTMLTextAreaElement;
+    const submitBtn = view.container.querySelector("button.submit-btn") as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true); // empty text
+    fireEvent.change(textarea, {
+      target: {
+        value: "Observation: Brand-new valid reflection submitted directly from Composer to supersede R1.",
+      },
+    });
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(postedRuns.length).toBe(1);
+      expect(ctx!.state.run.run_id).toBe("run-new-f04-2");
+    });
+    expect(ctx!.state.safeStop).toBeNull();
+    expect(ctx!.state.inputRecoveryOptions).toEqual([]);
+    expect(view.container.querySelector(".safestop-card")).toBeNull();
+    view.unmount();
+
+    // Refresh / remount hydrating from GET /api/state with paused_run: null must not resurrect R1
+    const viewAfterRefresh = render(
+      <StoreProvider>
+        <ProcessingResult />
+        <Composer />
+      </StoreProvider>,
+    );
+    await waitFor(() => {
+      expect(fetchSpy.mock.calls.filter((c) => String(c[0]).includes("/api/state")).length).toBeGreaterThanOrEqual(2);
+    });
+    expect(viewAfterRefresh.container.querySelector(".safestop-card")).toBeNull();
+
+    viewAfterRefresh.unmount();
+    fetchSpy.mockRestore();
+    delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
+  });
 });

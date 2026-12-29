@@ -1492,7 +1492,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       lastSubmittedText: inputText,
       inputOutcome: null,
       inputErrorCode: null,
+      inputRecoveryOptions: [],
       coreErrorDetails: null,
+      safeStop: null,
     }));
     if (!live.available) {
       setLiveError("connection_unavailable");
@@ -1520,7 +1522,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       localHistoryTruncation: null,
       inputOutcome: null,
       inputErrorCode: null,
+      inputRecoveryOptions: [],
       coreErrorDetails: null,
+      safeStop: null,
       run: {
         ...s.run,
         run_id: "",

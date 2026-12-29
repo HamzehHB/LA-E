@@ -1088,6 +1088,109 @@ test.describe("Human Review End-to-End Browser Suite", () => {
       fs.writeFileSync(coreFilePath, originalCoreContent, "utf-8");
     }
   });
+
+  test("SUPERSESSION (F-04): paused R1 -> fix Core -> submit fresh R2 via Composer -> approve -> reload shows no stale R1 recovery card", async ({ page }) => {
+    expect(serverInfo).not.toBeNull();
+    const info = serverInfo!;
+    expect(info.vault_dir).toBeTruthy();
+
+    const coreDir = path.join(info.vault_dir!, "01 Core");
+    const coreFiles = fs.readdirSync(coreDir).filter((f) => f.endsWith(".md"));
+    expect(coreFiles.length).toBe(1);
+    const coreFileName = coreFiles[0];
+    const coreFilePath = path.join(coreDir, coreFileName);
+    const originalCoreContent = fs.readFileSync(coreFilePath, "utf-8");
+
+    try {
+      const statePromise = page.waitForResponse(
+        (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+        { timeout: 15000 }
+      );
+      await page.goto(info.url);
+      await statePromise;
+      await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
+
+      // Ensure no prior test left an active run awaiting human review
+      await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const hdr = { "X-LAE-Token": boot?.token || "", "Content-Type": "application/json" };
+        for (let i = 0; i < 30; i++) {
+          const st = await fetch("/api/state", { headers: hdr }).then((r) => r.json());
+          if (!st?.active_run_id) break;
+          if (i === 0) {
+            await fetch("/api/cancel", { method: "POST", headers: hdr, body: JSON.stringify({ run_id: st.active_run_id }) });
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      });
+
+      // Ensure Vault mode is active
+      const vaultTabOk = page.locator("button.tab-vault.ok");
+      if (!(await vaultTabOk.isVisible())) {
+        const pickPromise = page.waitForResponse(
+          (resp) => resp.url().includes("/api/folders/pick") && resp.request().method() === "POST",
+          { timeout: 15000 }
+        );
+        await page.locator("button.tab-test").click();
+        expect((await pickPromise).status()).toBe(200);
+      }
+      await expect(vaultTabOk).toBeVisible({ timeout: 15000 });
+
+      // 1) Break Core -> submit R1 -> confirm paused_run in /api/state and recovery card visible
+      fs.writeFileSync(coreFilePath, "# Broken Core Anchor\n\nNo frontmatter.\n", "utf-8");
+      await page.locator("#chat-composer-textarea").fill(
+        "Observation: First draft paused on broken Core before supersession by a fresh Composer submission."
+      );
+      await page.locator("button.submit-btn").click();
+      await expect(page.locator(".safestop-card")).toBeVisible({ timeout: 15000 });
+
+      const pausedState = await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const r = await fetch("/api/state", { headers: { "X-LAE-Token": boot?.token || "" } });
+        return r.json();
+      });
+      const r1Id = String(pausedState?.paused_run?.run_id || "");
+      expect(r1Id).toMatch(/^run-/);
+
+      // 2) Restore Core -> submit brand-new R2 directly via Composer (do NOT click Retry or Stop)
+      fs.writeFileSync(coreFilePath, originalCoreContent, "utf-8");
+      await page.locator("#chat-composer-textarea").fill(
+        "Observation: Second completely fresh note submitted via Composer that supersedes paused run one."
+      );
+      await page.locator("button.submit-btn").click();
+      await expect(page.locator(".proposal-content")).toBeVisible({ timeout: 20000 });
+      await expect(page.locator(".safestop-card")).toHaveCount(0);
+
+      const r2Id = ((await page.locator(".run-id-label code").textContent()) || "").trim();
+      expect(r2Id).toBeTruthy();
+      expect(r2Id).not.toBe(r1Id);
+
+      // Approve R2 and wait for audit completion
+      await page.locator("button.btn.approve").first().click();
+      await expect(page.locator("ol.timeline li:has-text('AUDIT'), ol.timeline li:has-text('Audit')").first()).toHaveAttribute("data-state", "completed", {
+        timeout: 15000,
+      });
+
+      const afterState = await page.evaluate(async () => {
+        const boot = (window as unknown as { __LAE_BOOTSTRAP__?: { token: string } }).__LAE_BOOTSTRAP__;
+        const r = await fetch("/api/state", { headers: { "X-LAE-Token": boot?.token || "" } });
+        return r.json();
+      });
+      expect(afterState?.paused_run).toBeNull();
+
+      // 3) Reload page -> no stale R1 recovery card may reappear
+      const reloadStatePromise = page.waitForResponse(
+        (resp) => resp.url().includes("/api/state") && resp.request().method() === "GET",
+        { timeout: 15000 }
+      );
+      await page.reload();
+      await reloadStatePromise;
+      await expect(page.locator(".live-status-pill .live-dot.on")).toBeVisible({ timeout: 15000 });
+      await expect(page.locator(".safestop-card")).toHaveCount(0);
+    } finally {
+      fs.writeFileSync(coreFilePath, originalCoreContent, "utf-8");
+    }
+  });
 });
 
 test.describe("Folder Persistence Across Restart (Isolated Config)", () => {

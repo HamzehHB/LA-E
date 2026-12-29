@@ -1709,3 +1709,104 @@ def test_retry_paused_run_core_failure_preserves_provenance_narrative_and_privac
     assert "گزارش حسابرسی پیوسته و شفاف" in rrec["narrative"]
     assert "گزارش حسابرسی مرحله ۱ ورودی" not in rrec["narrative"]
     assert _is_stage1_input_audit(SimpleNamespace(**rrec)) is False
+
+
+def test_paused_run_superseded_by_new_run_preserves_audit_and_clears_state(tmp_path):
+    """Real backend supersession flow: R1 pauses on missing Core (writes privacy-safe error audit), invalid R2 fails without clearing R1, restoring Core and submitting valid R2 seals R1, clears paused_run in state(), rejects late R1 events, and keeps R1's audit record intact."""
+    import json
+    import time
+    import pytest
+    from src.living_authenticity.adapter.app import AdapterError
+
+    vault_dir = tmp_path / "vault_sup"
+    vault_dir.mkdir()
+    staging_dir = tmp_path / "staging_sup"
+    audit_dir = tmp_path / "audit_sup"
+    staging_dir.mkdir()
+    audit_dir.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "obsidian": {"vault": str(vault_dir)},
+            "staging": {"root": str(staging_dir)},
+            "audit": {"root": str(audit_dir)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    canary_r1 = "SUPERSEDE_R1_CANARY_6184"
+    text_r1 = (
+        f"Observation: Private draft {canary_r1} that pauses because Core directory is missing "
+        "and must remain preserved in errors audit after supersession."
+    )
+    res_r1 = launcher.start_run(text_r1, source_mode="personal_vault")
+    r1_id = res_r1["run_id"]
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        st = launcher.state()
+        if not st["active_run_id"] and st["paused_run"]:
+            break
+        time.sleep(0.05)
+
+    st_r1 = launcher.state()
+    assert st_r1["paused_run"] is not None
+    assert st_r1["paused_run"]["run_id"] == r1_id
+    assert launcher.events.is_sealed(r1_id) is False
+
+    err_log = audit_dir / "errors" / "audit.jsonl"
+    assert err_log.is_file()
+    r1_err_before = err_log.read_text(encoding="utf-8")
+    assert canary_r1 not in r1_err_before
+    r1_recs_before = [json.loads(line) for line in r1_err_before.splitlines() if line.strip()]
+    assert any(r.get("run_id") == r1_id for r in r1_recs_before)
+
+    # Invalid start_run must not clear or seal R1
+    with pytest.raises(AdapterError) as exc_bad:
+        launcher.start_run(
+            "Observation: Invalid client input_id attempt must fail closed without touching R1.",
+            source_mode="personal_vault",
+            input_id="inp-0123456789ab",
+        )
+    assert exc_bad.value.error_code == "client_input_id_not_allowed"
+    assert launcher.state()["paused_run"] is not None
+    assert launcher.state()["paused_run"]["run_id"] == r1_id
+    assert launcher.events.is_sealed(r1_id) is False
+
+    # Restore Core, submit brand-new valid R2, let it finish cleanly (LLM=disabled stops safely in report)
+    core_dir = vault_dir / "01 Core"
+    core_dir.mkdir()
+    (core_dir / "core.md").write_text(
+        "---\ntitle: Test Core\ncanonical_type: Core\n---\n\n# Test Core\n\nCalm reflective research anchor.\n",
+        encoding="utf-8",
+    )
+    text_r2 = (
+        "Observation: Brand-new valid research observation submitted directly after Core restoration "
+        "to supersede the earlier paused run cleanly."
+    )
+    res_r2 = launcher.start_run(text_r2, source_mode="personal_vault")
+    r2_id = res_r2["run_id"]
+    assert r2_id != r1_id
+    assert launcher.events.is_sealed(r1_id) is True
+    assert launcher.events.append({"kind": "status", "stage": "input", "run_id": r1_id}) == 0
+
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        st_now = launcher.state()
+        if not st_now["active_run_id"]:
+            break
+        time.sleep(0.05)
+
+    st_final = launcher.state()
+    assert st_final["active_run_id"] == ""
+    assert st_final["paused_run"] is None
+    assert launcher.events.is_sealed(r1_id) is True
+
+    # Historical R1 error audit record remains intact with zero raw canary text
+    r1_err_after = err_log.read_text(encoding="utf-8")
+    assert canary_r1 not in r1_err_after
+    r1_recs_after = [json.loads(line) for line in r1_err_after.splitlines() if line.strip()]
+    r1_before_match = [r for r in r1_recs_before if r.get("run_id") == r1_id]
+    r1_after_match = [r for r in r1_recs_after if r.get("run_id") == r1_id]
+    assert r1_after_match == r1_before_match
+    assert not any(r.get("terminal_outcome") == "stopped_by_user" and r.get("run_id") == r1_id for r in r1_recs_after)

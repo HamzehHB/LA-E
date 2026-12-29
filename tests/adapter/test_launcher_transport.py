@@ -6923,3 +6923,662 @@ def test_localization_event_uniqueness_across_stage1_outcomes_and_accepted_run(t
     loc_ok = [e for e in launcher.events.since(0) if e.get("run_id") == r_ok_id and e.get("stage") == "localization"]
     assert len(loc_ok) == 1
     assert loc_ok[0]["audit_narrative_language"] == "fa"
+
+
+def test_f04_paused_run_supersession_lifecycle_and_seal_failure(monkeypatch):
+    """F-04 (A, B, C, D, malformed paused state):
+    - Invalid start_run requests do not clear or seal an idle paused run R1.
+    - Malformed _paused_run without valid non-empty string run_id fails closed (409 conflict).
+    - Failure in events.seal_run(R1) leaves _paused_run intact, _active_run_id empty, and never dispatches.
+    - Valid start_run R2 seals R1, rejects late R1 appends, clears _paused_run, and leaves state() clean after completion.
+    - If R2 subsequently pauses, R1 stays sealed and _paused_run refers only to R2.
+    """
+    from typing import Any
+    from src.living_authenticity.adapter.app import AdapterError
+
+    launcher = _launcher()
+    r1_id = "run-f04-r1"
+    r1_paused = {
+        "run_id": r1_id,
+        "input_text": "Initial paused observation draft with sufficient authentic letters for testing.",
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": "inp-000000000001",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+        "error": "CoreResolutionError",
+        "error_code": "core_directory_missing",
+        "error_message": "Core missing",
+        "recovery_options": ["retry", "fix_core", "stop"],
+        "timestamp": "2026-12-30T00:00:00Z",
+    }
+    launcher._paused_run = dict(r1_paused)
+    launcher.events.append({"kind": "run_started", "stage": "input", "run_id": r1_id})
+    assert launcher.events.is_sealed(r1_id) is False
+
+    valid_text_r2 = (
+        "Observation: Fresh valid input superseding the previously paused run while "
+        "preserving historical audit traceability and sealing the old stream."
+    )
+
+    # B: Invalid start_run calls never touch or seal R1
+    for bad_kwargs in (
+        {"source_type": "voice_note"},
+        {"input_id": "inp-0123456789ab"},
+        {"source_mode": "unknown_mode"},
+        {"audit_language": "de"},
+    ):
+        with pytest.raises(AdapterError) as exc_bad:
+            launcher.start_run(input_text=valid_text_r2, **bad_kwargs)
+        assert exc_bad.value.kind == "validation_error"
+        assert launcher._paused_run is not None
+        assert launcher._paused_run["run_id"] == r1_id
+        assert launcher.events.is_sealed(r1_id) is False
+        assert launcher._active_run_id == ""
+
+    # Malformed paused_run without valid non-empty string run_id fails closed
+    dispatch_calls: list[str] = []
+    orig_dispatch = launcher._dispatch_run
+
+    def _spy_dispatch(*args: Any, **kwargs: Any) -> dict:
+        dispatch_calls.append(str(kwargs.get("run_id") or (args[0] if args else "")))
+        return orig_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_dispatch_run", _spy_dispatch)
+
+    for malformed in ({}, {"run_id": ""}, {"run_id": "   "}, {"run_id": 123}):
+        launcher._paused_run = dict(malformed)  # type: ignore[assignment]
+        with pytest.raises(AdapterError) as exc_mf:
+            launcher.start_run(input_text=valid_text_r2, source_mode="examples")
+        assert exc_mf.value.kind == "conflict"
+        assert exc_mf.value.error_code == "invalid_paused_run_state"
+        assert launcher._paused_run == malformed
+        assert launcher._active_run_id == ""
+    assert dispatch_calls == []
+
+    # D-2: stop_paused_run() handles empty/malformed paused state safely without wedging start_run()
+    orig_seal_d2 = launcher.events.seal_run
+    orig_sink_d2 = launcher._sink
+    d2_seal_calls: list[Any] = []
+    d2_sink_calls: list[Any] = []
+    monkeypatch.setattr(launcher.events, "seal_run", lambda rid: d2_seal_calls.append(rid))
+    monkeypatch.setattr(launcher, "_sink", lambda ev: d2_sink_calls.append(ev))
+    try:
+        for malformed in ({}, {"run_id": ""}, {"run_id": "   "}, {"run_id": 123}):
+            launcher._paused_run = dict(malformed)  # type: ignore[assignment]
+            launcher._active_run_id = "run-active-guard"
+            with pytest.raises(AdapterError) as exc_act:
+                launcher.stop_paused_run(run_id="")
+            assert exc_act.value.kind == "processing_error"
+            assert launcher._paused_run == malformed
+
+            launcher._active_run_id = ""
+            with pytest.raises(AdapterError) as exc_exp:
+                launcher.stop_paused_run(run_id="run-explicit")
+            assert exc_exp.value.kind == "conflict"
+            assert exc_exp.value.error_code == "invalid_paused_run_state"
+            assert launcher._paused_run == malformed
+
+            for bad_run_id in (123, None, {"id": "x"}):
+                with pytest.raises(AdapterError) as exc_type:
+                    launcher.stop_paused_run(run_id=bad_run_id)  # type: ignore[arg-type]
+                assert exc_type.value.kind == "validation_error"
+                assert exc_type.value.error_code == "invalid_run_id"
+                assert launcher._paused_run == malformed
+                assert d2_seal_calls == []
+                assert d2_sink_calls == []
+
+            res_clr = launcher.stop_paused_run(run_id="")
+            assert res_clr == {
+                "stopped": True,
+                "run_id": "",
+                "cleared_malformed_state": True,
+            }
+            assert launcher._paused_run is None
+            assert d2_seal_calls == []
+            assert d2_sink_calls == []
+    finally:
+        launcher._active_run_id = ""
+        monkeypatch.setattr(launcher.events, "seal_run", orig_seal_d2)
+        monkeypatch.setattr(launcher, "_sink", orig_sink_d2)
+
+    # D: Seal failure injection fails closed without clearing _paused_run or dispatching
+    launcher._paused_run = dict(r1_paused)
+    orig_seal = launcher.events.seal_run
+
+    def _boom_seal(rid: str) -> None:
+        if rid == r1_id:
+            raise RuntimeError("simulated seal failure")
+        orig_seal(rid)
+
+    monkeypatch.setattr(launcher.events, "seal_run", _boom_seal)
+    with pytest.raises(RuntimeError, match="simulated seal failure"):
+        launcher.start_run(input_text=valid_text_r2, source_mode="examples")
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["run_id"] == r1_id
+    assert launcher._active_run_id == ""
+    assert launcher.events.is_sealed(r1_id) is False
+    assert dispatch_calls == []
+
+    # Restore seal_run; mock worker execution for deterministic completion
+    monkeypatch.setattr(launcher.events, "seal_run", orig_seal)
+
+    r2_done = threading.Event()
+    monkeypatch.setattr(
+        launcher,
+        "_dispatch_run",
+        lambda **kw: (
+            launcher.events.append({"kind": "run_started", "stage": "input", "run_id": kw["run_id"]}),
+            launcher.events.seal_run(kw["run_id"]),
+            setattr(launcher, "_active_run_id", ""),
+            r2_done.set(),
+            {"run_id": kw["run_id"], "accepted": True},
+        )[-1],
+    )
+
+    # A: Valid R2 supersedes R1 and completes cleanly -> state() reports no paused run
+    res_r2 = launcher.start_run(input_text=valid_text_r2, source_mode="examples")
+    assert r2_done.wait(timeout=2.0)
+    r2_id = res_r2["run_id"]
+    assert r2_id != r1_id
+    assert launcher.events.is_sealed(r1_id) is True
+    assert launcher.events.append({"kind": "status", "stage": "input", "run_id": r1_id}) == 0
+    assert launcher._paused_run is None
+    st_after = launcher.state()
+    assert st_after["paused_run"] is None
+    assert st_after["active_run_id"] == ""
+
+    # C: Paused R1 -> new R2 -> R2 pauses -> R1 sealed, _paused_run refers only to R2
+    r1b_id = "run-f04-r1b"
+    launcher._paused_run = {**r1_paused, "run_id": r1b_id}
+    assert launcher.events.is_sealed(r1b_id) is False
+
+    def _dispatch_pauses_r2(**kw: Any) -> dict:
+        rid = kw["run_id"]
+        with launcher._lock:
+            launcher._paused_run = {
+                **r1_paused,
+                "run_id": rid,
+                "error_message": "R2 paused error",
+            }
+            if launcher._active_run_id == rid:
+                launcher._active_run_id = ""
+        return {"run_id": rid, "accepted": True}
+
+    monkeypatch.setattr(launcher, "_dispatch_run", _dispatch_pauses_r2)
+    res_r2_pause = launcher.start_run(input_text=valid_text_r2, source_mode="examples")
+    r2_pause_id = res_r2_pause["run_id"]
+    assert launcher.events.is_sealed(r1b_id) is True
+    assert launcher.events.is_sealed(r2_pause_id) is False
+    st_paused_r2 = launcher.state()
+    assert st_paused_r2["paused_run"] is not None
+    assert st_paused_r2["paused_run"]["run_id"] == r2_pause_id
+    assert st_paused_r2["active_run_id"] == ""
+
+
+def test_f04_concurrency_matrix_and_state_snapshot(monkeypatch):
+    """F-04 (E, F, G, H):
+    - E: Retry/Fix/Stop vs start_run in both orderings using threading.Event barriers.
+    - F: Two simultaneous start_run requests while R1 is paused -> exactly one wins, R1 sealed once.
+    - G: _run_thread.finally never clears another run's _active_run_id; stop_paused_run blocked while worker active.
+    - H: state() returns a detached paused_run snapshot and stays consistent under concurrent mutation.
+    """
+    from typing import Any
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.knowledge.analysis.retrieval.strategy import (
+        RetrievalStrategyRegistry,
+    )
+
+    launcher = _launcher()
+    valid_text = (
+        "Observation: Deterministic concurrency verification input with enough authentic "
+        "letters to pass Stage 1 validation cleanly."
+    )
+
+    def _make_paused(rid: str) -> dict[str, Any]:
+        return {
+            "run_id": rid,
+            "input_text": valid_text,
+            "source_type": "chat_input",
+            "input_type": "text",
+            "input_id": "inp-000000000002",
+            "input_provenance_stage": "post_input_validated",
+            "source_mode": "examples",
+            "retrieval_mode": "lexical",
+            "error": "IOError",
+            "error_code": "core_directory_missing",
+            "error_message": "Temporary error",
+            "recovery_options": ["retry", "fix_core", "stop"],
+            "core_error_details": {"file": "01 Core/core.md", "issues": []},
+            "timestamp": "2026-12-30T00:00:00Z",
+        }
+
+    class _DummyCore:
+        units = ()
+
+    orig_dispatch = launcher._dispatch_run
+    monkeypatch.setattr(launcher, "_dispatch_run", lambda **kw: {"run_id": kw["run_id"], "accepted": True})
+
+    err_lock = threading.Lock()
+    worker_errors: list[tuple[str, BaseException]] = []
+
+    def _record_error(label: str, exc: BaseException) -> None:
+        with err_lock:
+            worker_errors.append((label, exc))
+
+    def _run_in_thread(label: str, fn: Any, out: dict[str, Any] | None = None, key: str = "res") -> threading.Thread:
+        def _target() -> None:
+            try:
+                val = fn()
+                if out is not None:
+                    out[key] = val
+            except BaseException as exc:
+                _record_error(label, exc)
+
+        th = threading.Thread(target=_target, name=f"f04-{label}")
+        th.start()
+        return th
+
+    # E1: Recovery wins first (Fix and Stop; Retry is already tested in t7 pair 7)
+    r_fix_first = "run-f04-fix-first"
+    launcher._paused_run = _make_paused(r_fix_first)
+    in_fix = threading.Event()
+    release_fix = threading.Event()
+    fix_bar_used = [False]
+    orig_strat = RetrievalStrategyRegistry.validate
+
+    def _bar_strat(self, name):
+        if not fix_bar_used[0]:
+            fix_bar_used[0] = True
+            in_fix.set()
+            assert release_fix.wait(timeout=5.0)
+        return orig_strat(self, name)
+
+    monkeypatch.setattr(RetrievalStrategyRegistry, "validate", _bar_strat)
+    fix_out: dict[str, Any] = {}
+    t_fix = _run_in_thread(
+        "fix_first",
+        lambda: launcher.fix_paused_run(run_id=r_fix_first, input_text=valid_text),
+        fix_out,
+    )
+    try:
+        assert in_fix.wait(timeout=5.0)
+        with pytest.raises(AdapterError) as exc_fix_race:
+            launcher.start_run(input_text=valid_text, source_mode="examples")
+        assert exc_fix_race.value.kind == "conflict"
+    finally:
+        release_fix.set()
+        t_fix.join(timeout=5.0)
+        monkeypatch.setattr(RetrievalStrategyRegistry, "validate", orig_strat)
+    assert not t_fix.is_alive()
+    assert worker_errors == []
+    assert "res" in fix_out and fix_out["res"]["accepted"] is True
+    assert launcher.events.is_sealed(r_fix_first) is True
+    assert launcher._paused_run is None
+    launcher._active_run_id = ""
+
+    r_stop_first = "run-f04-stop-first"
+    launcher._paused_run = _make_paused(r_stop_first)
+    in_stop = threading.Event()
+    release_stop = threading.Event()
+    from src.living_authenticity.knowledge.integration.guard import resolve_authorized_audit_root
+
+    def _bar_audit(cfg):
+        in_stop.set()
+        assert release_stop.wait(timeout=5.0)
+        return resolve_authorized_audit_root(cfg)
+
+    monkeypatch.setattr("src.living_authenticity.knowledge.integration.guard.resolve_authorized_audit_root", _bar_audit)
+    stop_out: dict[str, Any] = {}
+    t_stop = _run_in_thread(
+        "stop_first",
+        lambda: launcher.stop_paused_run(run_id=r_stop_first),
+        stop_out,
+    )
+    try:
+        assert in_stop.wait(timeout=5.0)
+        with pytest.raises(AdapterError) as exc_stop_race:
+            launcher.start_run(input_text=valid_text, source_mode="examples")
+        assert exc_stop_race.value.kind == "conflict"
+    finally:
+        release_stop.set()
+        t_stop.join(timeout=5.0)
+        monkeypatch.setattr(
+            "src.living_authenticity.knowledge.integration.guard.resolve_authorized_audit_root",
+            resolve_authorized_audit_root,
+        )
+    assert not t_stop.is_alive()
+    assert worker_errors == []
+    assert "res" in stop_out and stop_out["res"]["stopped"] is True
+    assert launcher.events.is_sealed(r_stop_first) is True
+    assert launcher._paused_run is None
+
+    # E2: start_run wins first -> stale Retry / Fix / Stop cannot disturb R2
+    monkeypatch.setattr(
+        "src.living_authenticity.knowledge.vault.core_validator.validate_and_load_core",
+        lambda *a, **k: _DummyCore(),
+    )
+    r_sup_old = "run-f04-sup-old"
+    launcher._paused_run = _make_paused(r_sup_old)
+    in_disp = threading.Event()
+    release_disp = threading.Event()
+
+    def _bar_disp(**kw: Any) -> dict:
+        in_disp.set()
+        assert release_disp.wait(timeout=5.0)
+        return {"run_id": kw["run_id"], "accepted": True}
+
+    monkeypatch.setattr(launcher, "_dispatch_run", _bar_disp)
+    start_out: dict[str, Any] = {}
+    t_start = _run_in_thread(
+        "start_first",
+        lambda: launcher.start_run(input_text=valid_text, source_mode="examples"),
+        start_out,
+    )
+    try:
+        assert in_disp.wait(timeout=5.0)
+        r2_active = launcher._active_run_id
+        assert r2_active and r2_active != r_sup_old
+        with pytest.raises(AdapterError) as exc_r:
+            launcher.retry_paused_run(run_id=r_sup_old)
+        assert exc_r.value.kind == "validation_error"
+        with pytest.raises(AdapterError) as exc_f:
+            launcher.fix_paused_run(run_id=r_sup_old, input_text=valid_text)
+        assert exc_f.value.kind == "validation_error"
+        stop_stale = launcher.stop_paused_run(run_id=r_sup_old)
+        assert stop_stale == {"stopped": True, "run_id": r_sup_old}
+        assert launcher._active_run_id == r2_active
+    finally:
+        release_disp.set()
+        t_start.join(timeout=5.0)
+    assert not t_start.is_alive()
+    assert worker_errors == []
+    assert "res" in start_out and start_out["res"]["accepted"] is True
+    launcher._active_run_id = ""
+
+    # F: Two simultaneous start_run requests while R1 is paused
+    r_dual = "run-f04-dual-r1"
+    launcher._paused_run = _make_paused(r_dual)
+    seal_calls: list[str] = []
+    orig_seal = launcher.events.seal_run
+
+    def _count_seal(rid: str) -> None:
+        seal_calls.append(rid)
+        orig_seal(rid)
+
+    monkeypatch.setattr(launcher.events, "seal_run", _count_seal)
+    monkeypatch.setattr(launcher, "_dispatch_run", lambda **kw: {"run_id": kw["run_id"], "accepted": True})
+    barrier = threading.Barrier(2)
+    dual_results: list[tuple[str, Any]] = []
+    res_lock = threading.Lock()
+
+    def _compete(label: str) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            try:
+                r = launcher.start_run(input_text=valid_text, source_mode="examples")
+                with res_lock:
+                    dual_results.append(("ok", r))
+            except AdapterError as exc:
+                with res_lock:
+                    dual_results.append(("err", exc))
+        except BaseException as exc:
+            _record_error(label, exc)
+
+    th_a = threading.Thread(target=_compete, args=("dual_a",))
+    th_b = threading.Thread(target=_compete, args=("dual_b",))
+    th_a.start()
+    th_b.start()
+    try:
+        th_a.join(timeout=5.0)
+        th_b.join(timeout=5.0)
+    finally:
+        barrier.abort()
+        monkeypatch.setattr(launcher.events, "seal_run", orig_seal)
+    assert not th_a.is_alive()
+    assert not th_b.is_alive()
+    assert worker_errors == []
+    oks = [x for x in dual_results if x[0] == "ok"]
+    errs = [x for x in dual_results if x[0] == "err"]
+    assert len(oks) == 1
+    assert len(errs) == 1
+    assert errs[0][1].kind == "processing_error"
+    assert seal_calls.count(r_dual) == 1
+    launcher._active_run_id = ""
+
+    # G1: _run_thread.finally never clears another run's _active_run_id
+    other_active = "run-f04-other-active"
+    with launcher._lock:
+        launcher._active_run_id = other_active
+    launcher._run_thread(
+        run_id="run-f04-finishing-old",
+        input_text="???",
+        mode_value="examples",
+    )
+    assert launcher._active_run_id == other_active
+    launcher._active_run_id = ""
+
+    # G2: stop_paused_run blocked while worker still holds _active_run_id after writing _paused_run
+    r_worker = "run-f04-worker-except"
+    in_except_sink = threading.Event()
+    release_except_sink = threading.Event()
+    orig_sink = launcher._sink
+
+    def _trap_sink(payload: Any) -> None:
+        if isinstance(payload, dict) and payload.get("kind") == "run_rejected" and payload.get("stage") == "paused" and payload.get("run_id") == r_worker:
+            in_except_sink.set()
+            assert release_except_sink.wait(timeout=5.0)
+        orig_sink(payload)
+
+    def _boom_exec(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom_for_worker_stop_race")
+
+    monkeypatch.setattr(launcher, "_sink", _trap_sink)
+    monkeypatch.setattr(launcher, "_execute_run", _boom_exec)
+    launcher._active_run_id = r_worker
+    t_worker = _run_in_thread(
+        "worker_except",
+        lambda: launcher._run_thread(r_worker, valid_text, "examples"),
+    )
+    try:
+        assert in_except_sink.wait(timeout=5.0)
+        with pytest.raises(AdapterError) as exc_stop_active:
+            launcher.stop_paused_run(run_id=r_worker)
+        assert exc_stop_active.value.kind == "processing_error"
+        assert launcher.events.is_sealed(r_worker) is False
+    finally:
+        release_except_sink.set()
+        t_worker.join(timeout=5.0)
+        monkeypatch.setattr(launcher, "_sink", orig_sink)
+    assert not t_worker.is_alive()
+    assert worker_errors == []
+    assert launcher._active_run_id == ""
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["run_id"] == r_worker
+
+    # H: state() returns detached snapshot and never exposes torn active/paused pairs
+    snap = launcher.state()
+    assert snap["paused_run"] is not None
+    snap["paused_run"]["error_message"] = "MUTATED_BY_CALLER"
+    snap["paused_run"]["recovery_options"].append("bogus")
+    assert launcher._paused_run["error_message"] != "MUTATED_BY_CALLER"
+    assert "bogus" not in launcher._paused_run["recovery_options"]
+
+    stop_reader = threading.Event()
+    reader_started = threading.Event()
+    first_read_done = threading.Event()
+    read_lock = threading.Lock()
+    read_count = [0]
+    torn_observations: list[tuple[str, str]] = []
+
+    def _reader() -> None:
+        reader_started.set()
+        while not stop_reader.is_set():
+            try:
+                st = launcher.state()
+                with read_lock:
+                    read_count[0] += 1
+                first_read_done.set()
+                aid = st["active_run_id"]
+                pr = st["paused_run"]
+                if aid and pr and pr.get("run_id") != aid:
+                    with read_lock:
+                        torn_observations.append((aid, str(pr.get("run_id"))))
+            except BaseException as exc:
+                _record_error("state_reader", exc)
+                first_read_done.set()
+                return
+
+    t_reader = threading.Thread(target=_reader, name="f04-state_reader")
+    t_reader.start()
+    try:
+        assert reader_started.wait(timeout=5.0)
+        assert first_read_done.wait(timeout=5.0)
+        for i in range(40):
+            old_id = f"run-f04-torn-old-{i}"
+            new_id = f"run-f04-torn-new-{i}"
+            with launcher._lock:
+                launcher._active_run_id = ""
+                launcher._paused_run = _make_paused(old_id)
+            with launcher._lock:
+                launcher._paused_run["recovering"] = True
+                launcher._paused_run.pop("core_error_details", None)
+            with launcher._lock:
+                launcher.events.seal_run(old_id)
+                launcher._paused_run = None
+                launcher._active_run_id = new_id
+            with launcher._lock:
+                if launcher._active_run_id == new_id:
+                    launcher._active_run_id = ""
+    finally:
+        stop_reader.set()
+        t_reader.join(timeout=5.0)
+        monkeypatch.setattr(launcher, "_dispatch_run", orig_dispatch)
+
+    assert not t_reader.is_alive()
+    assert read_count[0] >= 1
+    assert worker_errors == []
+    assert torn_observations == []
+
+
+def test_f04_stale_run_ids_and_http_stop_status_alignment(monkeypatch):
+    """F-04 (I, J):
+    - Stale Retry/Fix/Stop for R1 never touch newer paused R2.
+    - Omitted run_id='' preserves existing API contract targeting current paused R2.
+    - POST /api/run/stop maps conflict -> 409, processing_error -> 400.
+    - POST /api/run maps invalid_paused_run_state -> 409.
+    """
+    from src.living_authenticity.adapter.app import AdapterError
+    from src.living_authenticity.adapter.server import LauncherServer
+
+    launcher = _launcher()
+    r1_old = "run-f04-stale-r1"
+    r2_cur = "run-f04-current-r2"
+    launcher._paused_run = {
+        "run_id": r2_cur,
+        "input_text": "Observation: Current paused run input text with enough authentic letters.",
+        "source_type": "chat_input",
+        "input_type": "text",
+        "input_id": "inp-000000000003",
+        "input_provenance_stage": "post_input_validated",
+        "source_mode": "examples",
+        "retrieval_mode": "lexical",
+        "error": "IOError",
+        "error_code": "core_directory_missing",
+        "error_message": "Current R2 paused",
+        "recovery_options": ["retry", "fix_core", "stop"],
+        "timestamp": "2026-12-30T00:00:00Z",
+    }
+
+    # I: Stale R1 actions never modify R2
+    with pytest.raises(AdapterError) as exc_r:
+        launcher.retry_paused_run(run_id=r1_old)
+    assert exc_r.value.kind == "validation_error"
+    with pytest.raises(AdapterError) as exc_f:
+        launcher.fix_paused_run(run_id=r1_old, input_text="New text")
+    assert exc_f.value.kind == "validation_error"
+    stop_res = launcher.stop_paused_run(run_id=r1_old)
+    assert stop_res == {"stopped": True, "run_id": r1_old}
+    assert launcher._paused_run is not None
+    assert launcher._paused_run["run_id"] == r2_cur
+    assert launcher.events.is_sealed(r2_cur) is False
+
+    # J: Real HTTP status mappings
+    server = LauncherServer(launcher, port=0)
+    server.serve_in_thread()
+    try:
+        # Conflict (recovering=True) -> HTTP 409
+        with launcher._lock:
+            launcher._paused_run["recovering"] = True
+        code_409, raw_409 = _request(
+            server, "POST", "/api/run/stop", body={"run_id": r2_cur}, token=launcher.token
+        )
+        assert code_409 == 409
+        assert json.loads(raw_409)["error"]["kind"] == "conflict"
+
+        # Active run (processing_error) -> HTTP 400
+        with launcher._lock:
+            launcher._paused_run["recovering"] = False
+            launcher._active_run_id = r2_cur
+        code_400, raw_400 = _request(
+            server, "POST", "/api/run/stop", body={"run_id": r2_cur}, token=launcher.token
+        )
+        assert code_400 == 400
+        assert json.loads(raw_400)["error"]["kind"] == "processing_error"
+
+        # Malformed paused_run -> POST /api/run returns HTTP 409 invalid_paused_run_state
+        with launcher._lock:
+            launcher._active_run_id = ""
+            launcher._paused_run = {"run_id": ""}
+        code_mf, raw_mf = _request(
+            server,
+            "POST",
+            "/api/run",
+            body={
+                "input_text": "Observation: Valid input blocked by malformed paused run state.",
+                "source_mode": "examples",
+            },
+            token=launcher.token,
+        )
+        assert code_mf == 409
+        assert json.loads(raw_mf)["error"]["error_code"] == "invalid_paused_run_state"
+
+        # Non-string run_id on POST /api/run/stop against malformed paused_run -> HTTP 400 invalid_run_id without clearing
+        code_bad_id, raw_bad_id = _request(
+            server,
+            "POST",
+            "/api/run/stop",
+            body={"run_id": 123},
+            token=launcher.token,
+        )
+        assert code_bad_id == 400
+        err_bad_id = json.loads(raw_bad_id)["error"]
+        assert err_bad_id["kind"] == "validation_error"
+        assert err_bad_id["error_code"] == "invalid_run_id"
+        assert launcher._paused_run == {"run_id": ""}
+
+        # Omitted run_id="" preserves existing contract targeting current paused R2
+        with launcher._lock:
+            launcher._paused_run = {
+                "run_id": r2_cur,
+                "input_text": "Observation: Current paused run stopped via omitted run_id.",
+                "source_type": "chat_input",
+                "input_type": "text",
+                "input_id": "inp-000000000003",
+                "input_provenance_stage": "post_input_validated",
+                "source_mode": "examples",
+                "retrieval_mode": "lexical",
+                "error": "IOError",
+                "error_message": "Current R2 paused",
+                "recovering": False,
+            }
+        code_omit, raw_omit = _request(
+            server, "POST", "/api/run/stop", body={}, token=launcher.token
+        )
+        assert code_omit == 200
+        assert json.loads(raw_omit)["run_id"] == r2_cur
+        assert launcher._paused_run is None
+        assert launcher.events.is_sealed(r2_cur) is True
+    finally:
+        server.shutdown()

@@ -752,7 +752,12 @@ def _make_handler(launcher: Launcher):
             try:
                 result = launcher.stop_paused_run(run_id=data.get("run_id", ""))
             except AdapterError as exc:
-                self._error(400, exc.kind, exc.message, error_code=exc.error_code)
+                self._error(
+                    409 if exc.kind == "conflict" else 400,
+                    exc.kind,
+                    exc.message,
+                    error_code=exc.error_code,
+                )
                 return
             self._send_json(200, result)
 
