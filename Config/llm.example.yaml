@@ -50,6 +50,10 @@ llm:
   timeout_seconds: 120
   max_tokens: 1024
 
+  # Optional explicit context window override (tokens). Leave unset to use
+  # Ollama's active runtime context length without changing VRAM/RAM usage.
+  # context_length: 4096
+
   # Bounded synthesis limits (untrusted output protection).
   max_candidates: 3
   max_body_characters: 20000

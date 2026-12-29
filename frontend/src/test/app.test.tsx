@@ -8943,6 +8943,168 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
     expect(bdi).not.toBeNull();
   });
 
+  it("renders live ticking elapsed time and timeout limit for llm_synthesis in EN and FA", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T10:00:14Z"));
+
+      const activeEvents: RunEvent[] = [
+        {
+          kind: "stage_started",
+          run_id: "r-llm-live",
+          stage: "llm_synthesis",
+          message: "ku-1",
+          query_unit_id: "ku-1",
+          timeout_seconds: 600,
+          timestamp: "2026-12-29T10:00:00Z",
+        },
+      ];
+      const baseCtx = makeFakeCtx() as { state: Record<string, unknown> };
+      const activeRun = {
+        ...(baseCtx.state.run as Record<string, unknown>),
+        run_id: "r-llm-live",
+        current_stage: "llm_synthesis",
+        status: "running",
+        stopped: false,
+      };
+
+      const enView = render(
+        <StoreContext.Provider
+          value={makeFakeCtx({
+            liveAvailable: true,
+            state: { ...baseCtx.state, auditLanguage: "en", run: activeRun, runEvents: activeEvents },
+          })}
+        >
+          <CurrentAudit />
+        </StoreContext.Provider>,
+      );
+      const lineEn = enView.getByTestId("llm-synthesis-line");
+      expect(lineEn).toHaveAttribute("data-llm-active", "true");
+      expect(lineEn.textContent).toContain("14s / 600s timeout");
+
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(enView.getByTestId("llm-synthesis-line").textContent).toContain("19s / 600s timeout");
+      enView.unmount();
+
+      // Completed & stopped states render authoritative backend elapsed_seconds / timeout_seconds in FA
+      const terminalEvents: RunEvent[] = [
+        {
+          kind: "stage_started",
+          run_id: "r-llm-done",
+          stage: "llm_synthesis",
+          message: "ku-1",
+          query_unit_id: "ku-1",
+          timeout_seconds: 600,
+          timestamp: "2026-12-29T10:00:00Z",
+        },
+        {
+          kind: "stage_completed",
+          run_id: "r-llm-done",
+          stage: "llm_synthesis",
+          message: "ku-1",
+          query_unit_id: "ku-1",
+          elapsed_seconds: 42.3,
+          timeout_seconds: 600,
+          timestamp: "2026-12-29T10:00:42Z",
+        },
+        {
+          kind: "stopped",
+          run_id: "r-llm-done",
+          stage: "llm_synthesis",
+          message: "llm_context_overflow",
+          query_unit_id: "ku-2",
+          elapsed_seconds: 0.2,
+          timeout_seconds: 600,
+          estimated_prompt_tokens: 3400,
+          prompt_token_budget: 2880,
+          effective_context_length: 4096,
+          timestamp: "2026-12-29T10:00:43Z",
+        },
+        {
+          kind: "stopped",
+          run_id: "r-llm-done",
+          stage: "llm_synthesis",
+          message: "llm_context_overflow",
+          query_unit_id: "ku-2b",
+          elapsed_seconds: 0.1,
+          timeout_seconds: 600,
+          context_length_source: "unknown",
+          timestamp: "2026-12-29T10:00:44Z",
+        },
+        {
+          kind: "stopped",
+          run_id: "r-llm-done",
+          stage: "llm_synthesis",
+          message: "llm_timeout",
+          query_unit_id: "ku-3",
+          elapsed_seconds: 600.1,
+          timeout_seconds: 600,
+          timestamp: "2026-12-29T10:10:43Z",
+        },
+      ];
+      const faView = render(
+        <StoreContext.Provider
+          value={makeFakeCtx({
+            liveAvailable: true,
+            state: {
+              ...baseCtx.state,
+              auditLanguage: "fa",
+              run: { ...activeRun, run_id: "r-llm-done", stopped: true },
+              runEvents: terminalEvents,
+            },
+          })}
+        >
+          <CurrentAudit />
+        </StoreContext.Provider>,
+      );
+      const lines = faView.getAllByTestId("llm-synthesis-line");
+      expect(lines).toHaveLength(5);
+      expect(lines[0]).toHaveAttribute("data-llm-active", "false");
+      expect(lines[0]).toHaveAttribute("dir", "rtl");
+      expect(lines[0].querySelector('bdi[dir="ltr"]')).not.toBeNull();
+      expect(lines[1].textContent).toContain("42.3");
+      expect(lines[1].textContent).toContain("600");
+      expect(lines[2].textContent).toContain("بودجه زمینه مدل در دسترس نیست یا از حد مجاز فراتر رفت");
+      expect(lines[2].textContent).toContain("3400");
+      expect(lines[2].textContent).toContain("2880");
+      expect(lines[2].textContent).toContain("4096");
+      expect(lines[3].textContent).toContain("بودجه زمینه مدل در دسترس نیست یا از حد مجاز فراتر رفت");
+      expect(lines[3].textContent).not.toContain("4096");
+      expect(lines[3].textContent).not.toContain("برآورد توکن پرامپت");
+      expect(lines[4].textContent).toContain("مهلت پاسخگویی مدل زبانی به پایان رسید");
+      expect(lines[4].textContent).toContain("600.1");
+      faView.unmount();
+
+      const enTerminalView = render(
+        <StoreContext.Provider
+          value={makeFakeCtx({
+            liveAvailable: true,
+            state: {
+              ...baseCtx.state,
+              auditLanguage: "en",
+              run: { ...activeRun, run_id: "r-llm-done", stopped: true },
+              runEvents: terminalEvents,
+            },
+          })}
+        >
+          <CurrentAudit />
+        </StoreContext.Provider>,
+      );
+      const enTermLines = enTerminalView.getAllByTestId("llm-synthesis-line");
+      expect(enTermLines[2].textContent).toContain("Model context budget unavailable or exceeded (source not truncated)");
+      expect(enTermLines[2].textContent).toContain("Estimated prompt (3400 tokens)");
+      expect(enTermLines[2].textContent).toContain("4096-token context");
+      expect(enTermLines[3].textContent).toContain("Model context budget unavailable or exceeded (source not truncated)");
+      expect(enTermLines[3].textContent).not.toContain("4096");
+      expect(enTermLines[3].textContent).not.toContain("Estimated prompt");
+      enTerminalView.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows reindex_required warning in TopNav Database menu and invokes liveReindexVaultSync", async () => {
     const getStatus = vi
       .fn()

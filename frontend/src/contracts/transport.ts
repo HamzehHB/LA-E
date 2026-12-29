@@ -496,6 +496,16 @@ export interface RunEvent {
   started_by_app?: boolean;
   folder_verified?: boolean;
   warning_code?: string;
+  timeout_seconds?: number;
+  elapsed_seconds?: number;
+  prompt_eval_count?: number;
+  eval_count?: number;
+  done_reason?: string;
+  estimated_prompt_tokens?: number;
+  prompt_token_budget?: number;
+  effective_context_length?: number;
+  context_length_source?: string;
+  reserved_output_tokens?: number;
 }
 
 /** @category transport — GET /api/events SSE `event: error` transport eviction payload */

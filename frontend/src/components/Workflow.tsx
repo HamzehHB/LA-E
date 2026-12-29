@@ -92,6 +92,131 @@ function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLan
   );
 }
 
+function isLlmSynthesisLifecycleEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "llm_synthesis" &&
+    !e.operation &&
+    (e.kind === "stage_started" || e.kind === "stage_completed" || e.kind === "stopped")
+  );
+}
+
+function LlmSynthesisLine({
+  event,
+  auditLanguage,
+  isActive,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+  isActive: boolean;
+}) {
+  const parsedStart = event.timestamp ? Date.parse(event.timestamp) : Number.NaN;
+  const fallbackStartRef = useRef<number>(Date.now());
+  const startMs = Number.isFinite(parsedStart) ? parsedStart : fallbackStartRef.current;
+  const [elapsedTick, setElapsedTick] = useState<number>(() =>
+    Math.max(0, Math.floor((Date.now() - startMs) / 1000)),
+  );
+
+  useEffect(() => {
+    if (event.kind !== "stage_started" || !isActive) {
+      return;
+    }
+    const update = () => {
+      setElapsedTick(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    };
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [event.kind, isActive, startMs]);
+
+  const prefix = "[llm_synthesis] ";
+  const hasTimeout = typeof event.timeout_seconds === "number" && Number.isFinite(event.timeout_seconds);
+  const hasElapsed = typeof event.elapsed_seconds === "number" && Number.isFinite(event.elapsed_seconds);
+
+  let text = "";
+  let detail = "";
+  if (event.kind === "stage_started") {
+    if (isActive) {
+      text = hasTimeout
+        ? translate(auditLanguage, "ui.llmSynthesis.running", {
+            elapsed: elapsedTick,
+            timeout: event.timeout_seconds as number,
+          })
+        : translate(auditLanguage, "ui.llmSynthesis.runningNoLimit", {
+            elapsed: elapsedTick,
+          });
+    } else {
+      text = hasTimeout
+        ? translate(auditLanguage, "ui.llmSynthesis.started", {
+            timeout: event.timeout_seconds as number,
+          })
+        : translate(auditLanguage, "ui.llmSynthesis.startedNoLimit");
+    }
+  } else if (event.kind === "stage_completed") {
+    if (hasElapsed && hasTimeout) {
+      text = translate(auditLanguage, "ui.llmSynthesis.completed", {
+        elapsed: event.elapsed_seconds as number,
+        timeout: event.timeout_seconds as number,
+      });
+    } else if (hasElapsed) {
+      text = translate(auditLanguage, "ui.llmSynthesis.completedNoLimit", {
+        elapsed: event.elapsed_seconds as number,
+      });
+    } else {
+      text = translate(auditLanguage, "ui.llmSynthesis.completedSimple");
+    }
+  } else if (event.kind === "stopped") {
+    const rawReason = event.message || event.reason || "stopped";
+    const reasonKey = `ui.llmSynthesis.reason.${rawReason}`;
+    const reasonLabel = hasUiKey(reasonKey)
+      ? translate(auditLanguage, reasonKey as UiKey)
+      : rawReason;
+    if (hasElapsed && hasTimeout) {
+      text = translate(auditLanguage, "ui.llmSynthesis.stopped", {
+        reason: reasonLabel,
+        elapsed: event.elapsed_seconds as number,
+        timeout: event.timeout_seconds as number,
+      });
+    } else if (hasElapsed) {
+      text = translate(auditLanguage, "ui.llmSynthesis.stoppedNoLimit", {
+        reason: reasonLabel,
+        elapsed: event.elapsed_seconds as number,
+      });
+    } else {
+      text = translate(auditLanguage, "ui.llmSynthesis.stoppedSimple", {
+        reason: reasonLabel,
+      });
+    }
+    if (
+      rawReason === "llm_context_overflow" &&
+      typeof event.estimated_prompt_tokens === "number" &&
+      typeof event.prompt_token_budget === "number" &&
+      typeof event.effective_context_length === "number"
+    ) {
+      detail = translate(auditLanguage, "ui.llmSynthesis.overflowDetail", {
+        estimated: event.estimated_prompt_tokens,
+        budget: event.prompt_token_budget,
+        context: event.effective_context_length,
+      });
+    }
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="llm-synthesis-line"
+      data-llm-kind={event.kind}
+      data-llm-active={event.kind === "stage_started" && isActive ? "true" : "false"}
+      dir={auditLanguage === "fa" ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {text}
+      {detail ? ` ${detail}` : ""}
+    </span>
+  );
+}
+
 function renderSubstepPill(
   sub: RetrievalSubstepStatus | SubstageStateResult,
   t: (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) => string,
@@ -260,18 +385,60 @@ export function CurrentAudit() {
               [{state.run.run_id}] stage={state.run.current_stage || "—"} status={state.run.status || "—"}
             </div>
           )}
-          {visibleEvents.map((e, i) => (
-            <div key={i} className={`ev ev-${e.kind}`}>
-              <span className="ev-time">{e.timestamp ? e.timestamp.slice(11, 19) : ""}</span>
-              {isStage1TraceEvent(e) ? (
-                <Stage1TraceLine event={e} auditLanguage={state.auditLanguage} />
-              ) : e.operation === "ollama_runtime" ? (
-                <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
-              ) : (
-                <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
-              )}
-            </div>
-          ))}
+          {visibleEvents.map((e, i) => {
+            const isLlmActive =
+              e.stage === "llm_synthesis" &&
+              !e.operation &&
+              e.kind === "stage_started" &&
+              runActive &&
+              !state.run.stopped &&
+              !visibleEvents.slice(i + 1).some((later) => {
+                if (later.run_id && e.run_id && later.run_id !== e.run_id) {
+                  return false;
+                }
+                if (
+                  later.kind === "run_completed" ||
+                  later.kind === "run_rejected" ||
+                  (later.kind === "stopped" && !later.stage)
+                ) {
+                  return true;
+                }
+                if (later.stage === "llm_synthesis" && !later.operation) {
+                  if (
+                    e.query_unit_id &&
+                    later.query_unit_id &&
+                    later.query_unit_id !== e.query_unit_id
+                  ) {
+                    return false;
+                  }
+                  return (
+                    later.kind === "stage_completed" ||
+                    later.kind === "stopped" ||
+                    later.kind === "error" ||
+                    later.kind === "stage_failed"
+                  );
+                }
+                return false;
+              });
+            return (
+              <div key={i} className={`ev ev-${e.kind}`}>
+                <span className="ev-time">{e.timestamp ? e.timestamp.slice(11, 19) : ""}</span>
+                {isStage1TraceEvent(e) ? (
+                  <Stage1TraceLine event={e} auditLanguage={state.auditLanguage} />
+                ) : e.operation === "ollama_runtime" ? (
+                  <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isLlmSynthesisLifecycleEvent(e) ? (
+                  <LlmSynthesisLine
+                    event={e}
+                    auditLanguage={state.auditLanguage}
+                    isActive={isLlmActive}
+                  />
+                ) : (
+                  <span className="ev-body">{eventLine(e.kind, e.stage, e.message, e.operation)}</span>
+                )}
+              </div>
+            );
+          })}
           {state.transportEviction && (
             <div
               className="ev ev-transport-eviction"

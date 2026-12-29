@@ -21,8 +21,20 @@ Public surface:
 * :func:`build_provider` — configuration-driven provider selection.
 * ``locality`` — endpoint-based locality used by the privacy gate.
 """
-from .base import LLMProvider, LLMUnavailable
-from .context import build_llm_context, output_contract
+from .base import (
+    LLMCallMetadata,
+    LLMContextOverflowError,
+    LLMProvider,
+    LLMUnavailable,
+    ProviderCompletion,
+)
+from .context import (
+    PromptBudgetResult,
+    build_llm_context,
+    build_llm_context_with_budget,
+    estimate_prompt_tokens,
+    output_contract,
+)
 from .normalize import normalize_model_text
 from .orchestration import Synthesis, build_synthesis
 from .registry import KNOWN_PROVIDERS, build_provider, provider_limits
@@ -36,14 +48,20 @@ from .schema import (
 __all__ = [
     "KNOWN_PROVIDERS",
     "CandidateOutput",
+    "LLMCallMetadata",
+    "LLMContextOverflowError",
     "LLMProvider",
     "LLMResult",
     "LLMUnavailable",
+    "PromptBudgetResult",
+    "ProviderCompletion",
     "Synthesis",
     "build_llm_context",
+    "build_llm_context_with_budget",
     "build_provider",
     "build_synthesis",
     "candidate_response_schema",
+    "estimate_prompt_tokens",
     "normalize_model_text",
     "output_contract",
     "parse_llm_result",

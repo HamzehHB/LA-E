@@ -57,6 +57,14 @@ class CloudProvider(LLMProvider):
         return self._endpoint
 
     @property
+    def timeout_seconds(self) -> int:
+        return self._timeout
+
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
+
+    @property
     def credential_env(self) -> str:
         """Environment variable name only — never the credential value."""
         return self._credential_env

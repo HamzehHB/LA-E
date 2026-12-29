@@ -19,15 +19,8 @@ _LOCAL_HOST = "127.0.0.1"
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length:
-            self.rfile.read(length)
-        delay = float(getattr(self.server, "delay", 0.0) or 0.0)
-        if delay:
-            time.sleep(delay)
-        body = getattr(self.server, "body", b"{}")
-        self.send_response(200)
+    def _send_json(self, body: bytes, status: int = 200):
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -39,6 +32,33 @@ class _Handler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
+    def do_GET(self):
+        paths = getattr(self.server, "paths_called", None)
+        if isinstance(paths, list):
+            paths.append(f"GET {self.path}")
+        if self.path == "/api/ps":
+            ps_models = getattr(self.server, "ps_models", [])
+            self._send_json(json.dumps({"models": ps_models}).encode("utf-8"))
+            return
+        self._send_json(b"{}", status=404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        paths = getattr(self.server, "paths_called", None)
+        if isinstance(paths, list):
+            paths.append(f"POST {self.path}")
+        if self.path == "/api/show":
+            show_body = getattr(self.server, "show_body", b'{"parameters": "", "model_info": {}}')
+            self._send_json(show_body)
+            return
+        delay = float(getattr(self.server, "delay", 0.0) or 0.0)
+        if delay:
+            time.sleep(delay)
+        body = getattr(self.server, "body", b"{}")
+        self._send_json(body)
+
     def log_message(self, format, *args):  # type: ignore[override]
         pass
 
@@ -48,19 +68,39 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
     body = b"{}"
     delay = 0.0
+    ps_models: list[dict] = []
+    show_body = b'{"parameters": "", "model_info": {}}'
+    paths_called: list[str] = []
 
 
 class FakeOllamaServer:
     """Serve one canned JSON body over a real loopback HTTP endpoint."""
 
-    def __init__(self, body, delay: float = 0.0) -> None:
+    def __init__(self, body, delay: float = 0.0,
+                 ps_models: list[dict] | None = None,
+                 show_body: dict | None = None) -> None:
         if isinstance(body, str):
             body = body.encode("utf-8")
         self._server = _Server((_LOCAL_HOST, 0), _Handler)
         self._server.body = body
         self._server.delay = float(delay)
+        self._server.ps_models = (
+            list(ps_models)
+            if ps_models is not None
+            else [{"name": "synthetic-model", "context_length": 4096}]
+        )
+        self._server.show_body = (
+            json.dumps(show_body).encode("utf-8")
+            if show_body is not None
+            else b'{"parameters": "", "model_info": {}}'
+        )
+        self._server.paths_called = []
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True)
+
+    @property
+    def paths_called(self) -> list[str]:
+        return list(self._server.paths_called)
 
     def start(self):
         self._thread.start()

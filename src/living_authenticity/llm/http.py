@@ -37,7 +37,19 @@ def post_json(url: str, payload: dict, timeout_seconds: int,
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             raw = response.read()
+    except TimeoutError as exc:
+        raise LLMUnavailable(
+            f"LLM endpoint timed out after {timeout_seconds}s"
+        ) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", None)
+        if (
+            isinstance(reason, TimeoutError)
+            or "timed out" in str(reason or "").lower()
+        ):
+            raise LLMUnavailable(
+                f"LLM endpoint timed out after {timeout_seconds}s"
+            ) from exc
         raise LLMUnavailable(
             "LLM endpoint unreachable: " + type(exc).__name__
         ) from exc

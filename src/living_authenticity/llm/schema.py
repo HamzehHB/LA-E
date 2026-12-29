@@ -6,7 +6,7 @@ instead of being repaired, guessed, or partially accepted.
 """
 import json
 
-from .base import LLMUnavailable
+from .base import LLMCallMetadata, LLMUnavailable
 from .normalize import normalize_model_text
 
 _ALLOWED_KEYS = ("title", "body", "suggested_type", "reason", "uncertainty")
@@ -38,10 +38,12 @@ class CandidateOutput:
 
 
 class LLMResult:
-    """Validated synthesis output: one tuple of candidates."""
+    """Validated synthesis output: one tuple of candidates and optional safe metadata."""
 
-    def __init__(self, candidates=()) -> None:
+    def __init__(self, candidates=(),
+                 metadata: LLMCallMetadata | None = None) -> None:
         self.candidates = tuple(candidates)
+        self.metadata = metadata
 
 
 def candidate_response_schema(max_candidates: int = 3) -> dict:

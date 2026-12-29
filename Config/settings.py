@@ -298,7 +298,7 @@ def load_llm(config_dir: Path | str | None = None) -> dict:
             )
 
     for key in ("timeout_seconds", "max_tokens", "max_candidates",
-                "max_body_characters"):
+                "max_body_characters", "context_length"):
         value = section.get(key)
         if value is None:
             continue

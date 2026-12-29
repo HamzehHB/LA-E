@@ -47,6 +47,13 @@ def _positive_int(section: dict, key: str, default: int) -> int:
     return value
 
 
+def _optional_positive_int(section: dict, key: str) -> int | None:
+    value = section.get(key)
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
 def build_provider(config: dict | None = None) -> LLMProvider:
     """Return the configured provider implementation.
 
@@ -68,6 +75,7 @@ def build_provider(config: dict | None = None) -> LLMProvider:
     timeout = _positive_int(section, "timeout_seconds", 120)
     max_tokens = _positive_int(section, "max_tokens", 1024)
     max_candidates = _positive_int(section, "max_candidates", 3)
+    configured_context_length = _optional_positive_int(section, "context_length")
 
     if provider == "disabled":
         return DisabledProvider(model=model)
@@ -81,6 +89,8 @@ def build_provider(config: dict | None = None) -> LLMProvider:
             endpoint=endpoint or DEFAULT_ENDPOINT,
             timeout_seconds=timeout,
             max_candidates=max_candidates,
+            max_tokens=max_tokens,
+            configured_context_length=configured_context_length,
         )
     if provider == "cloud":
         if not model:

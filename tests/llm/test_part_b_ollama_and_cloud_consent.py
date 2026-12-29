@@ -609,3 +609,180 @@ def test_windows_stop_if_owned_terminates_child_process_tree(tmp_path):
         mgr.stop_if_owned()
         if grandchild_pid is not None and _pid_alive(grandchild_pid):
             subprocess.run(["taskkill", "/F", "/PID", str(grandchild_pid)], check=False)
+
+
+def test_inspect_ollama_context_length_ps_modelfile_and_fallback(monkeypatch):
+    import io
+    from src.living_authenticity.llm.ollama_runtime import inspect_ollama_context_length
+
+    class _FakeResp:
+        def __init__(self, body: dict, status: int = 200) -> None:
+            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+            self.status = status
+
+        def read(self):
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def __init__(self, ps_body, show_body) -> None:
+            self._ps = ps_body
+            self._show = show_body
+
+        def open(self, req, timeout=2.0):
+            url = req.full_url
+            if url.endswith("/api/ps"):
+                return _FakeResp(self._ps)
+            if url.endswith("/api/show"):
+                return _FakeResp(self._show)
+            raise AssertionError(f"unexpected url: {url}")
+
+    # 1. /api/ps runtime context length takes priority (works for 2048, 8192, etc.)
+    for ctx_val in (2048, 4096, 8192):
+        opener = _FakeOpener(
+            {"models": [{"name": "my-model:latest", "context_length": ctx_val}]},
+            {
+                "parameters": 'stop "<|eot_id|>"',
+                "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+            },
+        )
+        monkeypatch.setattr(
+            "src.living_authenticity.llm.ollama_runtime.urllib.request.build_opener",
+            lambda *a, _o=opener, **k: _o,
+        )
+        rt_ctx, src, max_ctx = inspect_ollama_context_length("http://127.0.0.1:11434", "my-model:latest")
+        assert (rt_ctx, src, max_ctx) == (ctx_val, "runtime_ps", 131072)
+
+    # 2. Not loaded in /api/ps -> Modelfile num_ctx parsed from /api/show
+    opener_modelfile = _FakeOpener(
+        {"models": []},
+        {
+            "parameters": 'num_ctx 16384\nstop "<|eot_id|>"',
+            "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+        },
+    )
+    monkeypatch.setattr(
+        "src.living_authenticity.llm.ollama_runtime.urllib.request.build_opener",
+        lambda *a, **k: opener_modelfile,
+    )
+    assert inspect_ollama_context_length("http://127.0.0.1:11434", "my-model:latest") == (
+        16384, "modelfile_num_ctx", 131072
+    )
+
+    # 3. Unknown runtime context returns None cleanly
+    opener_unknown = _FakeOpener(
+        {"models": []},
+        {"parameters": "", "model_info": {}},
+    )
+    monkeypatch.setattr(
+        "src.living_authenticity.llm.ollama_runtime.urllib.request.build_opener",
+        lambda *a, **k: opener_unknown,
+    )
+    assert inspect_ollama_context_length("http://127.0.0.1:11434", "my-model:latest") == (
+        None, "", None
+    )
+
+
+def test_launcher_passes_discovered_runtime_context_to_ollama_provider(tmp_path, monkeypatch):
+    from src.living_authenticity.knowledge.input.processor import process_input
+    from src.living_authenticity.llm.ollama import OllamaProvider
+
+    cfg = _setup_isolated_cfg(tmp_path, monkeypatch)
+    (cfg / settings.LLM_LOCAL_FILE).write_text(
+        "llm:\n  provider: ollama\n  model: test-llama:latest\n  endpoint: http://127.0.0.1:11434\n  timeout_seconds: 150\n  max_tokens: 1024\n",
+        encoding="utf-8",
+    )
+    launcher = Launcher(open_browser=False)
+    launcher._ollama_runtime = OllamaRuntimeManager(
+        probe_fn=lambda ep, timeout=2.0: (True, ["test-llama:latest"], ""),
+        context_probe_fn=lambda ep, model, timeout=2.0: (8192, "runtime_ps", 131072),
+    )
+
+    seen_provider: list[OllamaProvider] = []
+    orig_build = __import__(
+        "src.living_authenticity.llm.orchestration", fromlist=["build_synthesis"]
+    ).build_synthesis
+
+    def _spy_build_synthesis(provider, confirm=None, config=None):
+        if isinstance(provider, OllamaProvider):
+            seen_provider.append(provider)
+        return orig_build(provider, confirm=confirm, config=config)
+
+    monkeypatch.setattr(
+        "src.living_authenticity.llm.orchestration.build_synthesis",
+        _spy_build_synthesis,
+    )
+    monkeypatch.setattr(
+        "src.living_authenticity.llm.ollama.post_json",
+        lambda *a, **k: (_ for _ in ()).throw(LLMUnavailable("test_stop_after_context_wire")),
+    )
+
+    valid_text = "This is a sufficiently long English test message containing well over fifty alphabetical letters for Stage 1 validation."
+    processed = process_input(valid_text)
+    launcher._execute_run(
+        run_id="run-ctx-wire-01",
+        input_text=valid_text,
+        mode_value="examples",
+        retrieval_mode="lexical",
+        input_provenance=processed.provenance,
+    )
+    assert len(seen_provider) == 1
+    p = seen_provider[0]
+    assert p.runtime_context_length == 8192
+    assert p.context_length_source == "runtime_ps"
+    assert p.model_max_context_length == 131072
+    assert p.max_tokens == 1024
+    assert p.timeout_seconds == 150
+    assert p.configured_context_length is None
+
+
+def test_inspect_ollama_context_length_is_strictly_readonly_on_cold_start(monkeypatch):
+    import io
+    from src.living_authenticity.llm.ollama_runtime import inspect_ollama_context_length
+
+    class _FakeResp:
+        def __init__(self, body: dict, status: int = 200) -> None:
+            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+            self.status = status
+
+        def read(self):
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    paths_called: list[str] = []
+
+    class _ReadOnlyColdOpener:
+        def open(self, req, timeout=2.0):
+            url = req.full_url
+            paths_called.append(f"{req.get_method()} {url}")
+            if url.endswith("/api/ps"):
+                return _FakeResp({"models": []})
+            if url.endswith("/api/show"):
+                return _FakeResp({
+                    "parameters": 'stop "<|eot_id|>"',
+                    "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+                })
+            if url.endswith("/api/generate"):
+                raise AssertionError("inspect_ollama_context_length must NEVER call /api/generate")
+            raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(
+        "src.living_authenticity.llm.ollama_runtime.urllib.request.build_opener",
+        lambda *a, **k: _ReadOnlyColdOpener(),
+    )
+    assert inspect_ollama_context_length("http://127.0.0.1:11434", "cold:latest") == (
+        None, "", 131072
+    )
+    assert any(p.endswith("/api/ps") for p in paths_called)
+    assert any(p.endswith("/api/show") for p in paths_called)
+    assert not any("/api/generate" in p for p in paths_called)

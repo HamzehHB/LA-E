@@ -1,5 +1,7 @@
 """Per-unit governance loop for the bounded local-integration run driver."""
 from pathlib import Path
+import time
+from typing import Any
 
 from .guard import check_staging_eligible
 from .outcome import IntegrationUnitEntry, IntegrationUnitDetail
@@ -10,7 +12,68 @@ _LLM_SAFE_REASONS = {
     "llm_timeout": "llm_timeout",
     "llm_invalid_output": "llm_invalid_output",
     "llm_privacy_declined": "llm_privacy_declined",
+    "llm_context_overflow": "llm_context_overflow",
 }
+
+
+def _resolve_llm_timeout_seconds(synthesis, llm_config) -> int | None:
+    provider = getattr(synthesis, "_provider", None)
+    for candidate in (
+        getattr(provider, "timeout_seconds", None) if provider is not None else None,
+        getattr(synthesis, "timeout_seconds", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
+            return candidate
+    if isinstance(llm_config, dict):
+        section = llm_config.get("llm") if isinstance(llm_config.get("llm"), dict) else llm_config
+        val = section.get("timeout_seconds") if isinstance(section, dict) else None
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+_ALLOWED_DONE_REASONS = frozenset({
+    "stop",
+    "length",
+    "load",
+    "unload",
+})
+
+_ALLOWED_CONTEXT_LENGTH_SOURCES = frozenset({
+    "configured",
+    "runtime_ps",
+    "modelfile_num_ctx",
+    "unknown",
+})
+
+
+def _safe_llm_meta_fields(meta) -> dict:
+    """Extract only safe numeric/allowlisted enum telemetry fields (never raw text)."""
+    if meta is None:
+        return {}
+    out: dict = {}
+    for key in (
+        "prompt_eval_count",
+        "eval_count",
+        "estimated_prompt_tokens",
+        "prompt_token_budget",
+        "effective_context_length",
+        "reserved_output_tokens",
+    ):
+        val = getattr(meta, key, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    done_reason = getattr(meta, "done_reason", None)
+    if isinstance(done_reason, str):
+        norm_done = done_reason.strip().lower()
+        if norm_done in _ALLOWED_DONE_REASONS:
+            out["done_reason"] = norm_done
+    ctx_source = getattr(meta, "context_length_source", None)
+    if isinstance(ctx_source, str):
+        norm_src = ctx_source.strip().lower()
+        if norm_src in _ALLOWED_CONTEXT_LENGTH_SOURCES:
+            out["context_length_source"] = norm_src
+    return out
 
 
 def _request_decision(gate, query, proposal, confidence, approval_reader,
@@ -68,8 +131,14 @@ def _request_decision(gate, query, proposal, confidence, approval_reader,
 
 def _llm_safe_reason(exc) -> str:
     """Map one provider/validation failure to the audited safe-stop reason."""
+    from src.living_authenticity.llm.base import LLMContextOverflowError
+
+    if isinstance(exc, LLMContextOverflowError):
+        return "llm_context_overflow"
     text = str(exc) if isinstance(exc, Exception) else ""
     lowered = text.lower()
+    if "llm_context_overflow" in lowered:
+        return "llm_context_overflow"
     if "llm_privacy" in lowered:
         return "llm_privacy_declined"
     if "llm_invalid_output" in lowered:
@@ -978,13 +1047,24 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
 
     _synth_uid = str(getattr(query, "id", "") or "").strip()
     _synth_kwargs = {"query_unit_id": _synth_uid} if _synth_uid else {}
-    _emit("stage_started", "llm_synthesis", _synth_uid, **_synth_kwargs)
+    _timeout_s = _resolve_llm_timeout_seconds(synthesis, llm_config)
+    _start_kwargs: dict[str, Any] = dict(_synth_kwargs)
+    if _timeout_s is not None:
+        _start_kwargs["timeout_seconds"] = _timeout_s
+    _emit("stage_started", "llm_synthesis", _synth_uid, **_start_kwargs)
+    _t0 = time.monotonic()
     try:
         llm_result, _prompt, _digest = _synthesize_candidates(
             synthesis, unit_result, vault_context=vault_context)
     except Exception as exc:
+        _elapsed_s = round(max(0.0, time.monotonic() - _t0), 1)
         reason = _llm_safe_reason(exc)
-        _emit("stopped", "llm_synthesis", reason, **_synth_kwargs)
+        _stop_kwargs: dict[str, Any] = dict(_synth_kwargs)
+        _stop_kwargs["elapsed_seconds"] = _elapsed_s
+        if _timeout_s is not None:
+            _stop_kwargs["timeout_seconds"] = _timeout_s
+        _stop_kwargs.update(_safe_llm_meta_fields(getattr(exc, "metadata", None)))
+        _emit("stopped", "llm_synthesis", reason, **_stop_kwargs)
         entries.append(_safe_stop_entry(
             child, query, proposal, reason, unit_result=unit_result,
             resumed_from_run_id=resumed_from_run_id,
@@ -1028,7 +1108,13 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
             _emit("warning", "audit_persistence",
                   f"failed to construct safe-stop audit record: {exc}")
         return
-    _emit("stage_completed", "llm_synthesis", _synth_uid, **_synth_kwargs)
+    _done_elapsed_s = round(max(0.0, time.monotonic() - _t0), 1)
+    _done_kwargs: dict[str, Any] = dict(_synth_kwargs)
+    _done_kwargs["elapsed_seconds"] = _done_elapsed_s
+    if _timeout_s is not None:
+        _done_kwargs["timeout_seconds"] = _timeout_s
+    _done_kwargs.update(_safe_llm_meta_fields(getattr(llm_result, "metadata", None)))
+    _emit("stage_completed", "llm_synthesis", _synth_uid, **_done_kwargs)
     for candidate_index, candidate in enumerate(llm_result.candidates):
         if proposal.action != "CREATE":
             note = _rendered_note_for_candidate(

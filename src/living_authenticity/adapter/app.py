@@ -3502,7 +3502,24 @@ class Launcher:
                         "reason": rt.reason,
                         "message": rt.reason,
                     })
-                    if not rt.ok:
+                    if rt.ok:
+                        from src.living_authenticity.llm.ollama import OllamaProvider
+
+                        if isinstance(provider, OllamaProvider):
+                            provider = OllamaProvider(
+                                model=provider.model,
+                                endpoint=provider.endpoint,
+                                timeout_seconds=provider.timeout_seconds,
+                                temperature=provider.temperature,
+                                max_candidates=provider.max_candidates,
+                                max_tokens=provider.max_tokens,
+                                configured_context_length=provider.configured_context_length,
+                                runtime_context_length=getattr(rt, "runtime_context_length", None),
+                                context_length_source=getattr(rt, "context_length_source", ""),
+                                model_max_context_length=getattr(rt, "model_max_context_length", None),
+                                context_probe_fn=getattr(self._ollama_runtime, "inspect_context_length", None),
+                            )
+                    else:
                         _fail_model = provider.model
                         _fail_endpoint = provider.endpoint
                         _fail_msg = f"{rt.error_code}: {rt.reason}" if rt.error_code else rt.reason
