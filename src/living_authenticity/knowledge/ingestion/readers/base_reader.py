@@ -105,3 +105,18 @@ class ReaderSelectionResult:
     reader_id: str
     reader_class: str
     reader: BaseReader
+
+
+@dataclass(frozen=True)
+class ReadingResult:
+    """Immutable deterministic result of Stage 2 Reading (content acquisition only)."""
+
+    raw_text: str
+    source: str
+    source_type: str
+    reader_id: str
+    reader_class: str
+    char_count: int
+    bom_stripped: bool | None = None
+    input_id: str = ""
+    input_hash: str = ""

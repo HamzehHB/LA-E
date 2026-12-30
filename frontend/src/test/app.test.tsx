@@ -10109,5 +10109,191 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
         expect(translate("fa", key)).not.toBe(key);
       }
     });
+
+    it("tracks Reading substep transitions (running -> completed and failed with downstream pending)", () => {
+      const baseRun = {
+        run_id: "r-reading-flow",
+        current_stage: "ingestion",
+        stopped: false,
+        status: "running",
+        audit_status: "none" as const,
+      };
+      const startedEvents: RunEvent[] = [
+        { kind: "run_started", run_id: "r-reading-flow", stage: "input", message: "start", timestamp: "" },
+        { kind: "stage_completed", run_id: "r-reading-flow", stage: "input", message: "ok", timestamp: "" },
+        { kind: "stage_started", run_id: "r-reading-flow", stage: "ingestion", message: "ing", timestamp: "" },
+        {
+          kind: "status",
+          run_id: "r-reading-flow",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "completed",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          message: "selected",
+          timestamp: "",
+        },
+        {
+          kind: "status",
+          run_id: "r-reading-flow",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "started",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          message: "reading",
+          timestamp: "",
+        },
+      ];
+      const startedSubsteps = deriveStageSubsteps("ingestion", startedEvents, "r-reading-flow");
+      expect(startedSubsteps[0]).toMatchObject({ key: "reader_selection", status: "completed", evidence: "direct_stream" });
+      expect(startedSubsteps[1]).toMatchObject({ key: "reading", status: "running", evidence: "direct_stream" });
+
+      const completedEvents: RunEvent[] = [
+        ...startedEvents,
+        {
+          kind: "status",
+          run_id: "r-reading-flow",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "completed",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          raw_length: 128,
+          message: "done",
+          timestamp: "",
+        },
+      ];
+      const completedSubsteps = deriveStageSubsteps("ingestion", completedEvents, "r-reading-flow");
+      expect(completedSubsteps[1]).toMatchObject({ key: "reading", status: "completed", evidence: "direct_stream" });
+
+      const failedEvents: RunEvent[] = [
+        ...startedEvents,
+        {
+          kind: "status",
+          run_id: "r-reading-flow",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "failed",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          error_code: "reader_execution_failed",
+          message: "failed",
+          timestamp: "",
+        },
+        {
+          kind: "stage_failed",
+          run_id: "r-reading-flow",
+          stage: "ingestion",
+          operation: "reading",
+          error_code: "reader_execution_failed",
+          reader_id: "chat_input_reader",
+          message: "failed",
+          timestamp: "",
+        },
+        {
+          kind: "run_rejected",
+          run_id: "r-reading-flow",
+          stage: "paused",
+          failed_stage: "ingestion",
+          terminal_outcome: "infrastructure_error",
+          error_code: "reader_execution_failed",
+          recovery_options: ["retry", "stop"],
+          message: "paused",
+          timestamp: "",
+        },
+      ];
+      const wf = deriveWorkflow(
+        { ...baseRun, current_stage: "paused", stopped: true, status: "paused" },
+        failedEvents,
+      );
+      const byKey = Object.fromEntries(wf.map((s) => [s.key, s.state]));
+      expect(byKey.input).toBe("completed");
+      expect(byKey.ingestion).toBe("stopped");
+      expect(byKey.retrieval).toBe("pending");
+      expect(byKey.output).toBe("pending");
+
+      const failedSubsteps = deriveStageSubsteps("ingestion", failedEvents, "r-reading-flow");
+      expect(failedSubsteps[0]).toMatchObject({ key: "reader_selection", status: "completed" });
+      expect(failedSubsteps[1]).toMatchObject({ key: "reading", status: "failed", evidence: "direct_stream" });
+      for (const s of failedSubsteps.slice(2)) {
+        expect(s.status).toBe("unknown");
+      }
+    });
+
+    it("renders localized English and Persian ReadingLine entries in CurrentAudit without raw text", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+          <CurrentAudit />
+        </StoreProvider>,
+      );
+
+      const rawMarker = "reading-ui-raw-marker-never-render";
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-loc-read", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-read",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "started",
+          source_type: "chat_input",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          message: "Reading text input",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-read",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "completed",
+          source_type: "chat_input",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          raw_length: 128,
+          message: "Reading completed",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-read",
+          stage: "ingestion",
+          operation: "reading",
+          phase: "failed",
+          source_type: "chat_input",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          error_code: "reader_execution_failed",
+          message: rawMarker,
+          timestamp: "",
+        });
+      });
+
+      const linesEn = screen.getAllByTestId("reading-line");
+      expect(linesEn).toHaveLength(3);
+      expect(linesEn[0].textContent).toContain("Reading input via ChatInputReader");
+      expect(linesEn[1].textContent).toContain("Reading completed: 128 characters read");
+      expect(linesEn[1]).toHaveAttribute("data-raw-length", "128");
+      expect(linesEn[2].textContent).toContain("The selected reader failed while reading the input.");
+      expect(linesEn[2].textContent).not.toContain(rawMarker);
+
+      await act(async () => {
+        ctx!.setAuditLanguage("fa");
+      });
+      const linesFa = screen.getAllByTestId("reading-line");
+      expect(linesFa[0]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[0].textContent).toContain("در حال خواندن ورودی با ChatInputReader");
+      expect(linesFa[1].textContent).toContain("خواندن تکمیل شد: 128 نویسه خوانده شد");
+      expect(linesFa[2].textContent).toContain("خواننده انتخاب‌شده هنگام خواندن ورودی دچار خطا شد.");
+      expect(linesFa[2].textContent).not.toContain(rawMarker);
+    });
   });
 });

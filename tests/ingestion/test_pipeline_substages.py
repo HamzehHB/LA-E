@@ -609,3 +609,263 @@ class TestPipelineSubstages:
         assert not any(e.get("operation") in ("reading", "cleaning") for e in events)
         for ev in events:
             assert secret not in str(ev)
+
+    def test_reading_produces_structured_reading_result_and_preserves_verbatim_content(self, tmp_path):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReadingResult,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        captured: list[ReadingResult] = []
+        pipe = _pipeline()
+        orig_process = pipe._process
+
+        def _spy_process(reading, *args, **kwargs):
+            captured.append(reading)
+            return orig_process(reading, *args, **kwargs)
+
+        pipe._process = _spy_process  # type: ignore[method-assign]
+
+        # Interactive text with leading UTF-8 BOM
+        prov = InputProvenance(
+            input_id="inp-read-01",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=50,
+            char_length=50,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-read-01",
+            input_type="text",
+        )
+        raw_bom = "\ufeffObservation:\nLine   \r\n\r\n\r\n[[Link]]\r\n"
+        res_bom = pipe.ingest_text(
+            raw_bom,
+            source="chat_input:inp-read-01",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+        assert not hasattr(res_bom, "reading")
+        assert len(captured) == 1
+        rr_bom = captured[0]
+        assert isinstance(rr_bom, ReadingResult)
+        assert rr_bom.raw_text == raw_bom[1:]
+        assert rr_bom.char_count == len(raw_bom[1:])
+        assert rr_bom.bom_stripped is True
+        assert rr_bom.reader_id == "chat_input_reader"
+        assert rr_bom.reader_class == "ChatInputReader"
+        assert rr_bom.source_type == "chat_input"
+        assert rr_bom.input_id == "inp-read-01"
+        assert rr_bom.input_hash == "a" * 64
+
+        # Interactive text without BOM
+        raw_plain = "Observation:\nPlain text without BOM.\n"
+        pipe.ingest_text(
+            raw_plain,
+            source="chat_input:inp-read-02",
+            kind="chat_input",
+            phased=True,
+            interactive_only=True,
+        )
+        rr_plain = captured[1]
+        assert rr_plain.bom_stripped is False
+        assert rr_plain.raw_text == raw_plain
+
+        # File-based reading: bom_stripped is honestly None
+        note_file = tmp_path / "note.md"
+        note_file.write_text("Observation:\nFile note content.\n", encoding="utf-8")
+        pipe.ingest(str(note_file), phased=True)
+        rr_file = captured[2]
+        assert rr_file.bom_stripped is None
+        assert rr_file.reader_class == "MarkdownReader"
+        assert rr_file.char_count == len(rr_file.raw_text)
+
+    def test_reading_empty_and_whitespace_interactive_fails_closed_while_file_empty_preserved(self, tmp_path):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderExecutionError,
+        )
+
+        for empty_input in ("", "\ufeff", "   \r\n\t  "):
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            with pytest.raises(ReaderExecutionError) as exc_info:
+                pipe.ingest_text(
+                    empty_input,
+                    source="chat_input:inp-empty",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert err.error_code == "reader_execution_failed"
+            assert err.operation == "reading"
+            assert err.reader_id == "chat_input_reader"
+            ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+            assert ops == [
+                ("reader_selection", "started"),
+                ("reader_selection", "completed"),
+                ("reading", "started"),
+                ("reading", "failed"),
+            ]
+            assert not any(e.get("operation") == "cleaning" for e in events)
+
+        # Valid interactive input with surrounding whitespace is NOT stripped during Reading
+        spaced = "  Observation:\nValid content kept verbatim.  "
+        res = _pipeline().ingest_text(
+            spaced,
+            source="chat_input:inp-spaced",
+            kind="chat_input",
+            phased=True,
+            interactive_only=True,
+        )
+        assert res.raw_text == spaced
+
+        # Internal file ingestion preserves empty Markdown compatibility (e.g. Vault empty-draft.md)
+        empty_md = tmp_path / "empty-draft.md"
+        empty_md.write_text("", encoding="utf-8")
+        res_empty = _pipeline().ingest(str(empty_md), phased=True)
+        assert res_empty.raw_text == ""
+
+    def test_reading_exception_privacy_blocks_raw_input_in_message_cause_traceback_and_events(self, tmp_path):
+        import traceback
+
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            BaseReader,
+            ReaderExecutionError,
+        )
+        from src.living_authenticity.knowledge.ingestion.readers.chat_input_reader import (
+            ChatInputReader,
+        )
+
+        marker = "reading-privacy-sentinel-42"
+
+        class EchoRuntimeErrorReader(ChatInputReader):
+            def read_text(self, text: str) -> str:
+                raise RuntimeError(f"boom near {marker}")
+
+        class EchoReaderExecutionErrorReader(ChatInputReader):
+            def read_text(self, text: str) -> str:
+                raise ReaderExecutionError(
+                    f"leaked {marker}",
+                    error_code="custom_bad_code",
+                    reader_id="forged_id",
+                    reader_class="ForgedClass",
+                    source_type="forged",
+                )
+
+        class EchoFileReaderExecutionErrorReader(BaseReader):
+            reader_id = "echo_file_reader"
+            supported_source_types = (".md",)
+
+            def read(self, file_path: str) -> str:
+                raise ReaderExecutionError(
+                    f"file leaked {marker}",
+                    error_code="custom_file_code",
+                    reader_id="forged_file_id",
+                    reader_class="ForgedFileClass",
+                    source_type="forged_file",
+                )
+
+        # 1. Interactive text mode: RuntimeError and ReaderExecutionError
+        for reader_inst, exc_type_name in (
+            (EchoRuntimeErrorReader(), "RuntimeError"),
+            (EchoReaderExecutionErrorReader(), "ReaderExecutionError"),
+        ):
+            cls_name = type(reader_inst).__name__
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.reader_registry.register("chat_input", reader_inst)
+
+            with pytest.raises(ReaderExecutionError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} should never appear in diagnostics.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+
+            err = exc_info.value
+            assert str(err) == f"Reader '{cls_name}' failed during reading ({exc_type_name})"
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert err.error_code == "reader_execution_failed"
+            assert err.operation == "reading"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == cls_name
+            assert err.source_type == "chat_input"
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+            for ev in events:
+                assert marker not in str(ev)
+                assert "forged" not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)
+
+        # 2. File mode: ReaderExecutionError raised by file reader is also sanitized
+        note_file = tmp_path / "echo_file.md"
+        note_file.write_text(f"Observation:\n{marker}\n", encoding="utf-8")
+        file_events = []
+        file_pipe = _pipeline(stage_observer=file_events.append)
+        file_pipe.reader_registry.register(".md", EchoFileReaderExecutionErrorReader())
+        with pytest.raises(ReaderExecutionError) as file_exc_info:
+            file_pipe.ingest(str(note_file), phased=True)
+
+        f_err = file_exc_info.value
+        assert str(f_err) == "Reader 'EchoFileReaderExecutionErrorReader' failed during reading (ReaderExecutionError)"
+        assert marker not in str(f_err)
+        assert marker not in repr(f_err)
+        assert f_err.__cause__ is None
+        assert f_err.__context__ is None
+        assert f_err.error_code == "reader_execution_failed"
+        assert f_err.operation == "reading"
+        assert f_err.reader_id == "echo_file_reader"
+        assert f_err.reader_class == "EchoFileReaderExecutionErrorReader"
+        assert f_err.source_type == ".md"
+        file_tb = "".join(traceback.format_exception(type(f_err), f_err, f_err.__traceback__))
+        assert marker not in file_tb
+        for ev in file_events:
+            assert marker not in str(ev)
+            assert "forged" not in str(ev)
+
+    def test_ingest_file_reading_validates_str_output_and_omits_local_paths_from_reading_events(self, tmp_path):
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            BaseReader,
+            ReaderExecutionError,
+        )
+
+        note_file = tmp_path / "telemetry_note.md"
+        note_file.write_text("Observation:\nChecking file reading telemetry privacy.\n", encoding="utf-8")
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        pipe.ingest(str(note_file), phased=True)
+
+        reading_events = [e for e in events if e.get("operation") == "reading"]
+        assert [(e.get("phase")) for e in reading_events] == ["started", "completed"]
+        completed_ev = reading_events[1]
+        assert completed_ev["reader"] == "MarkdownReader"
+        assert completed_ev["source_type"] == ".md"
+        assert completed_ev["raw_length"] == len("Observation:\nChecking file reading telemetry privacy.\n")
+        for ev in reading_events:
+            assert str(tmp_path) not in str(ev)
+            assert "source" not in ev
+
+        class NonStrFileReader(BaseReader):
+            reader_id = "nonstr_file_reader"
+            supported_source_types = (".md",)
+
+            def read(self, file_path: str) -> str:
+                return cast(str, 98765)
+
+        bad_pipe = _pipeline()
+        bad_pipe.reader_registry.register(".md", NonStrFileReader())
+        with pytest.raises(ReaderExecutionError) as exc_info:
+            bad_pipe.ingest(str(note_file), phased=True)
+        assert exc_info.value.error_code == "reader_execution_failed"
+        assert exc_info.value.__cause__ is None

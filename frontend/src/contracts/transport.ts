@@ -450,6 +450,7 @@ export interface RunEvent {
   input_id?: string;
   reader?: string;
   reader_id?: string;
+  raw_length?: number;
   resumed_from_run_id?: string;
   input_hash?: string;
   vault_id?: string;

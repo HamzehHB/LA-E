@@ -4,7 +4,7 @@ import hashlib
 import inspect
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, NoReturn
 
 from src.living_authenticity.knowledge.ingestion.chunking.chunker_registry import (
     ChunkerRegistry,
@@ -31,6 +31,7 @@ from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
     ReaderExecutionError,
     ReaderSelectionError,
     ReaderSelectionResult,
+    ReadingResult,
 )
 from src.living_authenticity.knowledge.ingestion.readers.reader_registry import ReaderRegistry
 
@@ -172,6 +173,162 @@ class IngestionPipeline:
                 self.observer_errors.append(err)
             return False
 
+    def _execute_reading(
+        self,
+        selection: ReaderSelectionResult,
+        *,
+        source: str,
+        text: str | None = None,
+        file_path: str | None = None,
+        interactive_only: bool = False,
+        observer: Callable | None = None,
+        is_phased: bool = False,
+        prov_run_id: str = "",
+        base_prov_extra: dict[str, Any] | None = None,
+        run_errors: list[dict] | None = None,
+    ) -> ReadingResult:
+        """Execute Stage 2 Reading (content acquisition only) fail-closed.
+
+        Privacy: never interpolates arbitrary ``str(exc)`` from reader exceptions
+        and never emits local filesystem paths or raw input text in telemetry.
+        """
+        reader = selection.reader
+        reader_name = selection.reader_class
+        reader_id = selection.reader_id
+        source_type = selection.source_type
+        prov_extra = dict(base_prov_extra or {})
+        is_text_mode = text is not None
+        prov_input_id = str(prov_extra.get("input_id", "") or "")
+        prov_input_hash = str(prov_extra.get("input_hash", "") or "")
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Reading text input" if is_text_mode else "Reading file input",
+                operation="reading",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_reading(message: str) -> NoReturn:
+            exec_err = ReaderExecutionError(
+                message,
+                error_code="reader_execution_failed",
+                source_type=source_type,
+                reader_id=reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Reading failed: {exec_err}",
+                    operation="reading",
+                    phase="failed",
+                    extra={
+                        "error": str(exec_err),
+                        "error_code": exec_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": reader_id,
+                        "source_type": source_type,
+                        **prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise exec_err
+
+        # Pipeline-detected pre-invocation contract check
+        if is_text_mode:
+            read_fn = getattr(reader, "read_text", None)
+            if not callable(read_fn):
+                _fail_reading(
+                    f"Selected reader '{reader_name}' does not implement callable read_text()"
+                )
+        else:
+            read_fn = getattr(reader, "read", None)
+            if not callable(read_fn):
+                _fail_reading(
+                    f"Selected reader '{reader_name}' does not implement callable read()"
+                )
+
+        # Strict exception boundary around the actual Reader invocation:
+        # every Reader-originated exception (including ReaderExecutionError) is
+        # reduced to its class name only and re-raised OUTSIDE the except block
+        # so neither __cause__ nor __context__ retains the original exception.
+        raw_text: Any = None
+        reader_exc_type_name: str | None = None
+        try:
+            if is_text_mode:
+                raw_text = read_fn(text)
+            else:
+                raw_text = read_fn(file_path)
+        except Exception as exc:
+            reader_exc_type_name = type(exc).__name__
+
+        if reader_exc_type_name is not None:
+            _fail_reading(
+                f"Reader '{reader_name}' failed during reading ({reader_exc_type_name})"
+            )
+
+        # Pipeline-detected post-invocation output contract checks
+        if not isinstance(raw_text, str):
+            _fail_reading(
+                f"Selected reader '{reader_name}' returned non-string output ({type(raw_text).__name__})"
+            )
+
+        if interactive_only and not raw_text.strip():
+            _fail_reading(
+                f"Selected reader '{reader_name}' produced empty content"
+            )
+
+        bom_stripped: bool | None = (
+            (text.startswith("\ufeff") and not raw_text.startswith("\ufeff"))
+            if is_text_mode and text is not None
+            else None
+        )
+        reading_result = ReadingResult(
+            raw_text=raw_text,
+            source=source,
+            source_type=source_type,
+            reader_id=reader_id,
+            reader_class=reader_name,
+            char_count=len(raw_text),
+            bom_stripped=bom_stripped,
+            input_id=prov_input_id,
+            input_hash=prov_input_hash,
+        )
+        completed_msg = (
+            f"Reading completed: {reading_result.char_count} characters received"
+            if is_text_mode
+            else f"Reading completed: {reading_result.char_count} characters read"
+        )
+        self._emit(
+            observer,
+            "status",
+            completed_msg,
+            operation="reading",
+            phase="completed",
+            extra={
+                "raw_length": reading_result.char_count,
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "source_type": source_type,
+                **prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return reading_result
+
     def ingest(
         self,
         file_path: str,
@@ -184,6 +341,13 @@ class IngestionPipeline:
         run_errors: list[dict] = []
         self.observer_errors = run_errors
         prov_run_id = getattr(input_provenance, "run_id", "") if input_provenance else ""
+        prov_input_id = getattr(input_provenance, "input_id", "") if input_provenance else ""
+        prov_input_hash = getattr(input_provenance, "input_hash", "") if input_provenance else ""
+        base_prov_extra: dict[str, Any] = {}
+        if isinstance(prov_input_id, str) and prov_input_id:
+            base_prov_extra["input_id"] = prov_input_id
+        if isinstance(prov_input_hash, str) and prov_input_hash:
+            base_prov_extra["input_hash"] = prov_input_hash
         file_name = Path(file_path).name
 
         # Sub-stage 1: Reader Selection
@@ -246,46 +410,20 @@ class IngestionPipeline:
         )
 
         # Sub-stage 2: Reading
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                f"Reading text from '{file_name}'",
-                operation="reading",
-                phase="started",
-                extra={"source": file_path},
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
-            raw_text = reader.read(file_path)
-        except Exception as exc:
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Reading failed: {exc}",
-                    operation="reading",
-                    phase="failed",
-                    extra={"error": str(exc), "source": file_path},
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
-        self._emit(
-            obs,
-            "status",
-            f"Reading completed: {len(raw_text)} characters read from '{file_name}'",
-            operation="reading",
-            phase="completed",
-            extra={"raw_length": len(raw_text), "source": file_path},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
+        reading_result = self._execute_reading(
+            selection,
+            source=file_path,
+            file_path=file_path,
+            interactive_only=False,
+            observer=obs,
+            is_phased=is_phased,
+            prov_run_id=prov_run_id,
+            base_prov_extra=base_prov_extra,
+            run_errors=run_errors,
         )
 
         return self._process(
-            raw_text,
-            source=file_path,
+            reading_result,
             kind=file_path,
             reader=reader,
             reader_id=reader_id,
@@ -448,94 +586,20 @@ class IngestionPipeline:
         )
 
         # Sub-stage 2: Reading (fail-closed, zero silent fallback)
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                "Reading text input",
-                operation="reading",
-                phase="started",
-                extra={
-                    "reader": reader_name,
-                    "reader_id": reader_id,
-                    "source_type": selection.source_type,
-                    **base_prov_extra,
-                },
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
-            read_text_fn = getattr(reader, "read_text", None)
-            if not callable(read_text_fn):
-                raise ReaderExecutionError(
-                    f"Selected reader '{reader_name}' does not implement callable read_text()",
-                    error_code="reader_execution_failed",
-                    source_type=selection.source_type,
-                    reader_id=reader_id,
-                    reader_class=reader_name,
-                )
-            raw_text = read_text_fn(text)
-            if not isinstance(raw_text, str):
-                raise ReaderExecutionError(
-                    f"Selected reader '{reader_name}' returned non-string output ({type(raw_text).__name__})",
-                    error_code="reader_execution_failed",
-                    source_type=selection.source_type,
-                    reader_id=reader_id,
-                    reader_class=reader_name,
-                )
-        except Exception as exc:
-            if isinstance(exc, ReaderExecutionError):
-                exec_err = exc
-            else:
-                exec_err = ReaderExecutionError(
-                    f"Reader '{reader_name}' failed during reading: {sanitize_diagnostic_text(str(exc)) or type(exc).__name__}",
-                    error_code="reader_execution_failed",
-                    source_type=selection.source_type,
-                    reader_id=reader_id,
-                    reader_class=reader_name,
-                )
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Reading failed: {exec_err}",
-                    operation="reading",
-                    phase="failed",
-                    extra={
-                        "error": str(exec_err),
-                        "error_code": exec_err.error_code,
-                        "reader": reader_name,
-                        "reader_id": reader_id,
-                        "source_type": selection.source_type,
-                        **base_prov_extra,
-                    },
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            if exec_err is exc:
-                raise
-            raise exec_err from exc
-
-        self._emit(
-            obs,
-            "status",
-            f"Reading completed: {len(raw_text)} characters received",
-            operation="reading",
-            phase="completed",
-            extra={
-                "raw_length": len(raw_text),
-                "reader": reader_name,
-                "reader_id": reader_id,
-                "source_type": selection.source_type,
-                **base_prov_extra,
-            },
-            run_id=prov_run_id,
-            errors_collector=run_errors,
+        reading_result = self._execute_reading(
+            selection,
+            source=source,
+            text=text,
+            interactive_only=interactive_only,
+            observer=obs,
+            is_phased=is_phased,
+            prov_run_id=prov_run_id,
+            base_prov_extra=base_prov_extra,
+            run_errors=run_errors,
         )
 
         return self._process(
-            raw_text,
-            source=source,
+            reading_result,
             kind=kind,
             reader=reader,
             reader_id=reader_id,
@@ -547,8 +611,7 @@ class IngestionPipeline:
 
     def _process(
         self,
-        raw_text: str,
-        source: str,
+        reading: ReadingResult,
         kind: str,
         reader: BaseReader | None = None,
         reader_id: str = "",
@@ -557,7 +620,11 @@ class IngestionPipeline:
         run_errors: list[dict] | None = None,
         phased: bool = False,
     ) -> IngestionResult:
-        """Shared ingestion body over raw text (analysis-only, no writes)."""
+        """Shared ingestion body over a structured ReadingResult (analysis-only, no writes)."""
+        raw_text = reading.raw_text
+        source = reading.source
+        if not reader_id:
+            reader_id = reading.reader_id
         obs = observer if observer is not None else self.stage_observer
         is_phased = phased
         if run_errors is None:

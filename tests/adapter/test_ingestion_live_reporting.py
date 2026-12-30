@@ -588,3 +588,122 @@ def test_unexpected_selection_runtime_error_routes_to_errors_partition(tmp_path)
     assert secret_phrase not in json.dumps(rec, ensure_ascii=False)
     for ev in events:
         assert secret_phrase not in json.dumps(ev, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("raise_kind", ["runtime_error", "reader_execution_error"])
+def test_reading_exception_echoing_input_never_leaks_to_events_or_audit(tmp_path, raise_kind):
+    from src.living_authenticity.knowledge.ingestion.readers.base_reader import ReaderExecutionError
+    from src.living_authenticity.knowledge.ingestion.readers.chat_input_reader import ChatInputReader
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    class _EchoingRuntimeReader(ChatInputReader):
+        def read_text(self, text: str) -> str:
+            raise RuntimeError(f"reader failed while parsing: {text}")
+
+    class _EchoingExecErrorReader(ChatInputReader):
+        def read_text(self, text: str) -> str:
+            raise ReaderExecutionError(
+                f"reader execution leaked: {text}",
+                error_code="forged_code",
+                reader_id="forged_reader_id",
+                reader_class="ForgedReaderClass",
+                source_type="forged_source",
+            )
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        reader_inst = (
+            _EchoingRuntimeReader()
+            if raise_kind == "runtime_error"
+            else _EchoingExecErrorReader()
+        )
+        pipe.reader_registry.register("chat_input", reader_inst)
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    marker = "reading-audit-privacy-marker"
+    text = f"Observation:\n{marker} ensuring echoed reader exceptions never leak.\n"
+    run_id = f"run-reading-exception-privacy-{raise_kind}"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    stage_failed = next(e for e in events if e.get("kind") == "stage_failed")
+    assert stage_failed["stage"] == "ingestion"
+    assert stage_failed["operation"] == "reading"
+    assert stage_failed["error_code"] == "reader_execution_failed"
+    assert stage_failed["reader_id"] == "chat_input_reader"
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+    rec = json.loads(errors_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["validation_result"] == "reader_execution_failed"
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:reading" in rec["provenance"]
+    assert marker not in json.dumps(rec, ensure_ascii=False)
+    assert "forged" not in json.dumps(rec, ensure_ascii=False)
+    for ev in events:
+        assert marker not in json.dumps(ev, ensure_ascii=False)
+        assert "forged" not in json.dumps(ev, ensure_ascii=False)
+
+
+def test_reading_empty_interactive_output_routes_to_errors_partition(tmp_path):
+    from src.living_authenticity.knowledge.ingestion.readers.chat_input_reader import ChatInputReader
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    class _WhitespaceReader(ChatInputReader):
+        def read_text(self, text: str) -> str:
+            return "   \n  "
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        pipe.reader_registry.register("chat_input", _WhitespaceReader())
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    text = "Observation:\nSufficient valid input text verifying empty reader output handling.\n"
+    run_id = "run-reading-empty-output"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "errors"
+    assert audit_ev["audit_partitions"] == ["errors"]
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+    rec = json.loads(errors_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["validation_result"] == "reader_execution_failed"
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:reading" in rec["provenance"]
