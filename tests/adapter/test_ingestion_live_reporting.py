@@ -707,3 +707,140 @@ def test_reading_empty_interactive_output_routes_to_errors_partition(tmp_path):
     assert rec["validation_result"] == "reader_execution_failed"
     assert rec["selected_reader"] == "chat_input_reader"
     assert "stage2_halt:reading" in rec["provenance"]
+
+
+@pytest.mark.parametrize(
+    "failure_kind,expected_code",
+    [
+        ("runtime_error", "cleaning_failed"),
+        ("forged_cleaning_error", "cleaning_failed"),
+        ("content_loss", "cleaning_content_loss"),
+    ],
+)
+def test_cleaning_failures_attributed_to_cleaning_and_persisted_to_errors_without_leak(
+    tmp_path, failure_kind, expected_code
+):
+    from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
+        Cleaner,
+        CleaningError,
+    )
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    class _RuntimeCleaner(Cleaner):
+        def clean(self, text: str) -> str:
+            raise RuntimeError(f"cleaner failed on: {text}")
+
+    class _ForgedCleaner(Cleaner):
+        def clean(self, text: str) -> str:
+            raise CleaningError(
+                f"forged cleaner leak: {text}",
+                error_code="forged_code",
+                reader_id="forged_reader",
+                reader_class="ForgedReader",
+                source_type="forged_source",
+            )
+
+    class _LossyCleaner(Cleaner):
+        def clean(self, text: str) -> str:
+            return "Observation:\n"
+
+    cleaner_map = {
+        "runtime_error": _RuntimeCleaner(),
+        "forged_cleaning_error": _ForgedCleaner(),
+        "content_loss": _LossyCleaner(),
+    }
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        pipe.ingestion.cleaner = cleaner_map[failure_kind]
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    marker = "cleaning-audit-privacy-marker"
+    text = f"Observation:\n{marker} verifying cleaning error attribution and privacy.\n"
+    run_id = f"run-cleaning-fail-{failure_kind}"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    stage_failed = next(e for e in events if e.get("kind") == "stage_failed")
+    assert stage_failed["stage"] == "ingestion"
+    assert stage_failed["operation"] == "cleaning"
+    assert stage_failed["error_code"] == expected_code
+    assert stage_failed["reader_id"] == "chat_input_reader"
+
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "errors"
+    assert audit_ev["audit_partitions"] == ["errors"]
+
+    rej_ev = next(e for e in events if e.get("kind") == "run_rejected")
+    assert rej_ev["failed_stage"] == "ingestion"
+    assert rej_ev["terminal_outcome"] == "infrastructure_error"
+    assert rej_ev["error_code"] == expected_code
+    assert rej_ev["recovery_options"] == ["retry", "stop"]
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+    rec = json.loads(errors_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["validation_result"] == expected_code
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:cleaning" in rec["provenance"]
+    rec_json = json.dumps(rec, ensure_ascii=False)
+    assert marker not in rec_json
+    for forged_val in ("forged_code", "forged_reader", "ForgedReader", "forged_source", "forged cleaner leak"):
+        assert forged_val not in rec_json
+    for ev in events:
+        ev_json = json.dumps(ev, ensure_ascii=False)
+        assert marker not in ev_json
+        for forged_val in ("forged_code", "forged_reader", "ForgedReader", "forged_source", "forged cleaner leak"):
+            assert forged_val not in ev_json
+
+
+def test_live_cleaning_completed_emits_cleaned_length_and_provenance(tmp_path):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    marker = "cleaning-completed-privacy-marker"
+    text = f"Observation:   \r\n{marker} verifying live cleaning telemetry metadata.\r\n"
+    run_id = "run-cleaning-completed-meta"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    cleaning_done = next(
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "cleaning"
+        and e.get("phase") == "completed"
+    )
+    assert isinstance(cleaning_done["cleaned_length"], int)
+    assert cleaning_done["cleaned_length"] > 0
+    assert cleaning_done["reader_id"] == "chat_input_reader"
+    assert cleaning_done["source_type"] == "chat_input"
+    assert cleaning_done["input_id"].startswith("inp-")
+    assert len(cleaning_done["input_hash"]) == 64
+    assert marker not in json.dumps(cleaning_done, ensure_ascii=False)

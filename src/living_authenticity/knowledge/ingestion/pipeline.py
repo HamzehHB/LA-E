@@ -15,7 +15,12 @@ from src.living_authenticity.knowledge.analysis.classification.base_classifier i
 from src.living_authenticity.knowledge.analysis.classification.result import (
     ClassificationResult,
 )
-from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import Cleaner
+from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
+    Cleaner,
+    CleaningError,
+    CleaningResult,
+    verify_cleaning_preservation,
+)
 from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import Normalizer
 from src.living_authenticity.knowledge.ingestion.extraction.extractor_registry import (
     ExtractorRegistry,
@@ -329,6 +334,146 @@ class IngestionPipeline:
         )
         return reading_result
 
+    def _execute_cleaning(
+        self,
+        reading: ReadingResult,
+        *,
+        interactive_only: bool = False,
+        observer: Callable | None = None,
+        is_phased: bool = False,
+        prov_run_id: str = "",
+        base_prov_extra: dict[str, Any] | None = None,
+        run_errors: list[dict] | None = None,
+    ) -> CleaningResult:
+        """Execute Stage 2 Cleaning with deterministic content & structural preservation.
+
+        Privacy: never interpolates arbitrary ``str(exc)`` from cleaner exceptions,
+        raises fresh sanitized ``CleaningError`` outside the ``except`` block so
+        neither ``__cause__`` nor ``__context__`` retains the original exception,
+        and never emits local filesystem paths or raw input text in telemetry.
+        """
+        raw_text = reading.raw_text
+        reader_name = reading.reader_class
+        reader_id = reading.reader_id
+        source_type = reading.source_type
+        prov_extra: dict[str, Any] = dict(base_prov_extra or {})
+        if reading.input_id and "input_id" not in prov_extra:
+            prov_extra["input_id"] = reading.input_id
+        if reading.input_hash and "input_hash" not in prov_extra:
+            prov_extra["input_hash"] = reading.input_hash
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Cleaning raw text",
+                operation="cleaning",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_cleaning(message: str, *, error_code: str = "cleaning_failed") -> NoReturn:
+            clean_err = CleaningError(
+                message,
+                error_code=error_code,
+                source_type=source_type,
+                reader_id=reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Cleaning failed: {clean_err}",
+                    operation="cleaning",
+                    phase="failed",
+                    extra={
+                        "error": str(clean_err),
+                        "error_code": clean_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": reader_id,
+                        "source_type": source_type,
+                        **prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise clean_err
+
+        cleaner_name = type(self.cleaner).__name__
+        clean_fn = getattr(self.cleaner, "clean", None)
+        if not callable(clean_fn):
+            _fail_cleaning(
+                f"Configured cleaner '{cleaner_name}' does not implement callable clean()",
+                error_code="cleaning_failed",
+            )
+
+        # Strict exception boundary around the actual Cleaner invocation:
+        # every Cleaner-originated exception (including forged CleaningError)
+        # is reduced to its class name only and raised OUTSIDE the except block
+        # so neither __cause__ nor __context__ retains the original exception.
+        cleaned_text: Any = None
+        cleaner_exc_type_name: str | None = None
+        try:
+            cleaned_text = clean_fn(raw_text)
+        except Exception as exc:
+            cleaner_exc_type_name = type(exc).__name__
+
+        if cleaner_exc_type_name is not None:
+            _fail_cleaning(
+                f"Cleaner '{cleaner_name}' failed during cleaning ({cleaner_exc_type_name})",
+                error_code="cleaning_failed",
+            )
+
+        if not isinstance(cleaned_text, str):
+            _fail_cleaning(
+                f"Configured cleaner '{cleaner_name}' returned non-string output ({type(cleaned_text).__name__})",
+                error_code="cleaning_failed",
+            )
+
+        if interactive_only and not cleaned_text.strip():
+            _fail_cleaning(
+                f"Configured cleaner '{cleaner_name}' produced empty content",
+                error_code="cleaning_content_loss",
+            )
+
+        if not verify_cleaning_preservation(raw_text, cleaned_text):
+            _fail_cleaning(
+                f"Configured cleaner '{cleaner_name}' violated deterministic content and structural preservation",
+                error_code="cleaning_content_loss",
+            )
+
+        cleaning_result = CleaningResult(
+            reading=reading,
+            cleaned_text=cleaned_text,
+            cleaned_char_count=len(cleaned_text),
+            preservation_verified=True,
+        )
+        self._emit(
+            observer,
+            "status",
+            f"Cleaning completed: line endings and whitespace normalized ({cleaning_result.cleaned_char_count} characters)",
+            operation="cleaning",
+            phase="completed",
+            extra={
+                "cleaned_length": cleaning_result.cleaned_char_count,
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "source_type": source_type,
+                **prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return cleaning_result
+
     def ingest(
         self,
         file_path: str,
@@ -431,6 +576,7 @@ class IngestionPipeline:
             input_provenance=input_provenance,
             run_errors=run_errors,
             phased=is_phased,
+            interactive_only=False,
         )
 
     def ingest_text(
@@ -607,6 +753,7 @@ class IngestionPipeline:
             input_provenance=input_provenance,
             run_errors=run_errors,
             phased=is_phased,
+            interactive_only=interactive_only,
         )
 
     def _process(
@@ -619,6 +766,7 @@ class IngestionPipeline:
         input_provenance: object | None = None,
         run_errors: list[dict] | None = None,
         phased: bool = False,
+        interactive_only: bool = False,
     ) -> IngestionResult:
         """Shared ingestion body over a structured ReadingResult (analysis-only, no writes)."""
         raw_text = reading.raw_text
@@ -632,42 +780,17 @@ class IngestionPipeline:
             self.observer_errors = run_errors
         prov_run_id = getattr(input_provenance, "run_id", "") if input_provenance else ""
 
-        # Sub-stage 3: Cleaning
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                "Cleaning raw text",
-                operation="cleaning",
-                phase="started",
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
-            cleaned_text = self.cleaner.clean(raw_text)
-        except Exception as exc:
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Cleaning failed: {exc}",
-                    operation="cleaning",
-                    phase="failed",
-                    extra={"error": str(exc)},
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
-        self._emit(
-            obs,
-            "status",
-            f"Cleaning completed: line endings and whitespace normalized ({len(cleaned_text)} characters)",
-            operation="cleaning",
-            phase="completed",
-            extra={"cleaned_length": len(cleaned_text)},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
+        # Sub-stage 3: Cleaning (deterministic content & structural preservation)
+        cleaning_result = self._execute_cleaning(
+            reading,
+            interactive_only=interactive_only,
+            observer=obs,
+            is_phased=is_phased,
+            prov_run_id=prov_run_id,
+            run_errors=run_errors,
         )
+        cleaned_text = cleaning_result.cleaned_text
+        raw_text = cleaning_result.reading.raw_text
 
         # Sub-stage 4: Normalization
         if is_phased:

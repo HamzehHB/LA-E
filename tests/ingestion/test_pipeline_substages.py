@@ -869,3 +869,199 @@ class TestPipelineSubstages:
             bad_pipe.ingest(str(note_file), phased=True)
         assert exc_info.value.error_code == "reader_execution_failed"
         assert exc_info.value.__cause__ is None
+
+    def test_cleaning_produces_minimal_cleaning_result_and_preserves_multi_concept_separation(self):
+        from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
+            CleaningResult,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        captured: list[CleaningResult] = []
+        pipe = _pipeline()
+        orig_clean_exec = pipe._execute_cleaning
+
+        def _spy_exec_cleaning(*args, **kwargs):
+            res = orig_clean_exec(*args, **kwargs)
+            captured.append(res)
+            return res
+
+        pipe._execute_cleaning = _spy_exec_cleaning  # type: ignore[method-assign]
+
+        prov = InputProvenance(
+            input_id="inp-clean-01",
+            input_hash="c" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=120,
+            char_length=120,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-clean-01",
+            input_type="text",
+        )
+        raw = (
+            "Observation:   \r\n"
+            "First independent observation about sustained pressure.\r\n\r\n\r\n"
+            "Concept:\r\n"
+            "Second independent concept defining calmness clearly.\r\n"
+        )
+        result = pipe.ingest_text(
+            raw,
+            source="chat_input:inp-clean-01",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+        assert not hasattr(result, "cleaning")
+        assert len(captured) == 1
+        cr = captured[0]
+        assert isinstance(cr, CleaningResult)
+        assert cr.reading.raw_text == raw
+        assert cr.cleaned_text == result.cleaned_text
+        assert cr.cleaned_char_count == len(result.cleaned_text)
+        assert cr.preservation_verified is True
+        assert cr.reading.input_id == "inp-clean-01"
+        assert cr.reading.input_hash == "c" * 64
+        # Downstream multi-artifact separation preserved without merging
+        assert len(result.knowledge_units) == 2
+        assert "First independent observation" in result.knowledge_units[0].original_text
+        assert "Second independent concept" in result.knowledge_units[1].original_text
+        for unit in result.knowledge_units:
+            assert unit.input_id == "inp-clean-01"
+            assert unit.input_hash == "c" * 64
+
+    def test_cleaning_contract_and_preservation_failures_fail_closed(self, tmp_path):
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
+            Cleaner,
+            CleaningError,
+        )
+
+        class DropContentCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                return "Observation:\n"
+
+        class MergeBlocksCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                return text.replace("\n\n", "\n")
+
+        class EmptyCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                return "   \n  "
+
+        class NonStrCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                return cast(str, 12345)
+
+        class NonCallableCleaner(Cleaner):
+            pass
+
+        nc = NonCallableCleaner()
+        setattr(nc, "clean", None)
+
+        sample = "Observation:\nFirst concept line.\n\nConcept:\nSecond concept line.\n"
+        for bad_cleaner, expected_code in (
+            (DropContentCleaner(), "cleaning_content_loss"),
+            (MergeBlocksCleaner(), "cleaning_content_loss"),
+            (EmptyCleaner(), "cleaning_content_loss"),
+            (NonStrCleaner(), "cleaning_failed"),
+            (nc, "cleaning_failed"),
+        ):
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.cleaner = bad_cleaner
+            with pytest.raises(CleaningError) as exc_info:
+                pipe.ingest_text(
+                    sample,
+                    source="chat_input:inp-bad-clean",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert err.error_code == expected_code
+            assert err.operation == "cleaning"
+            assert err.reader_id == "chat_input_reader"
+            ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+            assert ops == [
+                ("reader_selection", "started"),
+                ("reader_selection", "completed"),
+                ("reading", "started"),
+                ("reading", "completed"),
+                ("cleaning", "started"),
+                ("cleaning", "failed"),
+            ]
+            assert not any(e.get("operation") == "normalization" for e in events)
+
+        # File-mode empty .md draft remains compatible and cleaning events omit local paths
+        empty_md = tmp_path / "empty-draft.md"
+        empty_md.write_text("", encoding="utf-8")
+        file_events = []
+        file_pipe = _pipeline(stage_observer=file_events.append)
+        res_empty = file_pipe.ingest(str(empty_md), phased=True)
+        assert res_empty.cleaned_text == ""
+        cleaning_events = [e for e in file_events if e.get("operation") == "cleaning"]
+        assert [e.get("phase") for e in cleaning_events] == ["started", "completed"]
+        for ev in cleaning_events:
+            assert str(tmp_path) not in str(ev)
+            assert "source" not in ev
+
+    def test_cleaning_exception_privacy_blocks_raw_input_and_forged_metadata(self):
+        import traceback
+
+        from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
+            Cleaner,
+            CleaningError,
+        )
+
+        marker = "cleaning-privacy-test-marker"
+
+        class EchoRuntimeCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                raise RuntimeError(f"boom near {marker}")
+
+        class EchoForgedCleaningErrorCleaner(Cleaner):
+            def clean(self, text: str) -> str:
+                raise CleaningError(
+                    f"leaked {marker}",
+                    error_code="forged_code",
+                    reader_id="forged_id",
+                    reader_class="ForgedClass",
+                    source_type="forged_source",
+                )
+
+        for bad_cleaner, exc_type_name in (
+            (EchoRuntimeCleaner(), "RuntimeError"),
+            (EchoForgedCleaningErrorCleaner(), "CleaningError"),
+        ):
+            cls_name = type(bad_cleaner).__name__
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.cleaner = bad_cleaner
+            with pytest.raises(CleaningError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} should never appear in diagnostics.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert str(err) == f"Cleaner '{cls_name}' failed during cleaning ({exc_type_name})"
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert err.error_code == "cleaning_failed"
+            assert err.operation == "cleaning"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == "ChatInputReader"
+            assert err.source_type == "chat_input"
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+            for ev in events:
+                assert marker not in str(ev)
+                assert "forged" not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)

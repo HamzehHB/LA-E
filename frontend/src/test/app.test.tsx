@@ -10295,5 +10295,143 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
       expect(linesFa[2].textContent).toContain("خواننده انتخاب‌شده هنگام خواندن ورودی دچار خطا شد.");
       expect(linesFa[2].textContent).not.toContain(rawMarker);
     });
+
+    it("tracks Cleaning substep transitions (running -> completed and failed with downstream pending)", () => {
+      const baseRun = {
+        run_id: "r-cleaning-flow",
+        current_stage: "ingestion",
+        stopped: false,
+        status: "running",
+        audit_status: "none" as const,
+      };
+      const startedEvents: RunEvent[] = [
+        { kind: "run_started", run_id: "r-cleaning-flow", stage: "input", message: "start", timestamp: "" },
+        { kind: "stage_completed", run_id: "r-cleaning-flow", stage: "input", message: "ok", timestamp: "" },
+        { kind: "stage_started", run_id: "r-cleaning-flow", stage: "ingestion", message: "ing", timestamp: "" },
+        { kind: "status", run_id: "r-cleaning-flow", stage: "ingestion", operation: "reader_selection", phase: "completed", message: "sel", timestamp: "" },
+        { kind: "status", run_id: "r-cleaning-flow", stage: "ingestion", operation: "reading", phase: "completed", raw_length: 100, message: "read", timestamp: "" },
+        { kind: "status", run_id: "r-cleaning-flow", stage: "ingestion", operation: "cleaning", phase: "started", message: "clean", timestamp: "" },
+      ];
+      const startedSubsteps = deriveStageSubsteps("ingestion", startedEvents, "r-cleaning-flow");
+      expect(startedSubsteps[0]).toMatchObject({ key: "reader_selection", status: "completed" });
+      expect(startedSubsteps[1]).toMatchObject({ key: "reading", status: "completed" });
+      expect(startedSubsteps[2]).toMatchObject({ key: "cleaning", status: "running", evidence: "direct_stream" });
+
+      const completedEvents: RunEvent[] = [
+        ...startedEvents,
+        { kind: "status", run_id: "r-cleaning-flow", stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 96, message: "done", timestamp: "" },
+      ];
+      const completedSubsteps = deriveStageSubsteps("ingestion", completedEvents, "r-cleaning-flow");
+      expect(completedSubsteps[2]).toMatchObject({ key: "cleaning", status: "completed", evidence: "direct_stream" });
+
+      const failedEvents: RunEvent[] = [
+        ...startedEvents,
+        { kind: "status", run_id: "r-cleaning-flow", stage: "ingestion", operation: "cleaning", phase: "failed", error_code: "cleaning_content_loss", message: "fail", timestamp: "" },
+        { kind: "stage_failed", run_id: "r-cleaning-flow", stage: "ingestion", operation: "cleaning", error_code: "cleaning_content_loss", reader_id: "chat_input_reader", message: "fail", timestamp: "" },
+        { kind: "run_rejected", run_id: "r-cleaning-flow", stage: "paused", failed_stage: "ingestion", terminal_outcome: "infrastructure_error", error_code: "cleaning_content_loss", recovery_options: ["retry", "stop"], message: "paused", timestamp: "" },
+      ];
+      const wf = deriveWorkflow(
+        { ...baseRun, current_stage: "paused", stopped: true, status: "paused" },
+        failedEvents,
+      );
+      const byKey = Object.fromEntries(wf.map((s) => [s.key, s.state]));
+      expect(byKey.input).toBe("completed");
+      expect(byKey.ingestion).toBe("stopped");
+      expect(byKey.retrieval).toBe("pending");
+      expect(byKey.output).toBe("pending");
+
+      const failedSubsteps = deriveStageSubsteps("ingestion", failedEvents, "r-cleaning-flow");
+      expect(failedSubsteps[2]).toMatchObject({ key: "cleaning", status: "failed", evidence: "direct_stream" });
+      for (const s of failedSubsteps.slice(3)) {
+        expect(s.status).toBe("unknown");
+      }
+    });
+
+    it("renders localized English and Persian CleaningLine entries with count and without raw text", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+          <CurrentAudit />
+        </StoreProvider>,
+      );
+
+      const rawMarker = "cleaning-ui-raw-marker-never-render";
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-loc-clean", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-clean",
+          stage: "ingestion",
+          operation: "cleaning",
+          phase: "started",
+          message: "Cleaning raw text",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-clean",
+          stage: "ingestion",
+          operation: "cleaning",
+          phase: "completed",
+          cleaned_length: 96,
+          message: "Cleaning completed",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-clean",
+          stage: "ingestion",
+          operation: "cleaning",
+          phase: "failed",
+          error_code: "cleaning_content_loss",
+          message: rawMarker,
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-clean",
+          stage: "ingestion",
+          operation: "cleaning",
+          phase: "failed",
+          error_code: "cleaning_failed",
+          message: rawMarker,
+          timestamp: "",
+        });
+      });
+
+      const linesEn = screen.getAllByTestId("cleaning-line");
+      expect(linesEn).toHaveLength(4);
+      expect(linesEn[0].textContent).toContain("Cleaning input text");
+      expect(linesEn[1].textContent).toContain("96 characters");
+      expect(linesEn[1]).toHaveAttribute("data-cleaned-length", "96");
+      expect(linesEn[2].textContent).toContain("deterministic content or structural preservation");
+      expect(linesEn[2].textContent).not.toContain(rawMarker);
+      expect(linesEn[3].textContent).toContain("Cleaning failed while processing the input text.");
+      expect(linesEn[3].textContent).not.toContain(rawMarker);
+
+      await act(async () => {
+        ctx!.setAuditLanguage("fa");
+      });
+      const linesFa = screen.getAllByTestId("cleaning-line");
+      expect(linesFa[0]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[0].textContent).toContain("در حال پاک‌سازی متن ورودی");
+      expect(linesFa[1].textContent).toContain("96 نویسه");
+      expect(linesFa[2].textContent).toContain("حفظ قطعی محتوا یا ساختار");
+      expect(linesFa[2].textContent).not.toContain(rawMarker);
+      expect(linesFa[3].textContent).toContain("پاک‌سازی هنگام پردازش متن ورودی دچار خطا شد.");
+      expect(linesFa[3].textContent).not.toContain(rawMarker);
+
+      for (const code of ["cleaning_failed", "cleaning_content_loss"]) {
+        const key = ERROR_CODE_TO_KEY[code];
+        expect(key).toBeTruthy();
+        expect(translate("en", key)).not.toBe(key);
+        expect(translate("fa", key)).not.toBe(key);
+      }
+    });
   });
 });
