@@ -313,6 +313,9 @@ function toActiveSubstepState(
   if (ev.phase === "failed" || ev.phase === "cancelled" || ev.phase === "stopped") {
     return withUnit(ev.phase, false);
   }
+  if (!ev.phase && ev.kind === "stage_failed") {
+    return withUnit("failed", false);
+  }
   if (!ev.phase) {
     // Explicit legacy policy: if no phase field, treat as started / running
     // unless the run has stopped, but never falsely infer completed.
@@ -544,10 +547,17 @@ function evaluateSubstageSlice(
     if (!opEvents || opEvents.length === 0) continue;
 
     const startEvents = opEvents.filter(
-      (e) => e.phase === "started" || (!e.phase && e.kind !== "error" && e.kind !== "stopped"),
+      (e) =>
+        e.phase === "started" ||
+        (!e.phase &&
+          e.kind !== "error" &&
+          e.kind !== "stopped" &&
+          e.kind !== "stage_failed"),
     );
     const completedEvents = opEvents.filter((e) => e.phase === "completed");
-    const failureEvents = opEvents.filter((e) => e.phase === "failed" || e.kind === "error");
+    const failureEvents = opEvents.filter(
+      (e) => e.phase === "failed" || e.kind === "error" || e.kind === "stage_failed",
+    );
     const cancelledEvents = opEvents.filter((e) => e.phase === "cancelled");
     const stoppedEvents = opEvents.filter((e) => e.phase === "stopped");
 
@@ -651,7 +661,10 @@ function evaluateSubstageSlice(
       });
     } else if (hasExplicitFailure) {
       const decisiveEv =
-        findLastMatching(orderedOpEvents, (e) => e.phase === "failed" || e.kind === "error") ??
+        findLastMatching(
+          orderedOpEvents,
+          (e) => e.phase === "failed" || e.kind === "error" || e.kind === "stage_failed",
+        ) ??
         latestEv;
       observedEval.set(sub.key, {
         status: "failed",
@@ -1215,6 +1228,7 @@ export function deriveWorkflow(
   let terminal = false;
   let stopped = run.stopped;
   let cancelledStage: TimelineStageKey | null = null;
+  let failedStage: TimelineStageKey | null = null;
   let auditTimelineState: TimelineState | null = null;
   let explicitAuditFailure = false;
   let decisiveAuditEvent = false;
@@ -1320,10 +1334,31 @@ export function deriveWorkflow(
       case "completed":
         terminal = true;
         break;
+      case "stage_failed": {
+        stopped = true;
+        const key = STAGE_TO_TIMELINE[e.stage];
+        if (key) {
+          failedStage = key;
+          completed.delete(key);
+        }
+        if (auditTimelineState !== "logged") {
+          completed.delete("audit");
+        }
+        completed.delete("output");
+        break;
+      }
       case "run_rejected":
       case "stopped":
       case "error":
         stopped = true;
+        if (
+          e.kind === "run_rejected" &&
+          !failedStage &&
+          typeof e.failed_stage === "string" &&
+          STAGE_TO_TIMELINE[e.failed_stage]
+        ) {
+          failedStage = STAGE_TO_TIMELINE[e.failed_stage];
+        }
         if (
           (e.stage === "input" || e.outcome === "NEEDS_CLARIFICATION") &&
           !completed.has("input")
@@ -1461,6 +1496,8 @@ export function deriveWorkflow(
       stopStageIndex = 0; // Stopped at input (even if cross-cutting audit succeeded)
     } else if (cancelledStage) {
       stopStageIndex = ORDER.indexOf(cancelledStage);
+    } else if (failedStage) {
+      stopStageIndex = ORDER.indexOf(failedStage);
     } else if (run.current_stage && STAGE_TO_TIMELINE[run.current_stage]) {
       stopStageIndex = ORDER.indexOf(STAGE_TO_TIMELINE[run.current_stage]);
     } else if (reached >= 0) {
@@ -1636,6 +1673,9 @@ export function isTerminalSuccess(
         ) {
           auditFailed = true;
         }
+        break;
+      case "stage_failed":
+        stopped = true;
         break;
       case "run_rejected":
       case "stopped":

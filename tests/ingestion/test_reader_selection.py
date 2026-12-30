@@ -168,3 +168,195 @@ class TestRegistryConsistency:
         reg = registry_cls()
         with pytest.raises(ValueError, match=match_regex):
             reg.get(unsupported)
+
+
+class TestReaderSelectionContractV1:
+    """Tests for deterministic V1 Reader Selection contract, errors, and BOM-only preservation."""
+
+    def test_chat_input_reader_identity_and_supported_types(self):
+        reader = ChatInputReader()
+        assert reader.reader_id == "chat_input_reader"
+        assert reader.supported_source_types == ("chat_input",)
+
+    def test_register_validates_identifier_and_reader_type(self):
+        reg = ReaderRegistry()
+        for bad_id in ("", "   ", None, 123):
+            with pytest.raises(ValueError, match="non-empty string"):
+                reg.register(bad_id, ChatInputReader())  # type: ignore[arg-type]
+        for bad_reader in (None, "not_a_reader", object()):
+            with pytest.raises(TypeError, match="BaseReader"):
+                reg.register("valid_key", bad_reader)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("identifier", ["chat_input", "CHAT_INPUT", "  Chat_Input  "])
+    def test_select_reader_interactive_returns_selection_result(self, identifier):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionResult,
+        )
+
+        reg = ReaderRegistry()
+        res = reg.select_reader(identifier, interactive_only=True)
+        assert isinstance(res, ReaderSelectionResult)
+        assert res.source_type == "chat_input"
+        assert res.reader_id == "chat_input_reader"
+        assert res.reader_class == "ChatInputReader"
+        assert isinstance(res.reader, ChatInputReader)
+
+    @pytest.mark.parametrize("missing", ["", "   ", None, 42])
+    def test_select_reader_missing_source_type_fails_closed(self, missing):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        reg = ReaderRegistry()
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            reg.select_reader(missing, interactive_only=True)
+        assert exc_info.value.error_code == "missing_source_type"
+        assert exc_info.value.reader_id == ""
+        assert exc_info.value.reader_class == ""
+
+    @pytest.mark.parametrize(
+        "unsupported",
+        [".md", ".txt", "text", "note.md", "file.txt", ".pdf", "doc.pdf", ".docx", ".yaml", "image", "voice", "unknown"],
+    )
+    def test_select_reader_interactive_rejects_unsupported_types(self, unsupported):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        reg = ReaderRegistry()
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            reg.select_reader(unsupported, interactive_only=True)
+        assert exc_info.value.error_code == "unsupported_reader_source_type"
+        assert exc_info.value.reader_id == ""
+        assert exc_info.value.reader_class == ""
+
+    def test_select_reader_unregistered_chat_input_fails_closed(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        reg = ReaderRegistry()
+        del reg._readers["chat_input"]
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            reg.select_reader("chat_input", interactive_only=True)
+        assert exc_info.value.error_code == "reader_not_registered"
+        assert exc_info.value.reader_id == ""
+
+    def test_chat_input_reader_strips_only_leading_bom_and_preserves_verbatim(self):
+        reader = ChatInputReader()
+        body = (
+            "---\r\ntitle: Raw\r\n---\r\n"
+            "Line with trailing spaces   \r\n\r\n\r\n"
+            "e\u0301 non-NFC [[Link]] #tag\r\n"
+            "\ufeffinner-BOM-kept"
+        )
+        assert reader.read_text("\ufeff" + body) == body
+        assert reader.read_text(body) == body
+
+    def test_select_reader_interactive_rejects_reader_without_declared_supported_source_type(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        class EmptySupportedReader(BaseReader):
+            reader_id = "mismatched_reader"
+            supported_source_types = ()
+
+            def read(self, file_path: str) -> str:
+                return ""
+
+        class MarkdownOnlyReader(BaseReader):
+            reader_id = "mismatched_md_reader"
+            supported_source_types = (".md",)
+
+            def read(self, file_path: str) -> str:
+                return ""
+
+        class BareStringSupportedReader(BaseReader):
+            reader_id = "bare_string_reader"
+            supported_source_types = "chat_input"  # type: ignore[assignment]
+
+            def read(self, file_path: str) -> str:
+                return ""
+
+        for bad_reader in (
+            EmptySupportedReader(),
+            MarkdownOnlyReader(),
+            BareStringSupportedReader(),
+        ):
+            reg = ReaderRegistry()
+            reg.register("chat_input", bad_reader)
+            with pytest.raises(ReaderSelectionError) as exc_info:
+                reg.select_reader("chat_input", interactive_only=True)
+            assert exc_info.value.error_code == "reader_selection_failed"
+            assert exc_info.value.reader_id == ""
+            assert exc_info.value.reader_class == ""
+
+    def test_select_reader_interactive_rejects_missing_or_blank_reader_id(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        class EmptyIdReader(BaseReader):
+            reader_id = ""
+            supported_source_types = ("chat_input",)
+
+            def read(self, file_path: str) -> str:
+                return ""
+
+        class BlankIdReader(BaseReader):
+            reader_id = "   "
+            supported_source_types = ("chat_input",)
+
+            def read(self, file_path: str) -> str:
+                return ""
+
+        for bad_reader in (EmptyIdReader(), BlankIdReader()):
+            reg = ReaderRegistry()
+            reg.register("chat_input", bad_reader)
+            with pytest.raises(ReaderSelectionError) as exc_info:
+                reg.select_reader("chat_input", interactive_only=True)
+            assert exc_info.value.error_code == "reader_selection_failed"
+            assert exc_info.value.reader_id == ""
+            assert exc_info.value.reader_class == ""
+
+    def test_select_reader_interactive_accepts_valid_chat_input_reader_subclass(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionResult,
+        )
+
+        class InheritedChatReader(ChatInputReader):
+            pass
+
+        class CustomIdChatReader(ChatInputReader):
+            reader_id = "custom_chat_reader"
+
+        reg = ReaderRegistry()
+        inherited = InheritedChatReader()
+        reg.register("chat_input", inherited)
+        res_inherited = reg.select_reader("chat_input", interactive_only=True)
+        assert isinstance(res_inherited, ReaderSelectionResult)
+        assert res_inherited.source_type == "chat_input"
+        assert res_inherited.reader_id == "chat_input_reader"
+        assert res_inherited.reader_class == "InheritedChatReader"
+        assert res_inherited.reader is inherited
+
+        custom = CustomIdChatReader()
+        reg.register("chat_input", custom)
+        res_custom = reg.select_reader("chat_input", interactive_only=True)
+        assert isinstance(res_custom, ReaderSelectionResult)
+        assert res_custom.source_type == "chat_input"
+        assert res_custom.reader_id == "custom_chat_reader"
+        assert res_custom.reader_class == "CustomIdChatReader"
+        assert res_custom.reader is custom
+
+    def test_internal_file_readers_remain_operational_when_not_interactive_only(self):
+        reg = ReaderRegistry()
+        md_res = reg.select_reader("note.md", interactive_only=False)
+        txt_res = reg.select_reader("doc.txt", interactive_only=False)
+        md_key_res = reg.select_reader(".md", interactive_only=False)
+        txt_key_res = reg.select_reader(".txt", interactive_only=False)
+        assert isinstance(md_res.reader, MarkdownReader)
+        assert isinstance(txt_res.reader, TXTReader)
+        assert isinstance(md_key_res.reader, MarkdownReader)
+        assert isinstance(txt_key_res.reader, TXTReader)

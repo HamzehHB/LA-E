@@ -33,6 +33,7 @@ import { Composer, TranslateAction, Journals, ProcessingResult } from "../compon
 import { computeSha256 } from "../contracts/crypto";
 import type { RunEvent } from "../contracts/transport";
 import { TopNav } from "../components/TopNav";
+import { ERROR_CODE_TO_KEY } from "../i18n/resources";
 
 beforeEach(() => {
   localStorage.setItem("lae-welcomed", "1");
@@ -9893,5 +9894,220 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
     viewAfterRefresh.unmount();
     fetchSpy.mockRestore();
     delete (window as unknown as { __LAE_BOOTSTRAP__?: unknown }).__LAE_BOOTSTRAP__;
+  });
+
+  describe("Stage 2 INGESTION — Reader Selection lifecycle, localization, and error sync", () => {
+    it("pins INGESTION to stopped and keeps downstream pending on stage_failed", () => {
+      const events: RunEvent[] = [
+        { kind: "run_started", run_id: "r-s2", stage: "input", message: "run initiated", timestamp: "" },
+        { kind: "stage_completed", run_id: "r-s2", stage: "input", message: "input accepted", timestamp: "" },
+        { kind: "stage_started", run_id: "r-s2", stage: "ingestion", message: "ingesting", timestamp: "" },
+        {
+          kind: "status",
+          run_id: "r-s2",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "started",
+          source_type: "chat_input",
+          message: "Selecting reader",
+          timestamp: "",
+        },
+        {
+          kind: "status",
+          run_id: "r-s2",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "failed",
+          error_code: "reader_not_registered",
+          source_type: "chat_input",
+          message: "No reader registered",
+          timestamp: "",
+        },
+        {
+          kind: "stage_failed",
+          run_id: "r-s2",
+          stage: "ingestion",
+          operation: "reader_selection",
+          error_code: "reader_not_registered",
+          message: "No reader registered",
+          timestamp: "",
+        },
+        {
+          kind: "audit_persisted",
+          run_id: "r-s2",
+          stage: "audit",
+          persisted: true,
+          audit_mode: "normal",
+          audit_partition: "failed",
+          audit_partitions: ["failed"],
+          message: "audit record persisted",
+          timestamp: "",
+        },
+        {
+          kind: "run_rejected",
+          run_id: "r-s2",
+          stage: "paused",
+          failed_stage: "ingestion",
+          terminal_outcome: "validation_failed",
+          error_code: "reader_not_registered",
+          recovery_options: ["retry", "stop"],
+          message: "run paused on error",
+          timestamp: "",
+        },
+      ];
+
+      const wf = deriveWorkflow(
+        { run_id: "r-s2", current_stage: "paused", stopped: true, status: "paused", audit_status: "normal_persisted" },
+        events,
+      );
+      const byKey = Object.fromEntries(wf.map((s) => [s.key, s.state]));
+      expect(byKey.input).toBe("completed");
+      expect(byKey.ingestion).toBe("stopped");
+      expect(byKey.retrieval).toBe("pending");
+      expect(byKey.output).toBe("pending");
+      expect(isTerminalSuccess(events)).toBe(false);
+
+      const substeps = deriveStageSubsteps("ingestion", events, "r-s2");
+      expect(substeps[0]).toMatchObject({ key: "reader_selection", status: "failed", evidence: "direct_stream" });
+      for (const s of substeps.slice(1)) {
+        expect(s.status).toBe("unknown");
+      }
+    });
+
+    it("does not drop audit_persisted after run_rejected marks the run stopped", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+        </StoreProvider>,
+      );
+
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-aud-late", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "stage_failed",
+          run_id: "r-aud-late",
+          stage: "ingestion",
+          operation: "reader_selection",
+          error_code: "reader_not_registered",
+          message: "No reader registered",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "run_rejected",
+          run_id: "r-aud-late",
+          stage: "paused",
+          failed_stage: "ingestion",
+          error_code: "reader_not_registered",
+          message: "paused",
+          timestamp: "",
+        });
+      });
+      await act(async () => {
+        ctx!.applyEvent({
+          kind: "audit_persisted",
+          run_id: "r-aud-late",
+          stage: "audit",
+          persisted: true,
+          audit_mode: "normal",
+          audit_partition: "failed",
+          audit_partitions: ["failed"],
+          message: "audit persisted",
+          timestamp: "",
+        });
+      });
+
+      expect(ctx!.state.run.stopped).toBe(true);
+      expect(ctx!.state.run.audit_status).toBe("normal_persisted");
+      expect("selected_reader" in ctx!.state.run).toBe(false);
+    });
+
+    it("renders localized English and Persian Reader Selection lines in CurrentAudit without raw text", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+          <CurrentAudit />
+        </StoreProvider>,
+      );
+
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-loc-rs", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-rs",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "started",
+          source_type: "chat_input",
+          message: "Selecting reader",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-rs",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "completed",
+          source_type: "chat_input",
+          reader: "ChatInputReader",
+          reader_id: "chat_input_reader",
+          message: "Reader selected",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-rs",
+          stage: "ingestion",
+          operation: "reader_selection",
+          phase: "failed",
+          source_type: "chat_input",
+          error_code: "reader_not_registered",
+          message: "No reader registered",
+          timestamp: "",
+        });
+      });
+
+      const linesEn = screen.getAllByTestId("reader-selection-line");
+      expect(linesEn).toHaveLength(3);
+      expect(linesEn[0].textContent).toContain("Selecting reader for source");
+      expect(linesEn[0].textContent).toContain("chat_input");
+      expect(linesEn[1].textContent).toContain("Reader selected: ChatInputReader");
+      expect(linesEn[2].textContent).toContain("No reader is registered for this source type.");
+
+      await act(async () => {
+        ctx!.setAuditLanguage("fa");
+      });
+      const linesFa = screen.getAllByTestId("reader-selection-line");
+      expect(linesFa[0]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[0].textContent).toContain("در حال انتخاب خواننده");
+      expect(linesFa[1].textContent).toContain("خواننده انتخاب شد: ChatInputReader");
+      expect(linesFa[2].textContent).toContain("هیچ خواننده‌ای برای این نوع منبع ثبت نشده است.");
+    });
+
+    it("maps all 6 Stage 2 reader error codes in both en and fa", () => {
+      const codes = [
+        "missing_source_type",
+        "unsupported_reader_source_type",
+        "source_type_mismatch",
+        "reader_not_registered",
+        "reader_selection_failed",
+        "reader_execution_failed",
+      ];
+      for (const code of codes) {
+        const key = ERROR_CODE_TO_KEY[code];
+        expect(key).toBeTruthy();
+        expect(translate("en", key)).not.toBe(key);
+        expect(translate("fa", key)).not.toBe(key);
+      }
+    });
   });
 });

@@ -271,7 +271,7 @@ class TestPipelineSubstages:
         prov = InputProvenance(
             input_id="inp-legacy-123",
             input_hash="hash-legacy-sha256-456",
-            source_type="chat_input",
+            source_type="legacy_format",
             resolved_type="research_note",
             byte_length=50,
             char_length=40,
@@ -282,7 +282,7 @@ class TestPipelineSubstages:
 
         result = pipe.ingest_text(
             "Observation:\nTesting legacy extractor compatibility.",
-            source="chat_input:inp-legacy-123",
+            source="legacy_format:inp-legacy-123",
             kind="legacy_format",
             input_provenance=prov,
         )
@@ -420,3 +420,192 @@ class TestPipelineSubstages:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     assert "knowledge.input" not in alias.name
+
+    def test_ingest_text_missing_kind_fails_closed_without_fallback(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            pipe.ingest_text("Observation:\nSome valid text.", kind="", phased=True)
+        assert exc_info.value.error_code == "missing_source_type"
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops == [("reader_selection", "started"), ("reader_selection", "failed")]
+
+    def test_ingest_text_interactive_only_rejects_non_chat_input(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            pipe.ingest_text(
+                "Observation:\nSome valid text.",
+                kind="text",
+                phased=True,
+                interactive_only=True,
+            )
+        assert exc_info.value.error_code == "unsupported_reader_source_type"
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops == [("reader_selection", "started"), ("reader_selection", "failed")]
+
+    def test_ingest_text_source_type_mismatch_fails_closed(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        prov = InputProvenance(
+            input_id="inp-mismatch-1",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=20,
+            char_length=20,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-mismatch-1",
+            input_type="text",
+        )
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        with pytest.raises(ReaderSelectionError) as exc_info:
+            pipe.ingest_text(
+                "Observation:\nSome valid text.",
+                kind="text",
+                input_provenance=prov,
+                phased=True,
+            )
+        assert exc_info.value.error_code == "source_type_mismatch"
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops == [("reader_selection", "started"), ("reader_selection", "failed")]
+
+    def test_ingest_text_reader_execution_failures_fail_closed(self):
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            BaseReader,
+            ReaderExecutionError,
+        )
+
+        class RaisingReader(BaseReader):
+            reader_id = "raising_chat_reader"
+            supported_source_types = ("chat_input",)
+            def read(self, file_path: str) -> str:
+                return ""
+            def read_text(self, text: str) -> str:
+                raise RuntimeError("boom reading secret-text-snippet")
+
+        class NonStrReader(BaseReader):
+            reader_id = "nonstr_chat_reader"
+            supported_source_types = ("chat_input",)
+            def read(self, file_path: str) -> str:
+                return ""
+            def read_text(self, text: str) -> str:
+                return cast(str, 12345)
+
+        class NonCallableReadTextReader(BaseReader):
+            reader_id = "nocall_chat_reader"
+            supported_source_types = ("chat_input",)
+            def read(self, file_path: str) -> str:
+                return ""
+
+        for bad_reader, expected_id in (
+            (RaisingReader(), "raising_chat_reader"),
+            (NonStrReader(), "nonstr_chat_reader"),
+        ):
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.reader_registry.register("chat_input", bad_reader)
+            with pytest.raises(ReaderExecutionError) as exc_info:
+                pipe.ingest_text(
+                    "Observation:\nsecret-text-snippet",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            assert exc_info.value.error_code == "reader_execution_failed"
+            assert exc_info.value.reader_id == expected_id
+            ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+            assert ops == [
+                ("reader_selection", "started"),
+                ("reader_selection", "completed"),
+                ("reading", "started"),
+                ("reading", "failed"),
+            ]
+            assert not any(e.get("operation") == "cleaning" for e in events)
+
+        # Missing callable read_text fails closed at selection or reading (never falls back to str(text))
+        pipe_nc = _pipeline()
+        nc_reader = NonCallableReadTextReader()
+        setattr(nc_reader, "read_text", None)
+        pipe_nc.reader_registry.register("chat_input", nc_reader)
+        with pytest.raises(Exception) as exc_nc:
+            pipe_nc.ingest_text("Observation:\nCheck.", kind="chat_input", phased=True, interactive_only=True)
+        assert getattr(exc_nc.value, "error_code", "") in ("reader_selection_failed", "reader_execution_failed")
+
+    def test_ingest_text_interactive_records_stable_reader_id_in_metadata(self):
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        raw = "\ufeffObservation:\nLine with spaces   \r\n\r\n\r\n[[Link]]\r\n"
+        result = pipe.ingest_text(
+            raw,
+            source="chat_input:inp-v1",
+            kind="chat_input",
+            phased=True,
+            interactive_only=True,
+        )
+        assert result.metadata["reader"] == "ChatInputReader"
+        assert result.metadata["reader_id"] == "chat_input_reader"
+        assert result.raw_text == raw[1:]
+        sel_ev = next(
+            e for e in events
+            if e.get("operation") == "reader_selection" and e.get("phase") == "completed"
+        )
+        assert sel_ev["reader"] == "ChatInputReader"
+        assert sel_ev["reader_id"] == "chat_input_reader"
+        assert sel_ev["source_type"] == "chat_input"
+
+    def test_ingest_text_preserves_unexpected_selection_exceptions(self):
+        from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+            ReaderSelectionError,
+        )
+
+        # Normal unsupported interactive source still raises ReaderSelectionError
+        pipe_unsupported = _pipeline()
+        with pytest.raises(ReaderSelectionError) as unsup_info:
+            pipe_unsupported.ingest_text(
+                "Observation:\nUnsupported check.",
+                kind="doc.pdf",
+                phased=True,
+                interactive_only=True,
+            )
+        assert unsup_info.value.error_code == "unsupported_reader_source_type"
+
+        # Unexpected RuntimeError from select_reader must NOT be converted to ReaderSelectionError
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+
+        def _boom_select(*args, **kwargs):
+            raise RuntimeError("registry backend outage")
+
+        pipe.reader_registry.select_reader = _boom_select  # type: ignore[method-assign]
+        secret = "PRIVATE_UNEXPECTED_SEL_TEXT_99"
+        with pytest.raises(RuntimeError, match="registry backend outage") as exc_info:
+            pipe.ingest_text(
+                f"Observation:\n{secret}",
+                kind="chat_input",
+                phased=True,
+                interactive_only=True,
+            )
+        assert not isinstance(exc_info.value, ReaderSelectionError)
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops == [("reader_selection", "started"), ("reader_selection", "failed")]
+        failed_ev = next(e for e in events if e.get("operation") == "reader_selection" and e.get("phase") == "failed")
+        assert failed_ev["error_code"] == "operational_error"
+        assert not any(e.get("operation") in ("reading", "cleaning") for e in events)
+        for ev in events:
+            assert secret not in str(ev)

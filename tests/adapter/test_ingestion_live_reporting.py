@@ -332,3 +332,259 @@ def test_downstream_run_ingestion_exception_not_misattributed_to_ingestion(tmp_p
     assert len(failed_events) == 1
     assert failed_events[0]["stage"] == "analysis"
     assert report.accepted is False or getattr(report, "files_failed_operational", 0) >= 1
+
+
+def test_live_run_propagates_stable_reader_id_to_events_and_audit(tmp_path):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    secret_phrase = "PRIVATE_MARKER_READER_IDENTITY_77"
+    valid_text = (
+        f"Observation:\n{secret_phrase} researchers require stable reader identity "
+        "in audit records without leaking raw private text into events.\n"
+    )
+
+    run_id = "run-reader-id-audit"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=valid_text,
+        mode_value="examples",
+    )
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    sel_started = next(
+        e for e in events if e.get("operation") == "reader_selection" and e.get("phase") == "started"
+    )
+    sel_completed = next(
+        e for e in events if e.get("operation") == "reader_selection" and e.get("phase") == "completed"
+    )
+    assert sel_started["source_type"] == "chat_input"
+    assert sel_started["input_id"].startswith("inp-")
+    assert len(sel_started["input_hash"]) == 64
+    assert sel_completed["reader"] == "ChatInputReader"
+    assert sel_completed["reader_id"] == "chat_input_reader"
+    assert sel_completed["source_type"] == "chat_input"
+    assert sel_completed["input_id"] == sel_started["input_id"]
+    assert sel_completed["input_hash"] == sel_started["input_hash"]
+    for ev in events:
+        if ev.get("stage") == "ingestion":
+            assert secret_phrase not in json.dumps(ev, ensure_ascii=False)
+
+    log_path = next(
+        c for c in (audit_root / "failed" / "audit.jsonl", audit_root / "passed" / "audit.jsonl", audit_root / "errors" / "audit.jsonl")
+        if c.is_file()
+    )
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    matching = [r for r in records if r.get("run_id") == run_id]
+    assert matching
+    assert matching[0]["selected_reader"] == "chat_input_reader"
+    assert secret_phrase not in json.dumps(matching[0], ensure_ascii=False)
+
+
+def test_reader_selection_error_persists_validation_failed_in_failed_partition(tmp_path):
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        del pipe.reader_registry._readers["chat_input"]
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    secret_phrase = "PRIVATE_SEL_FAIL_TEXT_99"
+    text = f"Observation:\n{secret_phrase} validating that selection errors route to failed partition.\n"
+    run_id = "run-sel-fail-partition"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    stage_failed = next(e for e in events if e.get("kind") == "stage_failed")
+    assert stage_failed["stage"] == "ingestion"
+    assert stage_failed["operation"] == "reader_selection"
+    assert stage_failed["error_code"] == "reader_not_registered"
+
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "failed"
+    assert audit_ev["audit_partitions"] == ["failed"]
+
+    rej_ev = next(e for e in events if e.get("kind") == "run_rejected")
+    assert rej_ev["failed_stage"] == "ingestion"
+    assert rej_ev["terminal_outcome"] == "validation_failed"
+    assert rej_ev["error_code"] == "reader_not_registered"
+
+    report = launcher._reports[run_id]
+    assert report["terminal_outcome"] == "validation_failed"
+    assert report["error_code"] == "reader_not_registered"
+    assert report["failed_stage"] == "ingestion"
+
+    failed_log = audit_root / "failed" / "audit.jsonl"
+    assert failed_log.is_file()
+    assert not (audit_root / "errors" / "audit.jsonl").exists()
+    rec = json.loads(failed_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "validation_failed"
+    assert rec["validation_result"] == "reader_not_registered"
+    assert rec["selected_reader"] == ""
+    assert rec["query_unit_id"] == ""
+    assert "stage2_halt:reader_selection" in rec["provenance"]
+    assert secret_phrase not in json.dumps(rec, ensure_ascii=False)
+    for ev in events:
+        assert secret_phrase not in json.dumps(ev, ensure_ascii=False)
+
+
+def test_reader_execution_error_persists_errors_partition_and_retry_revalidates_stage1(tmp_path):
+    from src.living_authenticity.knowledge.ingestion.readers.chat_input_reader import ChatInputReader
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    fail_once = [True]
+
+    class _FlakyChatReader(ChatInputReader):
+        def read_text(self, text: str) -> str:
+            if fail_once[0]:
+                raise RuntimeError("transient reader failure")
+            return super().read_text(text)
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        pipe.reader_registry.register("chat_input", _FlakyChatReader())
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    secret_phrase = "PRIVATE_EXEC_FAIL_TEXT_88"
+    text = f"Observation:\n{secret_phrase} verifying reader execution failure and retry revalidation.\n"
+    run_id = "run-exec-fail-partition"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    assert any(e.get("operation") == "reader_selection" and e.get("phase") == "completed" for e in events)
+    stage_failed = next(e for e in events if e.get("kind") == "stage_failed")
+    assert stage_failed["stage"] == "ingestion"
+    assert stage_failed["operation"] == "reading"
+    assert stage_failed["error_code"] == "reader_execution_failed"
+    assert stage_failed["reader_id"] == "chat_input_reader"
+
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "errors"
+    assert audit_ev["audit_partitions"] == ["errors"]
+
+    rej_ev = next(e for e in events if e.get("kind") == "run_rejected")
+    assert rej_ev["failed_stage"] == "ingestion"
+    assert rej_ev["terminal_outcome"] == "infrastructure_error"
+    assert rej_ev["error_code"] == "reader_execution_failed"
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    rec = json.loads(errors_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["validation_result"] == "reader_execution_failed"
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:reading" in rec["provenance"]
+    assert secret_phrase not in json.dumps(rec, ensure_ascii=False)
+
+    # Restore healthy reader and retry via existing Stage 1 validated execution path
+    fail_once[0] = False
+    retry_res = launcher.retry_paused_run(run_id=run_id)
+    new_run_id = retry_res["run_id"]
+    assert new_run_id != run_id
+    assert retry_res["resumed_from_run_id"] == run_id
+
+    import time
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if new_run_id in launcher._reports:
+            break
+        time.sleep(0.05)
+    assert new_run_id in launcher._reports
+    retry_events = [e for e in launcher.events.since(0) if e.get("run_id") == new_run_id]
+    assert any(e.get("kind") == "stage_completed" and e.get("stage") == "input" for e in retry_events)
+    assert any(e.get("kind") == "stage_completed" and e.get("stage") == "ingestion" for e in retry_events)
+
+
+def test_unexpected_selection_runtime_error_routes_to_errors_partition(tmp_path):
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+
+        def _boom_select(*args, **kwargs):
+            raise RuntimeError("unexpected registry outage")
+
+        pipe.ingestion.reader_registry.select_reader = _boom_select  # type: ignore[method-assign]
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    secret_phrase = "reader-selection-runtime-test-marker"
+    text = f"Observation:\n{secret_phrase} checking unexpected selection error.\n"
+    run_id = "run-unexpected-sel-runtime-error"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    stage_failed = next(e for e in events if e.get("kind") == "stage_failed")
+    assert stage_failed["stage"] == "ingestion"
+    assert stage_failed["operation"] == "reader_selection"
+
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "errors"
+    assert audit_ev["audit_partitions"] == ["errors"]
+
+    rej_ev = next(e for e in events if e.get("kind") == "run_rejected")
+    assert rej_ev["terminal_outcome"] == "infrastructure_error"
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+    rec = json.loads(errors_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["selected_reader"] == ""
+    assert secret_phrase not in json.dumps(rec, ensure_ascii=False)
+    for ev in events:
+        assert secret_phrase not in json.dumps(ev, ensure_ascii=False)

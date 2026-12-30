@@ -978,7 +978,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         event.kind !== "stopped" &&
         event.kind !== "run_rejected" &&
         event.kind !== "error" &&
-        event.kind !== "warning"
+        event.kind !== "warning" &&
+        event.kind !== "audit_persisted" &&
+        event.kind !== "audit_failed"
       ) {
         return;
       }
@@ -1339,6 +1341,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             stopped: s.run.stopped,
             stop_reason: s.run.stop_reason,
             status: message || s.run.status,
+          },
+        };
+      });
+      return;
+    }
+    if (event.kind === "stage_failed") {
+      setState((s) => {
+        const isFixture = !s.run.run_id || s.run.run_id.startsWith("run-fixture");
+        if (!isFixture && (!runId || runId !== s.run.run_id)) {
+          return s;
+        }
+        if (runId && (retiredRunIdsRef.current.has(runId) || (previousRunIdRef.current && runId === previousRunIdRef.current))) {
+          return s;
+        }
+        if (isFixture) {
+          return s;
+        }
+        if (s.run.stopped && (!runId || runId === s.run.run_id)) {
+          return s;
+        }
+        return {
+          ...s,
+          inputErrorCode: event.error_code ?? s.inputErrorCode,
+          run: {
+            ...s.run,
+            run_id: runId || s.run.run_id,
+            current_stage: stage || s.run.current_stage,
+            status: message || s.run.status,
+            ...(typeof extra.input_id === "string" && extra.input_id ? { input_id: extra.input_id } : {}),
+            ...(typeof extra.input_hash === "string" && extra.input_hash ? { input_hash: extra.input_hash } : {}),
           },
         };
       });

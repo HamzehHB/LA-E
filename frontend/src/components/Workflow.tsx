@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { useStore } from "../state/store";
-import { hasUiKey, translate, type UiKey } from "../i18n/resources";
+import { hasUiKey, ERROR_CODE_TO_KEY, translate, type UiKey } from "../i18n/resources";
 import type { RunEvent } from "../contracts/transport";
 import type { AppLanguage } from "../contracts/ui";
 import { Stage1TraceLine, isStage1TraceEvent } from "./stage1Trace";
@@ -40,6 +40,71 @@ function renderActiveSubstepBadge(
 function eventLine(kind: string, stage: string, message: string, operation?: string): string {
   const where = stage ? (operation ? ` [${stage}:${operation}]` : ` [${stage}]`) : "";
   return `${where} ${message || kind}`.trim();
+}
+
+function isReaderSelectionEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "ingestion" &&
+    e.operation === "reader_selection" &&
+    e.kind === "status"
+  );
+}
+
+function ReaderSelectionLine({
+  event,
+  auditLanguage,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+}) {
+  const isRtl = auditLanguage === "fa";
+  const prefix = "[ingestion:reader_selection] ";
+  const renderTokenized = (template: string, token: string, value: string) => {
+    const parts = template.split(token);
+    return (
+      <>
+        {parts.map((part, idx) => (
+          <span key={idx}>
+            {part}
+            {idx < parts.length - 1 && <bdi dir="ltr">{value}</bdi>}
+          </span>
+        ))}
+      </>
+    );
+  };
+
+  let content: ReactElement;
+  if (event.phase === "started") {
+    const src = event.source_type || "—";
+    const tmpl = translate(auditLanguage, "ui.ingestion.readerSelectionStarted");
+    content = renderTokenized(tmpl, "{source}", src);
+  } else if (event.phase === "completed") {
+    const readerLabel = event.reader || event.reader_id || "—";
+    const tmpl = translate(auditLanguage, "ui.ingestion.readerSelected");
+    content = renderTokenized(tmpl, "{reader}", readerLabel);
+  } else if (event.phase === "failed") {
+    const codeKey = event.error_code ? ERROR_CODE_TO_KEY[event.error_code] : undefined;
+    const reason = codeKey
+      ? translate(auditLanguage, codeKey)
+      : (event.reason || event.message || event.error_code || "unknown error");
+    const tmpl = translate(auditLanguage, "ui.ingestion.readerSelectionFailed");
+    content = renderTokenized(tmpl, "{reason}", reason);
+  } else {
+    content = <>{event.message || event.phase || event.kind}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="reader-selection-line"
+      data-phase={event.phase || undefined}
+      data-reader-id={event.reader_id || undefined}
+      dir={isRtl ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
 }
 
 function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
@@ -425,6 +490,8 @@ export function CurrentAudit() {
                 <span className="ev-time">{e.timestamp ? e.timestamp.slice(11, 19) : ""}</span>
                 {isStage1TraceEvent(e) ? (
                   <Stage1TraceLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isReaderSelectionEvent(e) ? (
+                  <ReaderSelectionLine event={e} auditLanguage={state.auditLanguage} />
                 ) : e.operation === "ollama_runtime" ? (
                   <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isLlmSynthesisLifecycleEvent(e) ? (

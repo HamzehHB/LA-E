@@ -86,6 +86,7 @@ class AuditRecord:
     is_authoritative: bool = False
     requires_human_review: bool = True
     input_hash_source: str = ""
+    selected_reader: str = ""
     narrative: str = ""
     narrative_language: str = "en"
     resumed_from_run_id: str = ""
@@ -286,6 +287,7 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         operating_mode=_text("operating_mode"),
         input_hash=_text("input_hash"),
         input_hash_source=_text("input_hash_source"),
+        selected_reader=_text("selected_reader"),
         proposal_hash=request.proposal_hash,
         query_unit_id=request.query_unit_id,
         query_source=request.query_source,

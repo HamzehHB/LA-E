@@ -276,6 +276,13 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
     if input_type:
         prov_items.append(f"input_type:{input_type}")
 
+    raw_reader_id = meta.get("reader_id")
+    selected_reader = (
+        raw_reader_id.strip()
+        if isinstance(raw_reader_id, str) and raw_reader_id.strip()
+        else ""
+    )
+
     return {
         "source_type": source_type,
         "input_type": input_type,
@@ -285,6 +292,7 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
         "query_source": query_source,
         "query_unit_id": query_unit_id,
         "provenance": tuple(prov_items),
+        "selected_reader": selected_reader,
     }
 
 
@@ -316,6 +324,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             except Exception:
                 pass
 
+    input_ingestion = ingestion
     import inspect as _inspect
     if ingestion is None:
         _emit("stage_started", "ingestion", str(child))
@@ -418,6 +427,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     run_id=run_id,
                     input_hash=ing_prov["input_hash"],
                     input_hash_source=ing_prov["input_hash_source"],
+                    selected_reader=ing_prov["selected_reader"],
                     query_unit_id=ing_prov["query_unit_id"],
                     query_source=ing_prov["query_source"],
                     terminal_outcome="validation_failed",
@@ -437,6 +447,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     run_id=run_id,
                     input_hash=ing_prov["input_hash"],
                     input_hash_source=ing_prov["input_hash_source"],
+                    selected_reader=ing_prov["selected_reader"],
                     query_unit_id=ing_prov["query_unit_id"],
                     query_source=ing_prov["query_source"],
                     terminal_outcome="infrastructure_error",
@@ -468,13 +479,17 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                 cancel_query_unit_id = ""
                 cancel_input_hash = ""
                 cancel_input_hash_source = ""
+                cancel_selected_reader = ""
                 cancel_provenance: tuple = ()
                 if ingestion is not None and (not str(child) or str(child) == "<text-input>"):
-                    ing_prov = _extract_ingestion_provenance(ingestion)
+                    ing_prov = _extract_ingestion_provenance(
+                        getattr(ingestion, "ingestion", None) or input_ingestion or ingestion
+                    )
                     cancel_query_source = ing_prov["query_source"]
                     cancel_query_unit_id = ing_prov["query_unit_id"]
                     cancel_input_hash = ing_prov["input_hash"]
                     cancel_input_hash_source = ing_prov["input_hash_source"]
+                    cancel_selected_reader = ing_prov["selected_reader"]
                     cancel_provenance = ing_prov["provenance"]
                 req = ApprovalRequest(
                     query_unit_id=cancel_query_unit_id,
@@ -494,6 +509,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     "record_id": record_id,
                     "input_hash": cancel_input_hash,
                     "input_hash_source": cancel_input_hash_source,
+                    "selected_reader": cancel_selected_reader,
                     "outcome": "cancelled",
                     "validation_result": "cancelled",
                     "stop_reason": "run cancelled during analysis",
@@ -516,6 +532,15 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             return "cancelled"
         return "completed"
 
+    ing_src = getattr(ingestion, "ingestion", None) or input_ingestion
+    ing_meta = getattr(ing_src, "metadata", None) if ing_src is not None else None
+    raw_reader_id = ing_meta.get("reader_id") if isinstance(ing_meta, dict) else None
+    selected_reader = (
+        raw_reader_id.strip()
+        if isinstance(raw_reader_id, str) and raw_reader_id.strip()
+        else ""
+    )
+
     for unit_result in ingestion.units:
         _handle_unit(
             child, unit_result,
@@ -534,6 +559,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
             audit_requested=audit_requested,
             resumed_from_run_id=resumed_from_run_id,
             resumed_from_record_id=resumed_from_record_id,
+            selected_reader=selected_reader,
         )
         if should_cancel is not None and should_cancel():
             _emit("stopped", "cancellation",

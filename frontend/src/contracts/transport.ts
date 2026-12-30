@@ -232,6 +232,7 @@ export interface StateResponse {
     error_message: string;
     error_code?: string;
     error_category?: string;
+    failed_stage?: string;
     recovery_options?: string[];
     core_error_details?: CoreErrorDetails | null;
     timestamp: string;
@@ -441,11 +442,14 @@ export interface RunEvent {
   consent_id?: string;
   outcome?: "ACCEPTED" | "REJECTED" | "NEEDS_CLARIFICATION" | "STOPPED" | "ERROR";
   error_code?: string;
+  failed_stage?: string;
   recovery_options?: string[];
   core_error_details?: CoreErrorDetails | null;
   source_type?: string;
   input_type?: string;
   input_id?: string;
+  reader?: string;
+  reader_id?: string;
   resumed_from_run_id?: string;
   input_hash?: string;
   vault_id?: string;

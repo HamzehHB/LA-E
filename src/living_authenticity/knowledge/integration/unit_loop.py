@@ -280,7 +280,8 @@ def _rendered_note_for_candidate(query, proposal, classification, confidence,
 
 def _entry_display_fields(child, query, proposal, confidence,
                           unit_result, llm_result,
-                          resumed_from_run_id: str = "", resumed_from_record_id: str = ""):
+                          resumed_from_run_id: str = "", resumed_from_record_id: str = "",
+                      selected_reader: str = ""):
     """Copies of pipeline evidence for review display (informational)."""
     retrieval = unit_result.retrieval_result if unit_result else None
     comparisons = unit_result.comparisons if unit_result else ()
@@ -383,7 +384,8 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
                      operating_mode="", run_id="", record_id="",
                      human_review_state="", stop_reason="",
                      validation_result="", artifact_sha256="",
-                     proposal=None, narrative_language="en", resumed_from_run_id: str = "", resumed_from_record_id: str = "") -> dict:
+                     proposal=None, narrative_language="en", resumed_from_run_id: str = "", resumed_from_record_id: str = "",
+                     selected_reader: str = "") -> dict:
     """Build the traceability mapping attached to one audit record.
 
     Identifiers and hashes only; never credentials, never raw secrets.
@@ -520,6 +522,7 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
     return {"record_id": record_id, "run_id": run_id,
             "operating_mode": operating_mode, "input_hash": input_hash,
             "input_hash_source": input_hash_source,
+            "selected_reader": selected_reader,
             "retrieval_strategy": strategy,
             "retrieval_candidates": tuple(candidates),
             "retrieval_note": note, "evidence_hash": evidence_hash,
@@ -565,7 +568,8 @@ def _govern_candidate(child, query, proposal, confidence, note, gate,
                       interactive: bool = False,
                       allow_test_output: bool = False,
                       audit_requested: bool = False,
-                      resumed_from_run_id: str = "", resumed_from_record_id: str = ""):
+                      resumed_from_run_id: str = "", resumed_from_record_id: str = "",
+                      selected_reader: str = ""):
     """Govern one candidate: approval, guard re-check, revalidation."""
     from src.living_authenticity.knowledge.governance.audit.clock import (
         local_now_iso,
@@ -641,7 +645,8 @@ def _govern_candidate(child, query, proposal, confidence, note, gate,
             run_id=run_id, record_id=record_id,
             human_review_state="cancelled",
             narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id,
-            resumed_from_record_id=resumed_from_record_id)
+            resumed_from_record_id=resumed_from_record_id,
+            selected_reader=selected_reader)
         audits.append(build_audit_record(
             request, outcome, None, None, proposal, trace={
                 **base_trace, "outcome": "cancelled",
@@ -681,7 +686,8 @@ def _govern_candidate(child, query, proposal, confidence, note, gate,
         run_id=run_id, record_id=record_id,
         human_review_state=human_state,
         narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id,
-        resumed_from_record_id=resumed_from_record_id)
+        resumed_from_record_id=resumed_from_record_id,
+        selected_reader=selected_reader)
     if not live_ok:
         _emit("stopped", "staging_guard", live_reason)
         audits.append(build_audit_record(request, outcome, None, None,
@@ -999,7 +1005,8 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
                  audit_language="en", interactive: bool = False,
                  allow_test_output: bool = False,
                  audit_requested: bool = False,
-                 resumed_from_run_id: str = "", resumed_from_record_id: str = ""):
+                 resumed_from_run_id: str = "", resumed_from_record_id: str = "",
+                 selected_reader: str = ""):
     """Govern one unit through the mandatory AI synthesis step.
 
     The mandatory synthesis step always runs: synthesis produces 1..N candidates
@@ -1088,7 +1095,8 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
                 human_review_state="not_requested",
                 stop_reason=reason,
                 validation_result="llm_safe_stop",
-                narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id, resumed_from_record_id=resumed_from_record_id)
+                narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id, resumed_from_record_id=resumed_from_record_id,
+                selected_reader=selected_reader)
             _request = _Request(proposal_hash="",
                                 query_unit_id=query.id,
                                 query_source=query.source,
@@ -1294,7 +1302,8 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
                     stop_reason=stop_reason,
                     validation_result=outcome_status,
                     proposal=proposal,
-                    narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id, resumed_from_record_id=resumed_from_record_id)
+                    narrative_language=audit_language, resumed_from_run_id=resumed_from_run_id, resumed_from_record_id=resumed_from_record_id,
+                    selected_reader=selected_reader)
                 _held_request = _HeldRequest(
                     proposal_hash=prop_hash, query_unit_id=query.id,
                     query_source=query.source,
@@ -1413,4 +1422,5 @@ def _handle_unit(child, unit_result, gate=None, validator=None,
             audit_requested=audit_requested,
             resumed_from_run_id=resumed_from_run_id,
             resumed_from_record_id=resumed_from_record_id,
+            selected_reader=selected_reader,
         )

@@ -1833,14 +1833,24 @@ class Launcher:
                 self._sink({"kind": "run_completed", "stage": "",
                             "message": "run finished" + (" (with audit warnings)" if summary.get("audit_warning") else "")})
         except Exception as exc:  # bounded; never leaks a raw traceback
+            from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+                ReaderError,
+                ReaderExecutionError,
+                ReaderSelectionError,
+            )
             from src.living_authenticity.knowledge.integration.guard import (
                 resolve_authorized_audit_root,
             )
             from src.living_authenticity.security.diagnostic import (
                 safe_exception_diagnostic,
             )
+            is_reader_selection_error = isinstance(exc, ReaderSelectionError)
+            is_reader_execution_error = isinstance(exc, ReaderExecutionError)
+            is_reader_error = isinstance(exc, ReaderError)
+            diag_stage = "ingestion" if is_reader_error else "infrastructure"
+            diag_cat = "validation_failed" if is_reader_selection_error else "operational_error"
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
-                exc, stage="infrastructure", category="operational_error"
+                exc, stage=diag_stage, category=diag_cat
             )
             stage1_safety_codes = (
                 "missing_audit_root",
@@ -1855,7 +1865,29 @@ class Launcher:
                 if core_validator_mod is not None
                 else None
             )
-            if isinstance(exc, AdapterError) and exc.error_code:
+            rec_terminal_outcome = "infrastructure_error"
+            rec_selected_reader = ""
+            stage2_halt_tag = ""
+            failed_stage = ""
+            if is_reader_selection_error:
+                is_core_error = False
+                is_safety_path_error = False
+                err_cat = exc.error_code or "reader_selection_failed"
+                rec_terminal_outcome = "validation_failed"
+                rec_selected_reader = ""
+                stage2_halt_tag = f"stage2_halt:{exc.operation or 'reader_selection'}"
+                failed_stage = "ingestion"
+                recovery_opts = ["retry", "stop"]
+            elif is_reader_execution_error:
+                is_core_error = False
+                is_safety_path_error = False
+                err_cat = exc.error_code or "reader_execution_failed"
+                rec_terminal_outcome = "infrastructure_error"
+                rec_selected_reader = exc.reader_id or ""
+                stage2_halt_tag = f"stage2_halt:{exc.operation or 'reading'}"
+                failed_stage = "ingestion"
+                recovery_opts = ["retry", "stop"]
+            elif isinstance(exc, AdapterError) and exc.error_code:
                 err_cat = exc.error_code
                 is_core_error = err_cat.startswith("core_")
                 is_safety_path_error = err_cat in stage1_safety_codes
@@ -1895,6 +1927,10 @@ class Launcher:
                     err_cat = ""
                     recovery_opts = ["fix_input", "stop"]
 
+            expected_audit_partition = (
+                "failed" if rec_terminal_outcome == "validation_failed" else "errors"
+            )
+            persisted_partition = expected_audit_partition
             if getattr(exc, "_sync_audit_handled", False):
                 audit_persisted = bool(getattr(exc, "_sync_audit_persisted", False))
                 error_rec_id = str(getattr(exc, "_sync_audit_record_id", "") or "")
@@ -1928,24 +1964,32 @@ class Launcher:
                         rec_input_hash = prov.input_hash if prov is not None else ""
                         rec_input_hash_source = "input_provenance" if prov is not None and prov.input_hash else ""
                         rec_query_source = f"{prov.source_type}:{prov.input_id}" if prov is not None else ""
-                        rec_provenance = (
-                            (
+                        prov_items = (
+                            [
                                 f"source_type:{prov.source_type}",
                                 f"input_id:{prov.input_id}",
                                 f"input_type:{prov.input_type}",
-                            )
+                            ]
                             if prov is not None
-                            else ()
+                            else []
                         )
-                        rec_validation_result = err_cat if is_safety_path_error and err_cat else "FAILED"
+                        if stage2_halt_tag:
+                            prov_items.append(stage2_halt_tag)
+                        rec_provenance = tuple(prov_items)
+                        rec_validation_result = (
+                            err_cat
+                            if ((is_safety_path_error or is_reader_error) and err_cat)
+                            else "FAILED"
+                        )
                         base_rec = AuditRecord(
                             record_id="aud-" + uuid.uuid4().hex[:12],
                             run_id=run_id,
                             operating_mode=mode_value,
                             input_hash=rec_input_hash,
                             input_hash_source=rec_input_hash_source,
+                            selected_reader=rec_selected_reader,
                             query_source=rec_query_source,
-                            terminal_outcome="infrastructure_error",
+                            terminal_outcome=rec_terminal_outcome,
                             validation_result=rec_validation_result,
                             stop_reason=safe_stop_reason,
                             errors=safe_errors,
@@ -1965,6 +2009,9 @@ class Launcher:
                         )
                         if is_valid and receipt.get("persisted") is True:
                             error_rec_id = receipt.get("record_id", "")
+                            persisted_partition = str(
+                                receipt.get("storage_category", "") or expected_audit_partition
+                            )
                             audit_persisted = True
                         else:
                             audit_persisted = False
@@ -1972,15 +2019,20 @@ class Launcher:
                         audit_persisted = False
 
                 if audit_persisted:
+                    audit_msg = (
+                        f"validation failure audit persisted ({type(exc).__name__})"
+                        if rec_terminal_outcome == "validation_failed"
+                        else f"operational error audit persisted ({type(exc).__name__})"
+                    )
                     self._sink({
                         "kind": "audit_persisted",
                         "stage": "audit",
                         "run_id": run_id,
                         "persisted": True,
-                        "message": f"operational error audit persisted ({type(exc).__name__})",
+                        "message": audit_msg,
                         "audit_mode": "normal",
-                        "audit_partition": "errors",
-                        "audit_partitions": ["errors"],
+                        "audit_partition": persisted_partition,
+                        "audit_partitions": [persisted_partition],
                     })
                 else:
                     self._sink({
@@ -1989,19 +2041,22 @@ class Launcher:
                         "run_id": run_id,
                         "message": "operational error audit persistence failed",
                         "audit_mode": "unconfigured" if not authorized_audit else "failed",
-                        "audit_partition": "errors",
+                        "audit_partition": expected_audit_partition,
                     })
 
             core_error_details = _extract_safe_core_error_details(exc) if is_core_error else None
             with self._lock:
                 existing = self._reports.get(run_id, {})
+                effective_terminal_outcome = existing.get(
+                    "terminal_outcome", rec_terminal_outcome
+                )
                 rep = {
                     "run_id": run_id,
                     "accepted": False,
                     "error": type(exc).__name__,
                     "outcome": existing.get("outcome", "FAILED"),
                     "reason": safe_stop_reason,
-                    "terminal_outcome": existing.get("terminal_outcome", "infrastructure_error"),
+                    "terminal_outcome": effective_terminal_outcome,
                     "audit_persisted": audit_persisted,
                     "processed": 0,
                     "executed": 0,
@@ -2009,6 +2064,8 @@ class Launcher:
                 }
                 if err_cat:
                     rep["error_code"] = err_cat
+                if failed_stage:
+                    rep["failed_stage"] = failed_stage
                 if resumed_from_run_id:
                     rep["resumed_from_run_id"] = resumed_from_run_id
                 if resumed_from_record_id:
@@ -2033,6 +2090,8 @@ class Launcher:
                     "recovery_options": recovery_opts,
                     "timestamp": _utcnow(),
                 }
+                if failed_stage:
+                    self._paused_run["failed_stage"] = failed_stage
                 if core_error_details is not None:
                     self._paused_run["core_error_details"] = core_error_details
                 if resumed_from_run_id:
@@ -2046,10 +2105,12 @@ class Launcher:
                 "run_id": run_id,
                 "message": f"run paused on error: {safe_stop_reason}",
                 "outcome": "FAILED",
-                "terminal_outcome": "infrastructure_error",
+                "terminal_outcome": effective_terminal_outcome,
                 "recovery_options": recovery_opts,
                 "error_category": err_cat,
             }
+            if failed_stage:
+                rej_ev["failed_stage"] = failed_stage
             if prov is not None:
                 rej_ev["input_id"] = prov.input_id
                 rej_ev["input_hash"] = prov.input_hash
@@ -2974,14 +3035,41 @@ class Launcher:
         kind = prov_source_type
         if hasattr(ingestion_pipe, "ingestion"):
             ingestion_pipe.ingestion.phased = True
-        ingestion = ingestion_pipe.ingestion.ingest_text(
-            input_text,
-            source=source_label,
-            kind=kind,
-            observer=self._sink,
-            input_provenance=input_provenance,
-            phased=True,
-        )
+        try:
+            ingestion = ingestion_pipe.ingestion.ingest_text(
+                input_text,
+                source=source_label,
+                kind=kind,
+                observer=self._sink,
+                input_provenance=input_provenance,
+                phased=True,
+                interactive_only=True,
+            )
+        except Exception as ing_exc:
+            from src.living_authenticity.security.diagnostic import (
+                sanitize_diagnostic_text,
+            )
+            fail_op = str(getattr(ing_exc, "operation", "") or "reader_selection")
+            fail_code = str(getattr(ing_exc, "error_code", "") or "ingestion_failed")
+            fail_reader_id = str(getattr(ing_exc, "reader_id", "") or "")
+            fail_reader_class = str(getattr(ing_exc, "reader_class", "") or "")
+            fail_ev = {
+                "kind": "stage_failed",
+                "stage": "ingestion",
+                "operation": fail_op,
+                "run_id": run_id,
+                "error_code": fail_code,
+                "source_type": prov_source_type,
+                "input_id": prov_input_id,
+                "input_hash": prov_hash,
+                "message": sanitize_diagnostic_text(str(ing_exc)) or type(ing_exc).__name__,
+            }
+            if fail_reader_id:
+                fail_ev["reader_id"] = fail_reader_id
+            if fail_reader_class:
+                fail_ev["reader"] = fail_reader_class
+            self._sink(fail_ev)
+            raise
         self._sink(
             {
                 "kind": "stage_completed",

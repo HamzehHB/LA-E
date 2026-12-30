@@ -26,7 +26,12 @@ from src.living_authenticity.knowledge.ingestion.extraction.knowledge_unit impor
 from src.living_authenticity.knowledge.ingestion.metadata.extractor import MetadataExtractor
 from src.living_authenticity.knowledge.ingestion.parser.base_parser import BaseParser
 from src.living_authenticity.knowledge.ingestion.parser.parsed_note import ParsedNote
-from src.living_authenticity.knowledge.ingestion.readers.base_reader import BaseReader
+from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
+    BaseReader,
+    ReaderExecutionError,
+    ReaderSelectionError,
+    ReaderSelectionResult,
+)
 from src.living_authenticity.knowledge.ingestion.readers.reader_registry import ReaderRegistry
 
 
@@ -194,28 +199,48 @@ class IngestionPipeline:
                 errors_collector=run_errors,
             )
         try:
-            reader = self.reader_registry.get(file_path)
+            selection = self.reader_registry.select_reader(file_path, interactive_only=False)
+            if not isinstance(selection, ReaderSelectionResult) or selection.reader is None:
+                raise ReaderSelectionError(
+                    "Reader selection returned an invalid result",
+                    error_code="reader_selection_failed",
+                    source_type=file_name,
+                )
         except Exception as exc:
+            from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
+            safe_err = sanitize_diagnostic_text(str(exc)) or type(exc).__name__
+            err_code = (
+                exc.error_code
+                if isinstance(exc, ReaderSelectionError)
+                else (getattr(exc, "error_code", "") or "operational_error")
+            )
             if is_phased:
                 self._emit(
                     obs,
                     "status",
-                    f"Reader selection failed: {exc}",
+                    f"Reader selection failed: {safe_err}",
                     operation="reader_selection",
                     phase="failed",
-                    extra={"error": str(exc), "source": file_path},
+                    extra={
+                        "error": safe_err,
+                        "error_code": err_code,
+                        "source": file_path,
+                    },
                     run_id=prov_run_id,
                     errors_collector=run_errors,
                 )
             raise
-        reader_name = type(reader).__name__
+        reader = selection.reader
+        reader_name = selection.reader_class
+        reader_id = selection.reader_id
         self._emit(
             obs,
             "status",
             f"Reader selected: {reader_name} for '{file_name}'",
             operation="reader_selection",
             phase="completed",
-            extra={"reader": reader_name, "source": file_path},
+            extra={"reader": reader_name, "reader_id": reader_id, "source": file_path},
             run_id=prov_run_id,
             errors_collector=run_errors,
         )
@@ -263,6 +288,7 @@ class IngestionPipeline:
             source=file_path,
             kind=file_path,
             reader=reader,
+            reader_id=reader_id,
             observer=obs,
             input_provenance=input_provenance,
             run_errors=run_errors,
@@ -277,6 +303,8 @@ class IngestionPipeline:
         observer: Callable | None = None,
         input_provenance: object | None = None,
         phased: bool | None = None,
+        *,
+        interactive_only: bool = False,
     ) -> IngestionResult:
         """Process already-available text through the same stages as a file.
 
@@ -285,57 +313,141 @@ class IngestionPipeline:
         chunking, metadata extraction, knowledge unit extraction & provenance recording)
         without creating a temporary file and without a second parsing/extraction implementation.
         ``source`` is the inert provenance label; ``kind`` selects the
-        registered reader, chunker, and extractor.
+        registered reader, chunker, and extractor. When ``interactive_only=True``,
+        reader selection strictly enforces the Version 1 interactive policy
+        (``chat_input`` -> ``ChatInputReader``) with no silent fallback.
         """
         if not isinstance(text, str):
             raise TypeError("text must be a string")
+        from src.living_authenticity.security.diagnostic import sanitize_diagnostic_text
+
         obs = observer if observer is not None else self.stage_observer
         is_phased = self.phased if phased is None else bool(phased)
         run_errors: list[dict] = []
         self.observer_errors = run_errors
         prov_run_id = getattr(input_provenance, "run_id", "") if input_provenance else ""
+        prov_input_id = getattr(input_provenance, "input_id", "") if input_provenance else ""
+        prov_input_hash = getattr(input_provenance, "input_hash", "") if input_provenance else ""
+        prov_source_type = getattr(input_provenance, "source_type", "") if input_provenance else ""
 
-        # Sub-stage 1: Reader Selection
-        reader_key = kind if kind else "chat_input"
+        base_prov_extra: dict[str, Any] = {}
+        if isinstance(prov_input_id, str) and prov_input_id:
+            base_prov_extra["input_id"] = prov_input_id
+        if isinstance(prov_input_hash, str) and prov_input_hash:
+            base_prov_extra["input_hash"] = prov_input_hash
+
+        raw_kind_label = (
+            sanitize_diagnostic_text(kind.strip(), max_length=64)
+            if isinstance(kind, str) and kind.strip()
+            else ""
+        )
+
+        # Sub-stage 1: Reader Selection (fail-closed, zero silent fallback)
         if is_phased:
             self._emit(
                 obs,
                 "status",
-                f"Selecting reader for format '{reader_key}'",
+                f"Selecting reader for format '{raw_kind_label}'",
                 operation="reader_selection",
                 phase="started",
-                extra={"format": reader_key},
+                extra={"format": raw_kind_label, "source_type": raw_kind_label, **base_prov_extra},
                 run_id=prov_run_id,
                 errors_collector=run_errors,
             )
         try:
-            reader = self.reader_registry.get(reader_key)
-        except Exception as exc:
+            if not isinstance(kind, str) or not kind.strip():
+                raise ReaderSelectionError(
+                    "source_type is missing or empty",
+                    error_code="missing_source_type",
+                    source_type="",
+                )
+            if isinstance(prov_source_type, str) and prov_source_type.strip():
+                if kind.strip().lower() != prov_source_type.strip().lower():
+                    safe_prov_src = sanitize_diagnostic_text(prov_source_type.strip(), max_length=64)
+                    raise ReaderSelectionError(
+                        f"source_type mismatch: kind '{raw_kind_label}' does not match provenance source_type '{safe_prov_src}'",
+                        error_code="source_type_mismatch",
+                        source_type=raw_kind_label,
+                    )
+            selection = self.reader_registry.select_reader(
+                kind,
+                interactive_only=interactive_only,
+            )
+            if (
+                not isinstance(selection, ReaderSelectionResult)
+                or selection.reader is None
+                or (
+                    interactive_only
+                    and (not isinstance(selection.reader_id, str) or not selection.reader_id.strip())
+                )
+            ):
+                raise ReaderSelectionError(
+                    "Reader selection returned an invalid result",
+                    error_code="reader_selection_failed",
+                    source_type=raw_kind_label,
+                )
+        except ReaderSelectionError as sel_err:
+            safe_err = sanitize_diagnostic_text(str(sel_err)) or type(sel_err).__name__
             if is_phased:
                 self._emit(
                     obs,
                     "status",
-                    f"Reader selection failed: {exc}",
+                    f"Reader selection failed: {safe_err}",
                     operation="reader_selection",
                     phase="failed",
-                    extra={"error": str(exc), "format": reader_key},
+                    extra={
+                        "error": safe_err,
+                        "error_code": sel_err.error_code,
+                        "format": raw_kind_label,
+                        "source_type": raw_kind_label,
+                        **base_prov_extra,
+                    },
                     run_id=prov_run_id,
                     errors_collector=run_errors,
                 )
             raise
-        reader_name = type(reader).__name__
+        except Exception as exc:
+            safe_err = sanitize_diagnostic_text(str(exc)) or type(exc).__name__
+            if is_phased:
+                self._emit(
+                    obs,
+                    "status",
+                    f"Reader selection failed: {safe_err}",
+                    operation="reader_selection",
+                    phase="failed",
+                    extra={
+                        "error": safe_err,
+                        "error_code": getattr(exc, "error_code", "") or "operational_error",
+                        "format": raw_kind_label,
+                        "source_type": raw_kind_label,
+                        **base_prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise
+
+        reader = selection.reader
+        reader_name = selection.reader_class
+        reader_id = selection.reader_id
         self._emit(
             obs,
             "status",
-            f"Reader selected: {reader_name} for format '{reader_key}'",
+            f"Reader selected: {reader_name} for format '{selection.source_type}'",
             operation="reader_selection",
             phase="completed",
-            extra={"reader": reader_name, "format": reader_key},
+            extra={
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "format": selection.source_type,
+                "source_type": selection.source_type,
+                **base_prov_extra,
+            },
             run_id=prov_run_id,
             errors_collector=run_errors,
         )
 
-        # Sub-stage 2: Reading
+        # Sub-stage 2: Reading (fail-closed, zero silent fallback)
         if is_phased:
             self._emit(
                 obs,
@@ -343,31 +455,80 @@ class IngestionPipeline:
                 "Reading text input",
                 operation="reading",
                 phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": reader_id,
+                    "source_type": selection.source_type,
+                    **base_prov_extra,
+                },
                 run_id=prov_run_id,
                 errors_collector=run_errors,
             )
         try:
-            raw_text = reader.read_text(text) if hasattr(reader, "read_text") else str(text)
+            read_text_fn = getattr(reader, "read_text", None)
+            if not callable(read_text_fn):
+                raise ReaderExecutionError(
+                    f"Selected reader '{reader_name}' does not implement callable read_text()",
+                    error_code="reader_execution_failed",
+                    source_type=selection.source_type,
+                    reader_id=reader_id,
+                    reader_class=reader_name,
+                )
+            raw_text = read_text_fn(text)
+            if not isinstance(raw_text, str):
+                raise ReaderExecutionError(
+                    f"Selected reader '{reader_name}' returned non-string output ({type(raw_text).__name__})",
+                    error_code="reader_execution_failed",
+                    source_type=selection.source_type,
+                    reader_id=reader_id,
+                    reader_class=reader_name,
+                )
         except Exception as exc:
+            if isinstance(exc, ReaderExecutionError):
+                exec_err = exc
+            else:
+                exec_err = ReaderExecutionError(
+                    f"Reader '{reader_name}' failed during reading: {sanitize_diagnostic_text(str(exc)) or type(exc).__name__}",
+                    error_code="reader_execution_failed",
+                    source_type=selection.source_type,
+                    reader_id=reader_id,
+                    reader_class=reader_name,
+                )
             if is_phased:
                 self._emit(
                     obs,
                     "status",
-                    f"Reading failed: {exc}",
+                    f"Reading failed: {exec_err}",
                     operation="reading",
                     phase="failed",
-                    extra={"error": str(exc)},
+                    extra={
+                        "error": str(exec_err),
+                        "error_code": exec_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": reader_id,
+                        "source_type": selection.source_type,
+                        **base_prov_extra,
+                    },
                     run_id=prov_run_id,
                     errors_collector=run_errors,
                 )
-            raise
+            if exec_err is exc:
+                raise
+            raise exec_err from exc
+
         self._emit(
             obs,
             "status",
             f"Reading completed: {len(raw_text)} characters received",
             operation="reading",
             phase="completed",
-            extra={"raw_length": len(raw_text)},
+            extra={
+                "raw_length": len(raw_text),
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "source_type": selection.source_type,
+                **base_prov_extra,
+            },
             run_id=prov_run_id,
             errors_collector=run_errors,
         )
@@ -377,6 +538,7 @@ class IngestionPipeline:
             source=source,
             kind=kind,
             reader=reader,
+            reader_id=reader_id,
             observer=obs,
             input_provenance=input_provenance,
             run_errors=run_errors,
@@ -389,6 +551,7 @@ class IngestionPipeline:
         source: str,
         kind: str,
         reader: BaseReader | None = None,
+        reader_id: str = "",
         observer: Callable | None = None,
         input_provenance: object | None = None,
         run_errors: list[dict] | None = None,
@@ -580,6 +743,11 @@ class IngestionPipeline:
 
         # Sub-stage 7: Metadata Extraction
         reader_name = type(reader).__name__ if reader is not None else ""
+        resolved_reader_id = (
+            reader_id
+            or (getattr(reader, "reader_id", "") if reader is not None else "")
+            or reader_name
+        )
         prov_source_type = (
             getattr(input_provenance, "source_type", "") if input_provenance else ""
         )
@@ -596,6 +764,8 @@ class IngestionPipeline:
             input_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
         extra_meta: dict[str, Any] = {}
+        if resolved_reader_id:
+            extra_meta["reader_id"] = resolved_reader_id
         if prov_source_type:
             extra_meta["source_type"] = prov_source_type
         if isinstance(prov_input_type, str) and prov_input_type:
