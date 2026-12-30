@@ -21,7 +21,12 @@ from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
     CleaningResult,
     verify_cleaning_preservation,
 )
-from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import Normalizer
+from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+    NormalizationError,
+    NormalizationResult,
+    Normalizer,
+    verify_normalization_preservation,
+)
 from src.living_authenticity.knowledge.ingestion.extraction.extractor_registry import (
     ExtractorRegistry,
 )
@@ -474,6 +479,149 @@ class IngestionPipeline:
         )
         return cleaning_result
 
+    def _execute_normalization(
+        self,
+        cleaning: CleaningResult,
+        *,
+        interactive_only: bool,
+        observer: Callable | None,
+        is_phased: bool,
+        prov_run_id: str,
+        base_prov_extra: dict[str, Any] | None = None,
+        run_errors: list[dict] | None = None,
+    ) -> NormalizationResult:
+        """Execute Stage 2 Normalization with directional conformance verification.
+
+        Privacy: never interpolates arbitrary ``str(exc)`` from normalizer exceptions,
+        raises fresh sanitized ``NormalizationError`` outside the ``except`` block so
+        neither ``__cause__`` nor ``__context__`` retains the original exception,
+        and never emits local filesystem paths or raw input text in telemetry.
+        """
+        cleaned_text = cleaning.cleaned_text
+        reading = cleaning.reading
+        reader_name = reading.reader_class
+        reader_id = reading.reader_id
+        source_type = reading.source_type
+        prov_extra: dict[str, Any] = dict(base_prov_extra or {})
+        if reading.input_id and "input_id" not in prov_extra:
+            prov_extra["input_id"] = reading.input_id
+        if reading.input_hash and "input_hash" not in prov_extra:
+            prov_extra["input_hash"] = reading.input_hash
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Normalizing cleaned text",
+                operation="normalization",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_normalization(
+            message: str, *, error_code: str = "normalization_failed"
+        ) -> NoReturn:
+            norm_err = NormalizationError(
+                message,
+                error_code=error_code,
+                source_type=source_type,
+                reader_id=reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Normalization failed: {norm_err}",
+                    operation="normalization",
+                    phase="failed",
+                    extra={
+                        "error": str(norm_err),
+                        "error_code": norm_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": reader_id,
+                        "source_type": source_type,
+                        **prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise norm_err
+
+        normalizer_name = type(self.normalizer).__name__
+        normalize_fn = getattr(self.normalizer, "normalize", None)
+        if not callable(normalize_fn):
+            _fail_normalization(
+                f"Configured normalizer '{normalizer_name}' does not implement callable normalize()",
+                error_code="normalization_failed",
+            )
+
+        # Strict exception boundary around the actual Normalizer invocation:
+        # every Normalizer-originated exception (including forged NormalizationError)
+        # is reduced to its class name only and raised OUTSIDE the except block
+        # so neither __cause__ nor __context__ retains the original exception.
+        normalized_text: Any = None
+        normalizer_exc_type_name: str | None = None
+        try:
+            normalized_text = normalize_fn(cleaned_text)
+        except Exception as exc:
+            normalizer_exc_type_name = type(exc).__name__
+
+        if normalizer_exc_type_name is not None:
+            _fail_normalization(
+                f"Normalizer '{normalizer_name}' failed during normalization ({normalizer_exc_type_name})",
+                error_code="normalization_failed",
+            )
+
+        if not isinstance(normalized_text, str):
+            _fail_normalization(
+                f"Configured normalizer '{normalizer_name}' returned non-string output ({type(normalized_text).__name__})",
+                error_code="normalization_failed",
+            )
+
+        if interactive_only and not normalized_text.strip():
+            _fail_normalization(
+                f"Configured normalizer '{normalizer_name}' produced empty content",
+                error_code="normalization_content_loss",
+            )
+
+        if not verify_normalization_preservation(cleaned_text, normalized_text):
+            _fail_normalization(
+                f"Configured normalizer '{normalizer_name}' violated deterministic normalization conformance",
+                error_code="normalization_content_loss",
+            )
+
+        normalization_result = NormalizationResult(
+            cleaning=cleaning,
+            normalized_text=normalized_text,
+            normalized_char_count=len(normalized_text),
+            preservation_verified=True,
+        )
+        self._emit(
+            observer,
+            "status",
+            f"Normalization completed: intra-line spaces refined ({normalization_result.normalized_char_count} characters)",
+            operation="normalization",
+            phase="completed",
+            extra={
+                "normalized_length": normalization_result.normalized_char_count,
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "source_type": source_type,
+                **prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return normalization_result
+
     def ingest(
         self,
         file_path: str,
@@ -792,45 +940,21 @@ class IngestionPipeline:
         cleaned_text = cleaning_result.cleaned_text
         raw_text = cleaning_result.reading.raw_text
 
-        # Sub-stage 4: Normalization
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                "Normalizing cleaned text",
-                operation="normalization",
-                phase="started",
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
+        # Sub-stage 4: Normalization (deterministic intra-line ASCII-space collapsing)
+        if self.normalizer is None:
             normalized_text = None
-            if self.normalizer is not None:
-                normalized_text = self.normalizer.normalize(cleaned_text)
-            text_for_analysis = normalized_text if normalized_text is not None else cleaned_text
-        except Exception as exc:
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Normalization failed: {exc}",
-                    operation="normalization",
-                    phase="failed",
-                    extra={"error": str(exc)},
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
-        self._emit(
-            obs,
-            "status",
-            f"Normalization completed: Unicode & intra-line spaces refined ({len(text_for_analysis)} characters)",
-            operation="normalization",
-            phase="completed",
-            extra={"normalized_length": len(text_for_analysis)},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
-        )
+            text_for_analysis = cleaned_text
+        else:
+            normalization_result = self._execute_normalization(
+                cleaning_result,
+                interactive_only=interactive_only,
+                observer=obs,
+                is_phased=is_phased,
+                prov_run_id=prov_run_id,
+                run_errors=run_errors,
+            )
+            normalized_text = normalization_result.normalized_text
+            text_for_analysis = normalized_text
 
         # Sub-stage 5: Parsing
         if is_phased:

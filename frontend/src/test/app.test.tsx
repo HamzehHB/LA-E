@@ -10433,5 +10433,153 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
         expect(translate("fa", key)).not.toBe(key);
       }
     });
+
+    it("tracks Normalization substep transitions (running -> completed and failed with downstream pending)", () => {
+      const baseRun = {
+        run_id: "r-norm-flow",
+        current_stage: "ingestion",
+        stopped: false,
+        status: "running",
+        audit_status: "none" as const,
+      };
+      const startedEvents: RunEvent[] = [
+        { kind: "run_started", run_id: "r-norm-flow", stage: "input", message: "start", timestamp: "" },
+        { kind: "stage_completed", run_id: "r-norm-flow", stage: "input", message: "ok", timestamp: "" },
+        { kind: "stage_started", run_id: "r-norm-flow", stage: "ingestion", message: "ing", timestamp: "" },
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "reader_selection", phase: "completed", message: "sel", timestamp: "" },
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "reading", phase: "completed", raw_length: 100, message: "read", timestamp: "" },
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 96, message: "clean", timestamp: "" },
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "normalization", phase: "started", message: "norm", timestamp: "" },
+      ];
+      const startedSubsteps = deriveStageSubsteps("ingestion", startedEvents, "r-norm-flow");
+      expect(startedSubsteps[0]).toMatchObject({ key: "reader_selection", status: "completed" });
+      expect(startedSubsteps[1]).toMatchObject({ key: "reading", status: "completed" });
+      expect(startedSubsteps[2]).toMatchObject({ key: "cleaning", status: "completed" });
+      expect(startedSubsteps[3]).toMatchObject({ key: "normalization", status: "running", evidence: "direct_stream" });
+
+      const completedEvents: RunEvent[] = [
+        ...startedEvents,
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "normalization", phase: "completed", normalized_length: 92, message: "done", timestamp: "" },
+      ];
+      const completedSubsteps = deriveStageSubsteps("ingestion", completedEvents, "r-norm-flow");
+      expect(completedSubsteps[3]).toMatchObject({ key: "normalization", status: "completed", evidence: "direct_stream" });
+
+      const failedEvents: RunEvent[] = [
+        ...startedEvents,
+        { kind: "status", run_id: "r-norm-flow", stage: "ingestion", operation: "normalization", phase: "failed", error_code: "normalization_content_loss", message: "fail", timestamp: "" },
+        { kind: "stage_failed", run_id: "r-norm-flow", stage: "ingestion", operation: "normalization", error_code: "normalization_content_loss", reader_id: "chat_input_reader", message: "fail", timestamp: "" },
+        { kind: "run_rejected", run_id: "r-norm-flow", stage: "paused", failed_stage: "ingestion", terminal_outcome: "infrastructure_error", error_code: "normalization_content_loss", recovery_options: ["retry", "stop"], message: "paused", timestamp: "" },
+      ];
+      const wf = deriveWorkflow(
+        { ...baseRun, current_stage: "paused", stopped: true, status: "paused" },
+        failedEvents,
+      );
+      const byKey = Object.fromEntries(wf.map((s) => [s.key, s.state]));
+      expect(byKey.input).toBe("completed");
+      expect(byKey.ingestion).toBe("stopped");
+      expect(byKey.retrieval).toBe("pending");
+      expect(byKey.output).toBe("pending");
+
+      const failedSubsteps = deriveStageSubsteps("ingestion", failedEvents, "r-norm-flow");
+      expect(failedSubsteps[3]).toMatchObject({ key: "normalization", status: "failed", evidence: "direct_stream" });
+      for (const s of failedSubsteps.slice(4)) {
+        expect(s.status).toBe("unknown");
+      }
+    });
+
+    it("renders localized English and Persian NormalizationLine entries with count, RTL isolation, and no NFC/raw text", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+          <CurrentAudit />
+        </StoreProvider>,
+      );
+
+      const rawMarker = "normalization-ui-raw-marker-never-render";
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-loc-norm", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-norm",
+          stage: "ingestion",
+          operation: "normalization",
+          phase: "started",
+          message: "Normalizing cleaned text",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-norm",
+          stage: "ingestion",
+          operation: "normalization",
+          phase: "completed",
+          normalized_length: 92,
+          message: "Normalization completed",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-norm",
+          stage: "ingestion",
+          operation: "normalization",
+          phase: "failed",
+          error_code: "normalization_content_loss",
+          message: rawMarker,
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-norm",
+          stage: "ingestion",
+          operation: "normalization",
+          phase: "failed",
+          error_code: "normalization_failed",
+          message: rawMarker,
+          timestamp: "",
+        });
+      });
+
+      const linesEn = screen.getAllByTestId("normalization-line");
+      expect(linesEn).toHaveLength(4);
+      expect(linesEn[0].textContent).toContain("Normalizing cleaned text");
+      expect(linesEn[1].textContent).toContain("intra-line spaces refined");
+      expect(linesEn[1].textContent).not.toContain("Unicode");
+      expect(linesEn[1].textContent).toContain("92 characters");
+      expect(linesEn[1]).toHaveAttribute("data-normalized-length", "92");
+      expect(linesEn[1].querySelector("bdi[dir='ltr']")?.textContent).toBe("[ingestion:normalization] ");
+      expect(linesEn[2].textContent).toContain("deterministic conformance to the authorized transformation");
+      expect(linesEn[2].textContent).not.toContain(rawMarker);
+      expect(linesEn[3].textContent).toContain("Normalization failed while processing the cleaned text.");
+      expect(linesEn[3].textContent).not.toContain(rawMarker);
+
+      await act(async () => {
+        ctx!.setAuditLanguage("fa");
+      });
+      const linesFa = screen.getAllByTestId("normalization-line");
+      expect(linesFa[0]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[0].textContent).toContain("در حال نرمال‌سازی متن پاک‌سازی‌شده");
+      expect(linesFa[1].textContent).toContain("فاصله‌های درون‌خطی پالایش شدند");
+      expect(linesFa[1].textContent).not.toContain("یونی‌کد");
+      expect(linesFa[1].textContent).toContain("92 نویسه");
+      const bdisFa = linesFa[1].querySelectorAll("bdi[dir='ltr']");
+      expect(bdisFa.length).toBeGreaterThanOrEqual(2);
+      expect(bdisFa[1].textContent).toBe("92");
+      expect(linesFa[2].textContent).toContain("انطباق قطعی با تبدیل مجاز");
+      expect(linesFa[2].textContent).not.toContain(rawMarker);
+      expect(linesFa[3].textContent).toContain("نرمال‌سازی هنگام پردازش متن پاک‌سازی‌شده دچار خطا شد.");
+      expect(linesFa[3].textContent).not.toContain(rawMarker);
+
+      for (const code of ["normalization_failed", "normalization_content_loss"]) {
+        const key = ERROR_CODE_TO_KEY[code];
+        expect(key).toBeTruthy();
+        expect(translate("en", key)).not.toBe(key);
+        expect(translate("fa", key)).not.toBe(key);
+      }
+    });
   });
 });

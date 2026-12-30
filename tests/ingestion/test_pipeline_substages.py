@@ -1065,3 +1065,277 @@ class TestPipelineSubstages:
                 assert "forged" not in str(ev)
             for obs_err in pipe.observer_errors:
                 assert marker not in str(obs_err)
+
+
+class TestNormalizationSubstage:
+    """Focused tests for Stage 2 — Normalization contract, privacy, and handoff."""
+
+    def test_normalization_order_handoff_telemetry_and_unchanged_public_result(self):
+        from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+            NormalizationResult,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        events = []
+        captured = []
+        pipe = _pipeline(stage_observer=events.append)
+        orig_norm_exec = pipe._execute_normalization
+
+        def _spy_exec_normalization(*args, **kwargs):
+            res = orig_norm_exec(*args, **kwargs)
+            captured.append(res)
+            return res
+
+        pipe._execute_normalization = _spy_exec_normalization  # type: ignore[method-assign]
+
+        parsed_inputs = []
+        assert pipe.parser is not None
+        orig_parse = pipe.parser.parse
+
+        def _spy_parse(text: str):
+            parsed_inputs.append(text)
+            return orig_parse(text)
+
+        pipe.parser.parse = _spy_parse  # type: ignore[method-assign]
+
+        prov = InputProvenance(
+            input_id="inp-norm-01",
+            input_hash="d" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=90,
+            char_length=90,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-norm-01",
+            input_type="text",
+        )
+        marker = "norm-order-privacy-marker"
+        raw = f"Observation:   \r\n{marker}   with   multiple   spaces.\r\n"
+        result = pipe.ingest_text(
+            raw,
+            source="chat_input:inp-norm-01",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+
+        # Public IngestionResult stays unchanged
+        assert not hasattr(result, "normalization")
+        assert result.raw_text == raw
+        assert result.cleaned_text == f"Observation:\n{marker}   with   multiple   spaces.\n"
+        assert result.normalized_text == f"Observation:\n{marker} with multiple spaces.\n"
+        assert result.normalized_text is not None
+        assert parsed_inputs == [result.normalized_text]
+
+        # Internal NormalizationResult handoff
+        assert len(captured) == 1
+        nr = captured[0]
+        assert isinstance(nr, NormalizationResult)
+        assert nr.normalized_text == result.normalized_text
+        assert nr.normalized_char_count == len(result.normalized_text)
+        assert nr.preservation_verified is True
+        assert nr.cleaning.reading.input_id == "inp-norm-01"
+        assert nr.cleaning.reading.input_hash == "d" * 64
+
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops[:10] == [
+            ("reader_selection", "started"),
+            ("reader_selection", "completed"),
+            ("reading", "started"),
+            ("reading", "completed"),
+            ("cleaning", "started"),
+            ("cleaning", "completed"),
+            ("normalization", "started"),
+            ("normalization", "completed"),
+            ("parsing", "started"),
+            ("parsing", "completed"),
+        ]
+
+        norm_done = next(
+            e for e in events
+            if e.get("stage") == "ingestion"
+            and e.get("operation") == "normalization"
+            and e.get("phase") == "completed"
+        )
+        assert norm_done["normalized_length"] == len(result.normalized_text)
+        assert norm_done["reader_id"] == "chat_input_reader"
+        assert norm_done["reader"] == "ChatInputReader"
+        assert norm_done["source_type"] == "chat_input"
+        assert norm_done["input_id"] == "inp-norm-01"
+        assert norm_done["input_hash"] == "d" * 64
+        assert "Unicode" not in norm_done["message"]
+        assert "intra-line spaces refined" in norm_done["message"]
+        assert marker not in str(norm_done)
+
+    def test_normalizer_none_preserves_pass_through_and_emits_no_normalization_events(self):
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        pipe.normalizer = None
+
+        parsed_inputs = []
+        assert pipe.parser is not None
+        orig_parse = pipe.parser.parse
+
+        def _spy_parse(text: str):
+            parsed_inputs.append(text)
+            return orig_parse(text)
+
+        pipe.parser.parse = _spy_parse  # type: ignore[method-assign]
+
+        result = pipe.ingest_text(
+            "Observation:\nAlpha   Beta.\n",
+            source="chat_input:inp-norm-none",
+            kind="chat_input",
+            phased=True,
+            interactive_only=True,
+        )
+        assert result.normalized_text is None
+        assert parsed_inputs == [result.cleaned_text]
+        assert not any(e.get("operation") == "normalization" for e in events)
+
+    def test_normalization_contract_and_conformance_failures_fail_closed(self, tmp_path):
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+            NormalizationError,
+            Normalizer,
+        )
+
+        class DropContentNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                return "Observation:\n"
+
+        class UncollapsedNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                return text
+
+        class ExpandSpacesNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                return text.replace("First concept", "First  concept")
+
+        class EmptyNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                return "   \n  "
+
+        class NonStrNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                return cast(str, 12345)
+
+        class NonCallableNormalizer(Normalizer):
+            pass
+
+        nn = NonCallableNormalizer()
+        setattr(nn, "normalize", None)
+
+        sample = "Observation:\nFirst   concept   line.\n"
+        for bad_normalizer, expected_code in (
+            (DropContentNormalizer(), "normalization_content_loss"),
+            (UncollapsedNormalizer(), "normalization_content_loss"),
+            (ExpandSpacesNormalizer(), "normalization_content_loss"),
+            (EmptyNormalizer(), "normalization_content_loss"),
+            (NonStrNormalizer(), "normalization_failed"),
+            (nn, "normalization_failed"),
+        ):
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.normalizer = bad_normalizer
+            with pytest.raises(NormalizationError) as exc_info:
+                pipe.ingest_text(
+                    sample,
+                    source="chat_input:inp-bad-norm",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert err.error_code == expected_code
+            assert err.operation == "normalization"
+            assert err.reader_id == "chat_input_reader"
+            ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+            assert ops == [
+                ("reader_selection", "started"),
+                ("reader_selection", "completed"),
+                ("reading", "started"),
+                ("reading", "completed"),
+                ("cleaning", "started"),
+                ("cleaning", "completed"),
+                ("normalization", "started"),
+                ("normalization", "failed"),
+            ]
+            assert not any(e.get("operation") == "parsing" for e in events)
+
+        # File-mode empty .md draft remains compatible and normalization events omit local paths
+        empty_md = tmp_path / "empty-draft.md"
+        empty_md.write_text("", encoding="utf-8")
+        file_events = []
+        file_pipe = _pipeline(stage_observer=file_events.append)
+        res_empty = file_pipe.ingest(str(empty_md), phased=True)
+        assert res_empty.normalized_text == ""
+        norm_events = [e for e in file_events if e.get("operation") == "normalization"]
+        assert [e.get("phase") for e in norm_events] == ["started", "completed"]
+        for ev in norm_events:
+            assert str(tmp_path) not in str(ev)
+            assert "source" not in ev
+
+    def test_normalization_exception_privacy_blocks_raw_input_and_forged_metadata(self):
+        import traceback
+
+        from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+            NormalizationError,
+            Normalizer,
+        )
+
+        marker = "normalization-privacy-test-marker"
+
+        class EchoRuntimeNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                raise RuntimeError(f"boom near {marker}")
+
+        class EchoCustomNormErrorNormalizer(Normalizer):
+            def normalize(self, text: str) -> str:
+                raise NormalizationError(
+                    f"leaked {marker}",
+                    error_code="forged_code",
+                    reader_id="forged_id",
+                    reader_class="ForgedClass",
+                    source_type="forged_source",
+                )
+
+        for bad_normalizer, exc_type_name in (
+            (EchoRuntimeNormalizer(), "RuntimeError"),
+            (EchoCustomNormErrorNormalizer(), "NormalizationError"),
+        ):
+            cls_name = type(bad_normalizer).__name__
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.normalizer = bad_normalizer
+            with pytest.raises(NormalizationError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} should never appear in diagnostics.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert str(err) == f"Normalizer '{cls_name}' failed during normalization ({exc_type_name})"
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert err.error_code == "normalization_failed"
+            assert err.operation == "normalization"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == "ChatInputReader"
+            assert err.source_type == "chat_input"
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+            for ev in events:
+                assert marker not in str(ev)
+                assert "forged_code" not in str(ev)
+                assert "forged_id" not in str(ev)
+                assert "ForgedClass" not in str(ev)
+                assert "forged_source" not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)

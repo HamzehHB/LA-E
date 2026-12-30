@@ -242,6 +242,72 @@ function CleaningLine({
   );
 }
 
+function isNormalizationEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "ingestion" &&
+    e.operation === "normalization" &&
+    e.kind === "status"
+  );
+}
+
+function NormalizationLine({
+  event,
+  auditLanguage,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+}) {
+  const isRtl = auditLanguage === "fa";
+  const prefix = "[ingestion:normalization] ";
+  const renderTokenized = (template: string, token: string, value: string) => {
+    const parts = template.split(token);
+    return (
+      <>
+        {parts.map((part, idx) => (
+          <span key={idx}>
+            {part}
+            {idx < parts.length - 1 && <bdi dir="ltr">{value}</bdi>}
+          </span>
+        ))}
+      </>
+    );
+  };
+
+  let content: ReactElement;
+  if (event.phase === "started") {
+    content = <>{translate(auditLanguage, "ui.ingestion.normalizationStarted")}</>;
+  } else if (event.phase === "completed") {
+    if (typeof event.normalized_length === "number" && Number.isFinite(event.normalized_length)) {
+      const tmpl = translate(auditLanguage, "ui.ingestion.normalizationCompleted");
+      content = renderTokenized(tmpl, "{count}", String(event.normalized_length));
+    } else {
+      content = <>{translate(auditLanguage, "ui.substep.completed")}</>;
+    }
+  } else if (event.phase === "failed") {
+    const codeKey = event.error_code ? ERROR_CODE_TO_KEY[event.error_code] : undefined;
+    const reason = codeKey
+      ? translate(auditLanguage, codeKey)
+      : translate(auditLanguage, "ingestion.error.normalization_failed");
+    const tmpl = translate(auditLanguage, "ui.ingestion.normalizationFailed");
+    content = renderTokenized(tmpl, "{reason}", reason);
+  } else {
+    content = <>{event.phase || event.kind}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="normalization-line"
+      data-phase={event.phase || undefined}
+      data-normalized-length={typeof event.normalized_length === "number" ? String(event.normalized_length) : undefined}
+      dir={isRtl ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
+}
+
 function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
   const status = event.runtime_status || "";
   const model = event.model || "—";
@@ -631,6 +697,8 @@ export function CurrentAudit() {
                   <ReadingLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isCleaningEvent(e) ? (
                   <CleaningLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isNormalizationEvent(e) ? (
+                  <NormalizationLine event={e} auditLanguage={state.auditLanguage} />
                 ) : e.operation === "ollama_runtime" ? (
                   <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isLlmSynthesisLifecycleEvent(e) ? (

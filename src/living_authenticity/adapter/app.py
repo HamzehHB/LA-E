@@ -1836,6 +1836,9 @@ class Launcher:
             from src.living_authenticity.knowledge.ingestion.cleaning.cleaner import (
                 CleaningError,
             )
+            from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+                NormalizationError,
+            )
             from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
                 ReaderError,
                 ReaderExecutionError,
@@ -1851,7 +1854,8 @@ class Launcher:
             is_reader_execution_error = isinstance(exc, ReaderExecutionError)
             is_reader_error = isinstance(exc, ReaderError)
             is_cleaning_error = isinstance(exc, CleaningError)
-            is_stage2_error = is_reader_error or is_cleaning_error
+            is_normalization_error = isinstance(exc, NormalizationError)
+            is_stage2_error = is_reader_error or is_cleaning_error or is_normalization_error
             diag_stage = "ingestion" if is_stage2_error else "infrastructure"
             diag_cat = "validation_failed" if is_reader_selection_error else "operational_error"
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
@@ -1899,6 +1903,15 @@ class Launcher:
                 rec_terminal_outcome = "infrastructure_error"
                 rec_selected_reader = exc.reader_id or ""
                 stage2_halt_tag = f"stage2_halt:{exc.operation or 'cleaning'}"
+                failed_stage = "ingestion"
+                recovery_opts = ["retry", "stop"]
+            elif is_normalization_error:
+                is_core_error = False
+                is_safety_path_error = False
+                err_cat = exc.error_code or "normalization_failed"
+                rec_terminal_outcome = "infrastructure_error"
+                rec_selected_reader = exc.reader_id or ""
+                stage2_halt_tag = f"stage2_halt:{exc.operation or 'normalization'}"
                 failed_stage = "ingestion"
                 recovery_opts = ["retry", "stop"]
             elif isinstance(exc, AdapterError) and exc.error_code:
