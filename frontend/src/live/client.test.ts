@@ -530,6 +530,88 @@ describe("SSE transport eviction and replay provenance", () => {
       { error: "transport_error", detail: "malformed_error_payload" },
     ]);
   });
+
+  it("streamEvents parses and forwards Normalization lifecycle events with normalized_length, provenance, and error_code", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "secret-token",
+      instanceId: "inst-norm-sse",
+      version: "0.1.0",
+    };
+    const inputHash = "a".repeat(64);
+    const baseMeta = {
+      kind: "status",
+      run_id: "run-norm-sse",
+      stage: "ingestion",
+      operation: "normalization",
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-norm-sse",
+      input_hash: inputHash,
+    };
+    const sseChunks = [
+      `id: 11\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 11, run_seq: 7, phase: "started", message: "Normalizing cleaned text", timestamp: "2026-12-30T10:00:01Z" })}\n\n`,
+      `id: 12\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 12, run_seq: 8, phase: "completed", normalized_length: 84, message: "Normalization completed: intra-line spaces refined (84 characters)", timestamp: "2026-12-30T10:00:02Z" })}\n\n`,
+      `id: 13\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 13, run_seq: 9, phase: "failed", error_code: "normalization_content_loss", message: "Normalization failed", timestamp: "2026-12-30T10:00:03Z" })}\n\n`,
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => createSseResponse(sseChunks)),
+    );
+
+    const events: RunEvent[] = [];
+    const errors: string[] = [];
+    const transportErrors: TransportErrorEvent[] = [];
+    const client = createLiveClient();
+
+    client.streamEvents(
+      (ev) => events.push(ev),
+      (msg) => errors.push(msg),
+      (err) => transportErrors.push(err),
+    );
+
+    await vi.waitFor(() => {
+      expect(events).toHaveLength(3);
+    });
+
+    expect(errors).toEqual([]);
+    expect(transportErrors).toEqual([]);
+    expect(events[0]).toMatchObject({
+      seq: 11,
+      run_seq: 7,
+      operation: "normalization",
+      phase: "started",
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-norm-sse",
+      input_hash: inputHash,
+    });
+    expect(events[1]).toMatchObject({
+      seq: 12,
+      run_seq: 8,
+      operation: "normalization",
+      phase: "completed",
+      normalized_length: 84,
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-norm-sse",
+      input_hash: inputHash,
+    });
+    expect(events[2]).toMatchObject({
+      seq: 13,
+      run_seq: 9,
+      operation: "normalization",
+      phase: "failed",
+      error_code: "normalization_content_loss",
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-norm-sse",
+      input_hash: inputHash,
+    });
+  });
 });
 
 describe("SSE CRLF chunk-boundary parsing", () => {

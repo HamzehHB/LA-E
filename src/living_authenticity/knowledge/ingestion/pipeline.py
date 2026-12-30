@@ -556,7 +556,19 @@ class IngestionPipeline:
             raise norm_err
 
         normalizer_name = type(self.normalizer).__name__
-        normalize_fn = getattr(self.normalizer, "normalize", None)
+        normalize_fn: Any = None
+        attr_exc_type_name: str | None = None
+        try:
+            normalize_fn = getattr(self.normalizer, "normalize", None)
+        except Exception as exc:
+            attr_exc_type_name = type(exc).__name__
+
+        if attr_exc_type_name is not None:
+            _fail_normalization(
+                f"Normalizer '{normalizer_name}' failed during normalization ({attr_exc_type_name})",
+                error_code="normalization_failed",
+            )
+
         if not callable(normalize_fn):
             _fail_normalization(
                 f"Configured normalizer '{normalizer_name}' does not implement callable normalize()",

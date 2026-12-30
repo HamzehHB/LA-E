@@ -10554,6 +10554,11 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
       expect(linesEn[1].querySelector("bdi[dir='ltr']")?.textContent).toBe("[ingestion:normalization] ");
       expect(linesEn[2].textContent).toContain("deterministic conformance to the authorized transformation");
       expect(linesEn[2].textContent).not.toContain(rawMarker);
+      const bdisEnFail = linesEn[2].querySelectorAll("bdi");
+      expect(bdisEnFail).toHaveLength(2);
+      expect(bdisEnFail[0]).toHaveAttribute("dir", "ltr");
+      expect(bdisEnFail[1]).toHaveAttribute("dir", "ltr");
+      expect(bdisEnFail[1].textContent).toContain("deterministic conformance to the authorized transformation");
       expect(linesEn[3].textContent).toContain("Normalization failed while processing the cleaned text.");
       expect(linesEn[3].textContent).not.toContain(rawMarker);
 
@@ -10571,14 +10576,198 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
       expect(bdisFa[1].textContent).toBe("92");
       expect(linesFa[2].textContent).toContain("انطباق قطعی با تبدیل مجاز");
       expect(linesFa[2].textContent).not.toContain(rawMarker);
+      const bdisFaFail2 = linesFa[2].querySelectorAll("bdi");
+      expect(bdisFaFail2).toHaveLength(2);
+      expect(bdisFaFail2[0]).toHaveAttribute("dir", "ltr");
+      expect(bdisFaFail2[0].textContent).toBe("[ingestion:normalization] ");
+      expect(bdisFaFail2[1]).toHaveAttribute("dir", "rtl");
+      expect(bdisFaFail2[1].textContent).toContain("انطباق قطعی با تبدیل مجاز");
       expect(linesFa[3].textContent).toContain("نرمال‌سازی هنگام پردازش متن پاک‌سازی‌شده دچار خطا شد.");
       expect(linesFa[3].textContent).not.toContain(rawMarker);
+      const bdisFaFail3 = linesFa[3].querySelectorAll("bdi");
+      expect(bdisFaFail3).toHaveLength(2);
+      expect(bdisFaFail3[0]).toHaveAttribute("dir", "ltr");
+      expect(bdisFaFail3[1]).toHaveAttribute("dir", "rtl");
+      expect(bdisFaFail3[1].textContent).toContain("نرمال‌سازی هنگام پردازش متن پاک‌سازی‌شده دچار خطا شد.");
 
       for (const code of ["normalization_failed", "normalization_content_loss"]) {
         const key = ERROR_CODE_TO_KEY[code];
         expect(key).toBeTruthy();
         expect(translate("en", key)).not.toBe(key);
         expect(translate("fa", key)).not.toBe(key);
+      }
+    });
+
+    it("streams successful Normalization lifecycle events (started -> completed) over /api/events SSE into CurrentAudit and Workflow", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-norm-sse-ok",
+        version: "0.1.0",
+      };
+
+      const runId = "run-norm-sse-success";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-30T10:00:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-30T10:00:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-30T10:00:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "reader_selection", phase: "completed", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "sel", timestamp: "2026-12-30T10:00:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "reading", phase: "completed", raw_length: 90, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "read", timestamp: "2026-12-30T10:00:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 88, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "clean", timestamp: "2026-12-30T10:00:06Z" })}\n\n`,
+        `id: 7\nevent: message\ndata: ${JSON.stringify({ seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "started", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Normalizing cleaned text", timestamp: "2026-12-30T10:00:07Z" })}\n\n`,
+        `id: 8\nevent: message\ndata: ${JSON.stringify({ seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "completed", normalized_length: 84, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Normalization completed", timestamp: "2026-12-30T10:00:08Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) {
+            return { ok: true, body: sseBody } as Response;
+          }
+          if (url === "/api/health") {
+            return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-norm-sse-ok" }) } as Response;
+          }
+          if (url === "/api/state") {
+            return { ok: true, json: async () => ({ instance_id: "inst-norm-sse-ok", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          }
+          if (url === "/api/journals") {
+            return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          }
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("normalization-line")).toHaveLength(2);
+        });
+
+        const normLines = screen.getAllByTestId("normalization-line");
+        expect(normLines[0]).toHaveAttribute("data-phase", "started");
+        expect(normLines[0].textContent).toContain("Normalizing cleaned text");
+        expect(normLines[1]).toHaveAttribute("data-phase", "completed");
+        expect(normLines[1]).toHaveAttribute("data-normalized-length", "84");
+        expect(normLines[1].textContent).toContain("84 characters");
+
+        const ingestionLi = screen.getByRole("listitem", { name: /^INGESTION:/i });
+        const normPill = within(ingestionLi).getByRole("list", { name: "Ingestion Substeps" })
+          .querySelector("[data-substep='normalization']");
+        expect(normPill).not.toBeNull();
+        expect(normPill).toHaveAttribute("data-status", "completed");
+        expect(normPill).toHaveAttribute("data-evidence", "direct_stream");
+        expect(normPill).not.toHaveAttribute("data-conflict");
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+
+    it("streams failed Normalization lifecycle events (started -> failed) over /api/events SSE into CurrentAudit and Workflow without raw leakage", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-norm-sse-fail",
+        version: "0.1.0",
+      };
+
+      const runId = "run-norm-sse-failed";
+      const rawMarker = "norm-sse-ui-raw-marker-never-render";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-30T10:01:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-30T10:01:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-30T10:01:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "reader_selection", phase: "completed", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "sel", timestamp: "2026-12-30T10:01:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "reading", phase: "completed", raw_length: 90, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "read", timestamp: "2026-12-30T10:01:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 88, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "clean", timestamp: "2026-12-30T10:01:06Z" })}\n\n`,
+        `id: 7\nevent: message\ndata: ${JSON.stringify({ seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "started", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Normalizing cleaned text", timestamp: "2026-12-30T10:01:07Z" })}\n\n`,
+        `id: 8\nevent: message\ndata: ${JSON.stringify({ seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "failed", error_code: "normalization_content_loss", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: rawMarker, timestamp: "2026-12-30T10:01:08Z" })}\n\n`,
+        `id: 9\nevent: message\ndata: ${JSON.stringify({ seq: 9, run_seq: 9, kind: "stage_failed", run_id: runId, stage: "ingestion", operation: "normalization", error_code: "normalization_content_loss", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: rawMarker, timestamp: "2026-12-30T10:01:09Z" })}\n\n`,
+        `id: 10\nevent: message\ndata: ${JSON.stringify({ seq: 10, run_seq: 10, kind: "run_rejected", run_id: runId, stage: "paused", failed_stage: "ingestion", terminal_outcome: "infrastructure_error", error_code: "normalization_content_loss", recovery_options: ["retry", "stop"], message: "paused", timestamp: "2026-12-30T10:01:10Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) {
+            return { ok: true, body: sseBody } as Response;
+          }
+          if (url === "/api/health") {
+            return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-norm-sse-fail" }) } as Response;
+          }
+          if (url === "/api/state") {
+            return { ok: true, json: async () => ({ instance_id: "inst-norm-sse-fail", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          }
+          if (url === "/api/journals") {
+            return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          }
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("normalization-line")).toHaveLength(2);
+        });
+
+        const normLines = screen.getAllByTestId("normalization-line");
+        expect(normLines[0]).toHaveAttribute("data-phase", "started");
+        expect(normLines[0].textContent).toContain("Normalizing cleaned text");
+        expect(normLines[1]).toHaveAttribute("data-phase", "failed");
+        expect(normLines[1].textContent).toContain("deterministic conformance to the authorized transformation");
+        expect(normLines[1].textContent).not.toContain(rawMarker);
+
+        const ingestionLi = screen.getByRole("listitem", { name: /^INGESTION:/i });
+        const normPill = within(ingestionLi).getByRole("list", { name: "Ingestion Substeps" })
+          .querySelector("[data-substep='normalization']");
+        expect(normPill).not.toBeNull();
+        expect(normPill).toHaveAttribute("data-status", "failed");
+        expect(normPill).toHaveAttribute("data-evidence", "direct_stream");
+        expect(normPill).not.toHaveAttribute("data-conflict");
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
       }
     });
   });

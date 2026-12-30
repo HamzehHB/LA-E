@@ -259,14 +259,19 @@ function NormalizationLine({
 }) {
   const isRtl = auditLanguage === "fa";
   const prefix = "[ingestion:normalization] ";
-  const renderTokenized = (template: string, token: string, value: string) => {
+  const renderTokenized = (
+    template: string,
+    token: string,
+    value: string,
+    tokenDir: "ltr" | "rtl" = "ltr",
+  ) => {
     const parts = template.split(token);
     return (
       <>
         {parts.map((part, idx) => (
           <span key={idx}>
             {part}
-            {idx < parts.length - 1 && <bdi dir="ltr">{value}</bdi>}
+            {idx < parts.length - 1 && <bdi dir={tokenDir}>{value}</bdi>}
           </span>
         ))}
       </>
@@ -279,7 +284,7 @@ function NormalizationLine({
   } else if (event.phase === "completed") {
     if (typeof event.normalized_length === "number" && Number.isFinite(event.normalized_length)) {
       const tmpl = translate(auditLanguage, "ui.ingestion.normalizationCompleted");
-      content = renderTokenized(tmpl, "{count}", String(event.normalized_length));
+      content = renderTokenized(tmpl, "{count}", String(event.normalized_length), "ltr");
     } else {
       content = <>{translate(auditLanguage, "ui.substep.completed")}</>;
     }
@@ -289,7 +294,7 @@ function NormalizationLine({
       ? translate(auditLanguage, codeKey)
       : translate(auditLanguage, "ingestion.error.normalization_failed");
     const tmpl = translate(auditLanguage, "ui.ingestion.normalizationFailed");
-    content = renderTokenized(tmpl, "{reason}", reason);
+    content = renderTokenized(tmpl, "{reason}", reason, isRtl ? "rtl" : "ltr");
   } else {
     content = <>{event.phase || event.kind}</>;
   }

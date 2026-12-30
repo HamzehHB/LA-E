@@ -1339,3 +1339,85 @@ class TestNormalizationSubstage:
                 assert "forged_source" not in str(ev)
             for obs_err in pipe.observer_errors:
                 assert marker not in str(obs_err)
+
+    def test_normalization_attribute_lookup_exceptions_are_sanitized_and_attributed(self):
+        import traceback
+
+        from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
+            NormalizationError,
+        )
+
+        marker = "norm-attr-lookup-privacy-marker"
+
+        class ThrowingPropertyNormalizer:
+            @property
+            def normalize(self):
+                raise RuntimeError(f"property boom {marker}")
+
+        class ThrowingGetAttrRuntimeNormalizer:
+            def __getattr__(self, name: str):
+                if name == "normalize":
+                    raise RuntimeError(f"getattr boom {marker}")
+                raise AttributeError(name)
+
+        class ThrowingGetAttrNormErrorNormalizer:
+            def __getattr__(self, name: str):
+                if name == "normalize":
+                    raise NormalizationError(
+                        f"forged attr {marker}",
+                        error_code="forged_code",
+                        reader_id="forged_id",
+                        reader_class="ForgedClass",
+                        source_type="forged_source",
+                    )
+                raise AttributeError(name)
+
+        for bad_obj, exc_type_name in (
+            (ThrowingPropertyNormalizer(), "RuntimeError"),
+            (ThrowingGetAttrRuntimeNormalizer(), "RuntimeError"),
+            (ThrowingGetAttrNormErrorNormalizer(), "NormalizationError"),
+        ):
+            cls_name = type(bad_obj).__name__
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.normalizer = bad_obj  # type: ignore[assignment]
+            with pytest.raises(NormalizationError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} should never escape attribute lookup.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert str(err) == f"Normalizer '{cls_name}' failed during normalization ({exc_type_name})"
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert err.error_code == "normalization_failed"
+            assert err.operation == "normalization"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == "ChatInputReader"
+            assert err.source_type == "chat_input"
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+            ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+            assert ops == [
+                ("reader_selection", "started"),
+                ("reader_selection", "completed"),
+                ("reading", "started"),
+                ("reading", "completed"),
+                ("cleaning", "started"),
+                ("cleaning", "completed"),
+                ("normalization", "started"),
+                ("normalization", "failed"),
+            ]
+            assert not any(e.get("operation") == "parsing" for e in events)
+            for ev in events:
+                assert marker not in str(ev)
+                assert "forged_code" not in str(ev)
+                assert "forged_id" not in str(ev)
+                assert "ForgedClass" not in str(ev)
+                assert "forged_source" not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)
