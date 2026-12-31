@@ -612,6 +612,91 @@ describe("SSE transport eviction and replay provenance", () => {
       input_hash: inputHash,
     });
   });
+
+  it("streamEvents parses and forwards Parsing lifecycle events with structure counts, provenance, and error_code", async () => {
+    (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+      token: "secret-token",
+      instanceId: "inst-parse-sse",
+      version: "0.1.0",
+    };
+    const inputHash = "b".repeat(64);
+    const baseMeta = {
+      kind: "status",
+      run_id: "run-parse-sse",
+      stage: "ingestion",
+      operation: "parsing",
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-parse-sse",
+      input_hash: inputHash,
+    };
+    const sseChunks = [
+      `id: 21\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 21, run_seq: 9, phase: "started", message: "Parsing structural note components", timestamp: "2026-12-30T11:00:01Z" })}\n\n`,
+      `id: 22\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 22, run_seq: 10, phase: "completed", note_type: "Observation", headings_count: 2, relations_count: 3, tags_count: 1, has_frontmatter: true, structural_issues_count: 0, message: "Parsing completed", timestamp: "2026-12-30T11:00:02Z" })}\n\n`,
+      `id: 23\nevent: message\ndata: ${JSON.stringify({ ...baseMeta, seq: 23, run_seq: 11, phase: "failed", error_code: "parsing_invalid_output", message: "Parsing failed", timestamp: "2026-12-30T11:00:03Z" })}\n\n`,
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => createSseResponse(sseChunks)),
+    );
+
+    const events: RunEvent[] = [];
+    const errors: string[] = [];
+    const transportErrors: TransportErrorEvent[] = [];
+    const client = createLiveClient();
+
+    client.streamEvents(
+      (ev) => events.push(ev),
+      (msg) => errors.push(msg),
+      (err) => transportErrors.push(err),
+    );
+
+    await vi.waitFor(() => {
+      expect(events).toHaveLength(3);
+    });
+
+    expect(errors).toEqual([]);
+    expect(transportErrors).toEqual([]);
+    expect(events[0]).toMatchObject({
+      seq: 21,
+      run_seq: 9,
+      operation: "parsing",
+      phase: "started",
+      reader: "ChatInputReader",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-parse-sse",
+      input_hash: inputHash,
+    });
+    expect(events[1]).toMatchObject({
+      seq: 22,
+      run_seq: 10,
+      operation: "parsing",
+      phase: "completed",
+      note_type: "Observation",
+      headings_count: 2,
+      relations_count: 3,
+      tags_count: 1,
+      has_frontmatter: true,
+      structural_issues_count: 0,
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-parse-sse",
+      input_hash: inputHash,
+    });
+    expect(events[2]).toMatchObject({
+      seq: 23,
+      run_seq: 11,
+      operation: "parsing",
+      phase: "failed",
+      error_code: "parsing_invalid_output",
+      reader_id: "chat_input_reader",
+      source_type: "chat_input",
+      input_id: "inp-parse-sse",
+      input_hash: inputHash,
+    });
+  });
 });
 
 describe("SSE CRLF chunk-boundary parsing", () => {

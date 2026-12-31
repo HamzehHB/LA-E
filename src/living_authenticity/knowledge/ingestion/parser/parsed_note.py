@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -23,3 +24,9 @@ class ParsedNote:
     status: str = ""
 
     conflicts: list[str] = field(default_factory=list)
+
+    frontmatter: dict[str, Any] = field(default_factory=dict)
+
+    headings: list[tuple[int, str]] = field(default_factory=list)
+
+    structural_issues: list[str] = field(default_factory=list)

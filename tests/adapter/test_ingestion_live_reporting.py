@@ -983,3 +983,186 @@ def test_live_normalization_completed_emits_normalized_length_and_provenance(tmp
     assert "Unicode" not in norm_done["message"]
     assert "intra-line spaces refined" in norm_done["message"]
     assert marker not in json.dumps(norm_done, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_code"),
+    [
+        ("runtime_error", "parsing_failed"),
+        ("custom_parse_error", "parsing_failed"),
+        ("invalid_output", "parsing_invalid_output"),
+        ("malformed_parsed_note", "parsing_invalid_output"),
+    ],
+)
+def test_parsing_failures_attributed_to_parsing_and_persisted_without_leak(
+    tmp_path, failure_kind, expected_code
+):
+    from typing import cast
+
+    from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
+        BaseParser,
+        ParsingError,
+    )
+    from src.living_authenticity.knowledge.ingestion.parser.parsed_note import ParsedNote
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    class _RuntimeParser(BaseParser):
+        def parse(self, text: str) -> ParsedNote:
+            raise RuntimeError(f"parser failed on: {text}")
+
+    class _CustomErrParser(BaseParser):
+        def parse(self, text: str) -> ParsedNote:
+            raise ParsingError(
+                f"custom parser leak: {text}",
+                error_code="forged_code",
+                reader_id="forged_reader",
+                reader_class="ForgedReader",
+                source_type="forged_source",
+            )
+
+    class _InvalidOutParser(BaseParser):
+        def parse(self, text: str) -> ParsedNote:
+            return cast(ParsedNote, None)
+
+    class _ExplodingBoolDict(dict):
+        def __bool__(self) -> bool:
+            raise RuntimeError(f"bool leak: {self.get('text', '')}")
+
+    class _MalformedNoteParser(BaseParser):
+        def parse(self, text: str) -> ParsedNote:
+            return ParsedNote(
+                note_type="Observation",
+                title="Malformed",
+                body="Body",
+                frontmatter=_ExplodingBoolDict({"text": text}),
+            )
+
+    parser_map = {
+        "runtime_error": _RuntimeParser(),
+        "custom_parse_error": _CustomErrParser(),
+        "invalid_output": _InvalidOutParser(),
+        "malformed_parsed_note": _MalformedNoteParser(),
+    }
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        pipe.ingestion.parser = parser_map[failure_kind]
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    marker = "parsing-audit-privacy-marker"
+    text = f"Observation:\n{marker} verifying parsing error attribution and audit isolation.\n"
+    run_id = f"run-parse-fail-{failure_kind}"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    parse_failed_evs = [
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "parsing"
+        and e.get("phase") == "failed"
+    ]
+    assert len(parse_failed_evs) == 1
+    assert parse_failed_evs[0]["error_code"] == expected_code
+    assert not any(
+        e.get("operation") == "parsing" and e.get("phase") == "completed"
+        for e in events
+    )
+    assert not any(e.get("operation") == "chunking" for e in events)
+
+    stage_failed = [e for e in events if e.get("kind") == "stage_failed"]
+    assert len(stage_failed) == 1
+    assert stage_failed[0]["stage"] == "ingestion"
+    assert stage_failed[0]["operation"] == "parsing"
+    assert stage_failed[0]["error_code"] == expected_code
+    assert stage_failed[0]["reader_id"] == "chat_input_reader"
+
+    audit_ev = next(e for e in events if e.get("kind") == "audit_persisted")
+    assert audit_ev["audit_partition"] == "errors"
+    assert audit_ev["audit_partitions"] == ["errors"]
+
+    rej_ev = next(e for e in events if e.get("kind") == "run_rejected")
+    assert rej_ev["failed_stage"] == "ingestion"
+    assert rej_ev["terminal_outcome"] == "infrastructure_error"
+    assert rej_ev["error_code"] == expected_code
+    assert rej_ev["recovery_options"] == ["retry", "stop"]
+
+    errors_log = audit_root / "errors" / "audit.jsonl"
+    assert errors_log.is_file()
+    assert not (audit_root / "failed" / "audit.jsonl").exists()
+    lines = errors_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["run_id"] == run_id
+    assert rec["terminal_outcome"] == "infrastructure_error"
+    assert rec["validation_result"] == expected_code
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:parsing" in rec["provenance"]
+    rec_json = json.dumps(rec, ensure_ascii=False)
+    assert marker not in rec_json
+    for bad_val in ("forged_code", "forged_reader", "ForgedReader", "forged_source", "custom parser leak"):
+        assert bad_val not in rec_json
+    for ev in events:
+        ev_json = json.dumps(ev, ensure_ascii=False)
+        assert marker not in ev_json
+        for bad_val in ("forged_code", "forged_reader", "ForgedReader", "forged_source", "custom parser leak"):
+            assert bad_val not in ev_json
+
+
+def test_live_parsing_completed_emits_structure_counts_and_provenance(tmp_path):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    marker = "parsing-completed-privacy-marker"
+    text = (
+        "---\n"
+        "origin: \"live-test\"\n"
+        "---\n\n"
+        "# Heading One\n\n"
+        "Observation:\n"
+        f"{marker} verifying live parsing structure telemetry with [[Peace]] and #calm.\n"
+    )
+    run_id = "run-parsing-completed-meta"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    parse_done = next(
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "parsing"
+        and e.get("phase") == "completed"
+    )
+    assert parse_done["note_type"] == "Observation"
+    assert parse_done["relations_count"] == 1
+    assert parse_done["tags_count"] == 1
+    assert parse_done["headings_count"] == 1
+    assert parse_done["has_frontmatter"] is True
+    assert parse_done["structural_issues_count"] == 0
+    assert parse_done["reader_id"] == "chat_input_reader"
+    assert parse_done["source_type"] == "chat_input"
+    assert parse_done["input_id"].startswith("inp-")
+    assert len(parse_done["input_hash"]) == 64
+    assert marker not in json.dumps(parse_done, ensure_ascii=False)

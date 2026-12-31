@@ -1,16 +1,86 @@
 import re
+from typing import Any
+
+import yaml
 
 from .base_parser import BaseParser
 from .note_types import NoteType
 from .parsed_note import ParsedNote
 
 
-WIKILINK_PATTERN = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
-HASHTAG_PATTERN = re.compile(r"(?<!\w)#([\wآ-ی-]+)", re.UNICODE)
+WIKILINK_PATTERN = re.compile(r"\[\[([^\[\]|#]+)(?:#[^\[\]|]+)?(?:\|[^\[\]]+)?\]\]")
+HASHTAG_PATTERN = re.compile(r"(?:^|(?<=[\s(\[{]))#([\wآ-ی-]+)", re.UNICODE)
+HEADING_PATTERN = re.compile(
+    r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$",
+    re.MULTILINE,
+)
+FENCE_PATTERN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 LABEL_LINE_PATTERN = re.compile(
     r"^(?P<label>[^\n:]{1,80}):(?:[ \t]*(?P<rest>.*))?$",
     re.MULTILINE,
 )
+
+
+def _mask_fenced_code_blocks(text: str) -> str:
+    """Return ``text`` with fenced code block lines replaced by spaces.
+
+    Preserves exact line lengths and line endings so character indices remain
+    1:1 aligned with the original ``text`` for offset-sensitive structure
+    scanning (sections, headings, wiki-links, and hashtags).
+    """
+    masked: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            content, eol = line[:-2], "\r\n"
+        elif line.endswith(("\n", "\r")):
+            content, eol = line[:-1], line[-1]
+        else:
+            content, eol = line, ""
+
+        match = FENCE_PATTERN.match(content)
+        if not fence_char:
+            if match:
+                marker = match.group(1)
+                if marker[0] == "`" and "`" in content[match.end() :]:
+                    masked.append(line)
+                    continue
+                fence_char = marker[0]
+                fence_len = len(marker)
+                masked.append(" " * len(content) + eol)
+                continue
+            masked.append(line)
+        else:
+            if match:
+                marker = match.group(1)
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    trailing = content[match.end() :].strip()
+                    if not trailing:
+                        fence_char = ""
+                        fence_len = 0
+            masked.append(" " * len(content) + eol)
+    return "".join(masked)
+
+
+def _has_malformed_wikilink(non_code_text: str) -> bool:
+    """Detect unclosed ``[[`` or empty/missing-target wiki-links without mutating text."""
+    for line in non_code_text.splitlines():
+        pos = 0
+        while True:
+            start = line.find("[[", pos)
+            if start == -1:
+                break
+            close = line.find("]]", start + 2)
+            nested = line.find("[[", start + 2)
+            if close == -1 or (nested != -1 and nested < close):
+                return True
+            raw_inner = line[start + 2 : close]
+            target = raw_inner.split("|", 1)[0].split("#", 1)[0].strip()
+            if not target:
+                return True
+            pos = close + 2
+    return False
 
 
 def _normalize_label(label: str) -> str:
@@ -97,12 +167,14 @@ _KNOWN_LABELS = (
 def _iter_label_matches(text: str) -> list[re.Match[str]]:
     """Return matches for recognized canonical Obsidian section headers only.
 
-    Ignores URL lines (``rest`` starting with ``//``) and ordinary colon-containing
-    prose lines (e.g. ``Note: ...`` or ``Time: 10:30``) so content is never
-    misclassified or silently dropped.
+    Masks fenced code blocks (preserving exact character offsets into ``text``),
+    ignores URL lines (``rest`` starting with ``//``), and ignores ordinary
+    colon-containing prose lines (e.g. ``Note: ...`` or ``Time: 10:30``) so
+    content is never misclassified or silently dropped.
     """
+    masked = _mask_fenced_code_blocks(text)
     matches: list[re.Match[str]] = []
-    for match in LABEL_LINE_PATTERN.finditer(text):
+    for match in LABEL_LINE_PATTERN.finditer(masked):
         rest = (match.group("rest") or "").lstrip()
         if rest.startswith("//"):
             continue
@@ -124,7 +196,17 @@ class ObsidianParser(BaseParser):
     """
 
     def parse(self, text: str) -> ParsedNote:
-        sections = self._split_sections(text)
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+
+        frontmatter, body_offset, issues = self._extract_leading_frontmatter(text)
+        body_source = text[body_offset:]
+        non_code_body = _mask_fenced_code_blocks(body_source)
+        headings = self._extract_headings(non_code_body)
+        if _has_malformed_wikilink(non_code_body):
+            issues.append("malformed_wikilink")
+
+        sections = self._split_sections(body_source)
 
         body_parts: list[str] = []
         additional_parts: list[str] = []
@@ -167,10 +249,10 @@ class ObsidianParser(BaseParser):
                 body_parts.append(content.strip())
 
         if not relations:
-            relations = self._extract_wikilinks(text)
+            relations = self._extract_wikilinks(non_code_body)
 
         if not tags:
-            tags = self._extract_tags(text)
+            tags = self._extract_tags(non_code_body)
 
         body = "\n\n".join(part for part in body_parts if part)
         if not body and unlabeled_prefix.strip():
@@ -190,7 +272,53 @@ class ObsidianParser(BaseParser):
             origin=origin,
             status=status,
             conflicts=conflicts,
+            frontmatter=frontmatter,
+            headings=headings,
+            structural_issues=self._unique(issues),
         )
+
+    def _extract_leading_frontmatter(
+        self, text: str
+    ) -> tuple[dict[str, Any], int, list[str]]:
+        """Extract a valid leading YAML frontmatter mapping without modifying ``text``.
+
+        Returns ``(frontmatter_dict, closing_offset, issues)``. On malformed or
+        unclosed frontmatter, returns ``closing_offset == 0`` so no content is skipped.
+        """
+        lines = text.splitlines(keepends=True)
+        if not lines or lines[0].strip() != "---":
+            return {}, 0, []
+
+        end_idx = -1
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                end_idx = i
+                break
+
+        if end_idx == -1:
+            return {}, 0, ["unclosed_frontmatter"]
+
+        fm_raw = "".join(lines[1:end_idx])
+        closing_offset = sum(len(ln) for ln in lines[: end_idx + 1])
+
+        try:
+            meta = yaml.safe_load(fm_raw)
+        except Exception:
+            return {}, 0, ["malformed_frontmatter_yaml"]
+
+        if not isinstance(meta, dict):
+            return {}, 0, ["non_mapping_frontmatter"]
+
+        return meta, closing_offset, []
+
+    def _extract_headings(self, non_code_text: str) -> list[tuple[int, str]]:
+        """Extract Markdown ATX headings ``(level, text)`` in document order."""
+        headings: list[tuple[int, str]] = []
+        for match in HEADING_PATTERN.finditer(non_code_text):
+            heading_text = match.group(2).strip()
+            if heading_text:
+                headings.append((len(match.group(1)), heading_text))
+        return headings
 
     def _split_sections(self, text: str) -> list[tuple[str, str]]:
         matches = _iter_label_matches(text)
@@ -221,31 +349,50 @@ class ObsidianParser(BaseParser):
         representation that preserves character positions relative to it) into
         per-section chunks.
 
+        When a valid leading YAML frontmatter block is present, scanning begins
+        after its closing ``---`` delimiter while preserving exact character
+        offsets into ``text``. Malformed or unclosed frontmatter is never skipped.
+
         Sections without a leading label are returned with an empty label.
         """
-        matches = _iter_label_matches(text)
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+
+        _frontmatter, body_offset, _issues = self._extract_leading_frontmatter(text)
+        body_source = text[body_offset:]
+        matches = _iter_label_matches(body_source)
         if not matches:
-            return [("", 0, len(text))]
+            return [("", body_offset, len(text))]
 
         boundaries: list[tuple[str, int, int]] = []
         first = matches[0]
         if first.start() > 0:
-            prefix = text[: first.start()]
+            prefix = body_source[: first.start()]
             if prefix.strip():
-                boundaries.append(("", 0, first.start()))
+                boundaries.append(("", body_offset, body_offset + first.start()))
 
         for index, match in enumerate(matches):
-            start = match.start()
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            start = body_offset + match.start()
+            end = (
+                body_offset + matches[index + 1].start()
+                if index + 1 < len(matches)
+                else len(text)
+            )
             boundaries.append((match.group("label").strip(), start, end))
 
         return boundaries
 
     def _extract_wikilinks(self, text: str) -> list[str]:
-        return [match.strip() for match in WIKILINK_PATTERN.findall(text)]
+        return [
+            match.strip()
+            for match in WIKILINK_PATTERN.findall(_mask_fenced_code_blocks(text))
+        ]
 
     def _extract_tags(self, text: str) -> list[str]:
-        return [match.strip() for match in HASHTAG_PATTERN.findall(text)]
+        return [
+            match.strip()
+            for match in HASHTAG_PATTERN.findall(_mask_fenced_code_blocks(text))
+        ]
 
     def _title_from_body(self, body: str) -> str:
         for line in body.splitlines():

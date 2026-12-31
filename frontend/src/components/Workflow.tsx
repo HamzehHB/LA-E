@@ -313,6 +313,112 @@ function NormalizationLine({
   );
 }
 
+function isParsingEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "ingestion" &&
+    e.operation === "parsing" &&
+    e.kind === "status"
+  );
+}
+
+function ParsingLine({
+  event,
+  auditLanguage,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+}) {
+  const isRtl = auditLanguage === "fa";
+  const prefix = "[ingestion:parsing] ";
+  const renderMulti = (
+    template: string,
+    tokens: ReadonlyArray<{ token: string; value: string; dir: "ltr" | "rtl" }>,
+  ) => {
+    const nodes: Array<ReactElement | string> = [];
+    let rest = template;
+    let keyIdx = 0;
+    while (rest.length > 0) {
+      let earliestPos = -1;
+      let matched: { token: string; value: string; dir: "ltr" | "rtl" } | null = null;
+      for (const entry of tokens) {
+        const pos = rest.indexOf(entry.token);
+        if (pos !== -1 && (earliestPos === -1 || pos < earliestPos)) {
+          earliestPos = pos;
+          matched = entry;
+        }
+      }
+      if (!matched || earliestPos === -1) {
+        nodes.push(rest);
+        break;
+      }
+      if (earliestPos > 0) {
+        nodes.push(rest.slice(0, earliestPos));
+      }
+      nodes.push(
+        <bdi key={keyIdx++} dir={matched.dir}>
+          {matched.value}
+        </bdi>,
+      );
+      rest = rest.slice(earliestPos + matched.token.length);
+    }
+    return <>{nodes}</>;
+  };
+
+  let content: ReactElement;
+  if (event.phase === "started") {
+    content = <>{translate(auditLanguage, "ui.ingestion.parsingStarted")}</>;
+  } else if (event.phase === "completed") {
+    const hasCounts =
+      typeof event.headings_count === "number" &&
+      Number.isFinite(event.headings_count) &&
+      typeof event.relations_count === "number" &&
+      Number.isFinite(event.relations_count) &&
+      typeof event.tags_count === "number" &&
+      Number.isFinite(event.tags_count);
+    if (hasCounts) {
+      const tmpl = translate(auditLanguage, "ui.ingestion.parsingCompletedDetailed");
+      content = renderMulti(tmpl, [
+        { token: "{headings}", value: String(event.headings_count), dir: "ltr" },
+        { token: "{relations}", value: String(event.relations_count), dir: "ltr" },
+        { token: "{tags}", value: String(event.tags_count), dir: "ltr" },
+      ]);
+    } else {
+      content = <>{translate(auditLanguage, "ui.ingestion.parsingCompleted")}</>;
+    }
+  } else if (event.phase === "failed") {
+    const hasCode = Boolean(
+      event.error_code &&
+        Object.prototype.hasOwnProperty.call(ERROR_CODE_TO_KEY, event.error_code),
+    );
+    const codeKey = hasCode ? ERROR_CODE_TO_KEY[event.error_code!] : undefined;
+    const reason = codeKey
+      ? translate(auditLanguage, codeKey)
+      : translate(auditLanguage, "ingestion.error.parsing_failed");
+    const tmpl = translate(auditLanguage, "ui.ingestion.parsingFailed");
+    content = renderMulti(tmpl, [
+      { token: "{reason}", value: reason, dir: isRtl ? "rtl" : "ltr" },
+    ]);
+  } else {
+    content = <>{event.phase || event.kind}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="parsing-line"
+      data-phase={event.phase || undefined}
+      data-note-type={event.note_type || undefined}
+      data-headings-count={typeof event.headings_count === "number" ? String(event.headings_count) : undefined}
+      data-relations-count={typeof event.relations_count === "number" ? String(event.relations_count) : undefined}
+      data-tags-count={typeof event.tags_count === "number" ? String(event.tags_count) : undefined}
+      dir={isRtl ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
+}
+
 function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
   const status = event.runtime_status || "";
   const model = event.model || "—";
@@ -704,6 +810,8 @@ export function CurrentAudit() {
                   <CleaningLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isNormalizationEvent(e) ? (
                   <NormalizationLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isParsingEvent(e) ? (
+                  <ParsingLine event={e} auditLanguage={state.auditLanguage} />
                 ) : e.operation === "ollama_runtime" ? (
                   <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isLlmSynthesisLifecycleEvent(e) ? (

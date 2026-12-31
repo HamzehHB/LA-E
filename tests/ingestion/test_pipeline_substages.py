@@ -1421,3 +1421,395 @@ class TestNormalizationSubstage:
                 assert "forged_source" not in str(ev)
             for obs_err in pipe.observer_errors:
                 assert marker not in str(obs_err)
+
+
+class TestParsingSubstage:
+    """Focused tests for Stage 2 — Parsing lifecycle, privacy, and handoff."""
+
+    def test_parsing_order_handoff_telemetry_and_unchanged_public_result(self):
+        from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
+            ParsingResult,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        events = []
+        captured = []
+        pipe = _pipeline(stage_observer=events.append)
+        orig_parse_exec = pipe._execute_parsing
+
+        def _spy_exec_parsing(*args, **kwargs):
+            res = orig_parse_exec(*args, **kwargs)
+            captured.append(res)
+            return res
+
+        pipe._execute_parsing = _spy_exec_parsing  # type: ignore[method-assign]
+
+        captured_chunker_parsed = []
+
+        class SpyChunker:
+            def split(self, text: str, parsed=None):
+                captured_chunker_parsed.append(parsed)
+                return [text]
+
+        pipe.chunker_registry.register("chat_input", SpyChunker())
+
+        prov = InputProvenance(
+            input_id="inp-parse-01",
+            input_hash="e" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=120,
+            char_length=120,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-parse-01",
+            input_type="text",
+        )
+        marker = "parsing-order-privacy-marker"
+        raw = (
+            "---\n"
+            "canonical_type: Core\n"
+            "---\n\n"
+            "# Main Heading\n\n"
+            "Observation:\n"
+            f"{marker} references [[Peace]] and #calm.\n"
+        )
+        result = pipe.ingest_text(
+            raw,
+            source="chat_input:inp-parse-01",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+
+        # Public IngestionResult stays unchanged
+        assert not hasattr(result, "parsing")
+        assert result.parsed is not None
+        assert result.parsed.note_type == "Observation"
+        assert result.parsed.frontmatter["canonical_type"] == "Core"
+        assert result.parsed.headings == [(1, "Main Heading")]
+        assert captured_chunker_parsed == [result.parsed]
+
+        # Internal ParsingResult handoff
+        assert len(captured) == 1
+        pr = captured[0]
+        assert isinstance(pr, ParsingResult)
+        assert pr.parsed is result.parsed
+        assert pr.has_frontmatter is True
+        assert pr.headings_count == 1
+        assert pr.relations_count == 1
+        assert pr.tags_count == 1
+        assert pr.structural_issues_count == 0
+        assert pr.reading.input_id == "inp-parse-01"
+        assert pr.reading.input_hash == "e" * 64
+
+        ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
+        assert ops[:12] == [
+            ("reader_selection", "started"),
+            ("reader_selection", "completed"),
+            ("reading", "started"),
+            ("reading", "completed"),
+            ("cleaning", "started"),
+            ("cleaning", "completed"),
+            ("normalization", "started"),
+            ("normalization", "completed"),
+            ("parsing", "started"),
+            ("parsing", "completed"),
+            ("chunking", "started"),
+            ("chunking", "completed"),
+        ]
+
+        parse_done = next(
+            e for e in events
+            if e.get("stage") == "ingestion"
+            and e.get("operation") == "parsing"
+            and e.get("phase") == "completed"
+        )
+        assert parse_done["note_type"] == "Observation"
+        assert parse_done["relations_count"] == 1
+        assert parse_done["tags_count"] == 1
+        assert parse_done["headings_count"] == 1
+        assert parse_done["has_frontmatter"] is True
+        assert parse_done["structural_issues_count"] == 0
+        assert parse_done["reader_id"] == "chat_input_reader"
+        assert parse_done["reader"] == "ChatInputReader"
+        assert parse_done["source_type"] == "chat_input"
+        assert parse_done["input_id"] == "inp-parse-01"
+        assert parse_done["input_hash"] == "e" * 64
+        assert marker not in str(parse_done)
+
+    def test_parser_none_preserves_pass_through_and_emits_no_parsing_events(self):
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        pipe.parser = None
+
+        result = pipe.ingest_text(
+            "Observation:\nAlpha Beta paragraph.\n",
+            source="chat_input:inp-parse-none",
+            kind="chat_input",
+            phased=True,
+            interactive_only=True,
+        )
+        assert result.parsed is None
+        assert len(result.knowledge_units) >= 1
+        assert not any(e.get("operation") == "parsing" for e in events)
+
+    def test_file_mode_empty_md_compatible_and_path_free_parsing_telemetry(self, tmp_path):
+        empty_md = tmp_path / "empty-draft.md"
+        empty_md.write_text("", encoding="utf-8")
+        file_events = []
+        file_pipe = _pipeline(stage_observer=file_events.append)
+        res_empty = file_pipe.ingest(str(empty_md), phased=True)
+        assert res_empty.parsed is not None
+        assert res_empty.parsed.note_type == ""
+        parse_events = [e for e in file_events if e.get("operation") == "parsing"]
+        assert [e.get("phase") for e in parse_events] == ["started", "completed"]
+        for ev in parse_events:
+            assert str(tmp_path) not in str(ev)
+            assert "source" not in ev
+
+    def test_parsing_all_failure_modes_fail_closed_isolated_and_halt_before_chunking(self):
+        import traceback
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
+            BaseParser,
+            ParsingError,
+        )
+        from src.living_authenticity.knowledge.ingestion.parser.parsed_note import ParsedNote
+
+        marker = "parsing-privacy-test-marker"
+
+        class NonCallableParser:
+            parse = None
+
+        class InvalidOutputParser(BaseParser):
+            def parse(self, text: str) -> ParsedNote:
+                return cast(ParsedNote, {"not": "a parsed note"})
+
+        class EchoRuntimeParser(BaseParser):
+            def parse(self, text: str) -> ParsedNote:
+                raise RuntimeError(f"parse boom {marker}")
+
+        class EchoCustomParseErrorParser(BaseParser):
+            def parse(self, text: str) -> ParsedNote:
+                raise ParsingError(
+                    f"forged parse leak {marker}",
+                    error_code="forged_code",
+                    reader_id="forged_id",
+                    reader_class="ForgedClass",
+                    source_type="forged_source",
+                )
+
+        class ThrowingPropertyParser:
+            @property
+            def parse(self):
+                raise RuntimeError(f"property boom {marker}")
+
+        class ThrowingGetAttrRuntimeParser:
+            def __getattr__(self, name: str):
+                if name == "parse":
+                    raise RuntimeError(f"getattr boom {marker}")
+                raise AttributeError(name)
+
+        class ThrowingGetAttrParseErrorParser:
+            def __getattr__(self, name: str):
+                if name == "parse":
+                    raise ParsingError(
+                        f"forged attr leak {marker}",
+                        error_code="forged_code",
+                        reader_id="forged_id",
+                        reader_class="ForgedClass",
+                        source_type="forged_source",
+                    )
+                raise AttributeError(name)
+
+        cases = [
+            (NonCallableParser(), "parsing_failed", None),
+            (InvalidOutputParser(), "parsing_invalid_output", None),
+            (EchoRuntimeParser(), "parsing_failed", "RuntimeError"),
+            (EchoCustomParseErrorParser(), "parsing_failed", "ParsingError"),
+            (ThrowingPropertyParser(), "parsing_failed", "RuntimeError"),
+            (ThrowingGetAttrRuntimeParser(), "parsing_failed", "RuntimeError"),
+            (ThrowingGetAttrParseErrorParser(), "parsing_failed", "ParsingError"),
+        ]
+
+        for bad_parser, expected_code, exc_type_name in cases:
+            cls_name = type(bad_parser).__name__
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.parser = bad_parser  # type: ignore[assignment]
+            with pytest.raises(ParsingError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} must never escape parsing failures.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            if exc_type_name is not None:
+                assert str(err) == f"Parser '{cls_name}' failed during parsing ({exc_type_name})"
+            assert err.error_code == expected_code
+            assert err.operation == "parsing"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == "ChatInputReader"
+            assert err.source_type == "chat_input"
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+
+            parse_failed_evs = [
+                e for e in events
+                if e.get("stage") == "ingestion"
+                and e.get("operation") == "parsing"
+                and e.get("phase") == "failed"
+            ]
+            assert len(parse_failed_evs) == 1
+            assert parse_failed_evs[0]["error_code"] == expected_code
+            assert not any(
+                e.get("operation") == "parsing" and e.get("phase") == "completed"
+                for e in events
+            )
+            assert not any(e.get("operation") == "chunking" for e in events)
+            for ev in events:
+                assert marker not in str(ev)
+                assert "forged_code" not in str(ev)
+                assert "forged_id" not in str(ev)
+                assert "ForgedClass" not in str(ev)
+                assert "forged_source" not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)
+
+    def test_parsing_malformed_parsed_note_fields_fail_closed_without_leak(self):
+        import traceback
+        from typing import cast
+
+        from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
+            BaseParser,
+            ParsingError,
+        )
+        from src.living_authenticity.knowledge.ingestion.parser.parsed_note import ParsedNote
+
+        marker = "parsing-malformed-note-marker"
+
+        class ExplodingLenBool:
+            def __len__(self) -> int:
+                raise RuntimeError(f"len boom {marker}")
+
+            def __bool__(self) -> bool:
+                raise RuntimeError(f"bool boom {marker}")
+
+        class ExplodingList(list):
+            def __len__(self) -> int:
+                raise RuntimeError(f"list len boom {marker}")
+
+            def __bool__(self) -> bool:
+                raise RuntimeError(f"list bool boom {marker}")
+
+        class ExplodingDict(dict):
+            def __bool__(self) -> bool:
+                raise RuntimeError(f"dict bool boom {marker}")
+
+        class ThrowingFieldParsedNote(ParsedNote):
+            @property
+            def relations(self) -> list[str]:
+                raise RuntimeError(f"prop boom {marker}")
+
+            @relations.setter
+            def relations(self, value: list[str]) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
+                pass
+
+        def _base_note(**overrides) -> ParsedNote:
+            kwargs: dict[str, object] = {
+                "note_type": "Observation",
+                "title": "Sample",
+                "body": "Body text.",
+                "relations": [],
+                "tags": [],
+                "headings": [],
+                "frontmatter": {},
+                "structural_issues": [],
+            }
+            kwargs.update(overrides)
+            return ParsedNote(**kwargs)  # type: ignore[arg-type]
+
+        uninitialized = object.__new__(ParsedNote)
+        malformed_notes: list[ParsedNote] = [
+            _base_note(note_type=123),
+            _base_note(title=None),
+            _base_note(body=42),
+            _base_note(relations=123),
+            _base_note(relations="Peace"),
+            _base_note(relations=[123]),
+            _base_note(tags=None),
+            _base_note(tags=42),
+            _base_note(headings="not-a-list"),
+            _base_note(headings=[(0, "bad-level")]),
+            _base_note(headings=[(True, "bool-level")]),
+            _base_note(headings=[(1, 999)]),
+            _base_note(headings=[("1", "str-level")]),
+            _base_note(frontmatter=["list", "not", "dict"]),
+            _base_note(frontmatter=None),
+            _base_note(structural_issues="unclosed_frontmatter"),
+            _base_note(structural_issues=[None]),
+            _base_note(relations=ExplodingLenBool()),
+            _base_note(frontmatter=ExplodingLenBool()),
+            _base_note(tags=ExplodingList(["ok"])),
+            _base_note(structural_issues=ExplodingList(["ok"])),
+            _base_note(frontmatter=ExplodingDict({"a": 1})),
+            ThrowingFieldParsedNote(note_type="Observation", title="T", body="B"),
+            cast(ParsedNote, uninitialized),
+        ]
+
+        class ReturningParser(BaseParser):
+            def __init__(self, output: ParsedNote) -> None:
+                self._output = output
+
+            def parse(self, text: str) -> ParsedNote:
+                return self._output
+
+        for bad_note in malformed_notes:
+            events = []
+            pipe = _pipeline(stage_observer=events.append)
+            pipe.parser = ReturningParser(bad_note)
+            with pytest.raises(ParsingError) as exc_info:
+                pipe.ingest_text(
+                    f"Observation:\n{marker} malformed parsed note content.",
+                    kind="chat_input",
+                    phased=True,
+                    interactive_only=True,
+                )
+            err = exc_info.value
+            assert err.error_code == "parsing_invalid_output"
+            assert err.operation == "parsing"
+            assert err.reader_id == "chat_input_reader"
+            assert err.reader_class == "ChatInputReader"
+            assert err.source_type == "chat_input"
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert marker not in str(err)
+            assert marker not in repr(err)
+            tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+            assert marker not in tb_text
+
+            parse_failed_evs = [
+                e for e in events
+                if e.get("stage") == "ingestion"
+                and e.get("operation") == "parsing"
+                and e.get("phase") == "failed"
+            ]
+            assert len(parse_failed_evs) == 1
+            assert parse_failed_evs[0]["error_code"] == "parsing_invalid_output"
+            assert not any(
+                e.get("operation") == "parsing" and e.get("phase") == "completed"
+                for e in events
+            )
+            assert not any(e.get("operation") == "chunking" for e in events)
+            for ev in events:
+                assert marker not in str(ev)
+            for obs_err in pipe.observer_errors:
+                assert marker not in str(obs_err)

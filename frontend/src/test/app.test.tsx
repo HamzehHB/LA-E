@@ -10770,5 +10770,302 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
         delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
       }
     });
+
+    it("renders localized English and Persian ParsingLine entries with bidi isolation, own-key safety, and raw message suppression", async () => {
+      let ctx: ReturnType<typeof useStore> | null = null;
+      function Capture() {
+        ctx = useStore();
+        return null;
+      }
+      render(
+        <StoreProvider>
+          <Capture />
+          <CurrentAudit />
+        </StoreProvider>,
+      );
+
+      const rawMarker = "parsing-ui-raw-marker-never-render";
+      await act(async () => {
+        ctx!.applyEvent({ kind: "run_started", run_id: "r-loc-parse", stage: "input", message: "start", timestamp: "" });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-parse",
+          stage: "ingestion",
+          operation: "parsing",
+          phase: "started",
+          message: "Parsing structural note components",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-parse",
+          stage: "ingestion",
+          operation: "parsing",
+          phase: "completed",
+          note_type: "Observation",
+          headings_count: 2,
+          relations_count: 3,
+          tags_count: 1,
+          has_frontmatter: true,
+          structural_issues_count: 0,
+          message: "Parsing completed",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-parse",
+          stage: "ingestion",
+          operation: "parsing",
+          phase: "completed",
+          message: "Parsing completed basic",
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-parse",
+          stage: "ingestion",
+          operation: "parsing",
+          phase: "failed",
+          error_code: "parsing_invalid_output",
+          message: rawMarker,
+          timestamp: "",
+        });
+        ctx!.applyEvent({
+          kind: "status",
+          run_id: "r-loc-parse",
+          stage: "ingestion",
+          operation: "parsing",
+          phase: "failed",
+          error_code: "toString",
+          message: rawMarker,
+          timestamp: "",
+        });
+      });
+
+      const linesEn = screen.getAllByTestId("parsing-line");
+      expect(linesEn).toHaveLength(5);
+      expect(linesEn[0].textContent).toContain("Parsing structural note components");
+      expect(linesEn[1].textContent).toContain("2 headings, 3 relations, 1 tags");
+      expect(linesEn[1]).toHaveAttribute("data-headings-count", "2");
+      expect(linesEn[1]).toHaveAttribute("data-relations-count", "3");
+      expect(linesEn[1]).toHaveAttribute("data-tags-count", "1");
+      expect(linesEn[2].textContent).toContain("Parsing completed: note structure identified");
+      expect(linesEn[3].textContent).toContain("invalid structural result");
+      expect(linesEn[3].textContent).not.toContain(rawMarker);
+      const bdisEnFail = linesEn[3].querySelectorAll("bdi");
+      expect(bdisEnFail).toHaveLength(2);
+      expect(bdisEnFail[0]).toHaveAttribute("dir", "ltr");
+      expect(bdisEnFail[1]).toHaveAttribute("dir", "ltr");
+      // Prototype-key safety: "toString" falls back cleanly to parsing_failed
+      expect(linesEn[4].textContent).toContain("Parsing failed while analyzing the note structure.");
+      expect(linesEn[4].textContent).not.toContain(rawMarker);
+
+      await act(async () => {
+        ctx!.setAuditLanguage("fa");
+      });
+      const linesFa = screen.getAllByTestId("parsing-line");
+      expect(linesFa[0]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[0].textContent).toContain("در حال تجزیه ساختاری اجزای یادداشت");
+      expect(linesFa[1].textContent).toContain("2 سرعنوان، 3 ارتباط، 1 برچسب");
+      const bdisFaCounts = linesFa[1].querySelectorAll("bdi[dir='ltr']");
+      expect(bdisFaCounts.length).toBeGreaterThanOrEqual(4);
+      expect(bdisFaCounts[1].textContent).toBe("2");
+      expect(bdisFaCounts[2].textContent).toBe("3");
+      expect(bdisFaCounts[3].textContent).toBe("1");
+      expect(linesFa[3].textContent).toContain("خروجی ساختاری نامعتبر");
+      expect(linesFa[3].textContent).not.toContain(rawMarker);
+      const bdisFaFail = linesFa[3].querySelectorAll("bdi");
+      expect(bdisFaFail).toHaveLength(2);
+      expect(bdisFaFail[0]).toHaveAttribute("dir", "ltr");
+      expect(bdisFaFail[1]).toHaveAttribute("dir", "rtl");
+      expect(linesFa[4].textContent).toContain("تجزیه ساختاری هنگام تحلیل ساختار یادداشت دچار خطا شد.");
+      expect(linesFa[4].textContent).not.toContain(rawMarker);
+
+      for (const code of ["parsing_failed", "parsing_invalid_output"]) {
+        const key = ERROR_CODE_TO_KEY[code];
+        expect(key).toBeTruthy();
+        expect(translate("en", key)).not.toBe(key);
+        expect(translate("fa", key)).not.toBe(key);
+      }
+    });
+
+    it("streams successful Parsing lifecycle events (started -> completed) over /api/events SSE into CurrentAudit and Workflow", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-parse-sse-ok",
+        version: "0.1.0",
+      };
+
+      const runId = "run-parse-sse-success";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-30T11:00:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-30T11:00:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-30T11:00:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "reader_selection", phase: "completed", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "sel", timestamp: "2026-12-30T11:00:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "reading", phase: "completed", raw_length: 90, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "read", timestamp: "2026-12-30T11:00:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 88, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "clean", timestamp: "2026-12-30T11:00:06Z" })}\n\n`,
+        `id: 7\nevent: message\ndata: ${JSON.stringify({ seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "completed", normalized_length: 84, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "norm", timestamp: "2026-12-30T11:00:07Z" })}\n\n`,
+        `id: 8\nevent: message\ndata: ${JSON.stringify({ seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "ingestion", operation: "parsing", phase: "started", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Parsing structural note components", timestamp: "2026-12-30T11:00:08Z" })}\n\n`,
+        `id: 9\nevent: message\ndata: ${JSON.stringify({ seq: 9, run_seq: 9, kind: "status", run_id: runId, stage: "ingestion", operation: "parsing", phase: "completed", note_type: "Observation", headings_count: 1, relations_count: 2, tags_count: 1, has_frontmatter: true, structural_issues_count: 0, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Parsing completed", timestamp: "2026-12-30T11:00:09Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) {
+            return { ok: true, body: sseBody } as Response;
+          }
+          if (url === "/api/health") {
+            return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-parse-sse-ok" }) } as Response;
+          }
+          if (url === "/api/state") {
+            return { ok: true, json: async () => ({ instance_id: "inst-parse-sse-ok", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          }
+          if (url === "/api/journals") {
+            return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          }
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("parsing-line")).toHaveLength(2);
+        });
+
+        const parseLines = screen.getAllByTestId("parsing-line");
+        expect(parseLines[0]).toHaveAttribute("data-phase", "started");
+        expect(parseLines[1]).toHaveAttribute("data-phase", "completed");
+        expect(parseLines[1]).toHaveAttribute("data-note-type", "Observation");
+        expect(parseLines[1]).toHaveAttribute("data-headings-count", "1");
+        expect(parseLines[1]).toHaveAttribute("data-relations-count", "2");
+        expect(parseLines[1]).toHaveAttribute("data-tags-count", "1");
+
+        const ingestionLi = screen.getByRole("listitem", { name: /^INGESTION:/i });
+        const parsePill = within(ingestionLi).getByRole("list", { name: "Ingestion Substeps" })
+          .querySelector("[data-substep='parsing']");
+        expect(parsePill).not.toBeNull();
+        expect(parsePill).toHaveAttribute("data-status", "completed");
+        expect(parsePill).toHaveAttribute("data-evidence", "direct_stream");
+        expect(parsePill).not.toHaveAttribute("data-conflict");
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+
+    it("streams failed Parsing lifecycle events (started -> failed) over /api/events SSE into CurrentAudit and Workflow without raw leakage", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-parse-sse-fail",
+        version: "0.1.0",
+      };
+
+      const runId = "run-parse-sse-failed";
+      const rawMarker = "parse-sse-ui-raw-marker-never-render";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-30T11:01:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-30T11:01:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-30T11:01:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "reader_selection", phase: "completed", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "sel", timestamp: "2026-12-30T11:01:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "reading", phase: "completed", raw_length: 90, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "read", timestamp: "2026-12-30T11:01:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "ingestion", operation: "cleaning", phase: "completed", cleaned_length: 88, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "clean", timestamp: "2026-12-30T11:01:06Z" })}\n\n`,
+        `id: 7\nevent: message\ndata: ${JSON.stringify({ seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "ingestion", operation: "normalization", phase: "completed", normalized_length: 84, reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "norm", timestamp: "2026-12-30T11:01:07Z" })}\n\n`,
+        `id: 8\nevent: message\ndata: ${JSON.stringify({ seq: 8, run_seq: 8, kind: "status", run_id: runId, stage: "ingestion", operation: "parsing", phase: "started", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Parsing structural note components", timestamp: "2026-12-30T11:01:08Z" })}\n\n`,
+        `id: 9\nevent: message\ndata: ${JSON.stringify({ seq: 9, run_seq: 9, kind: "status", run_id: runId, stage: "ingestion", operation: "parsing", phase: "failed", error_code: "parsing_invalid_output", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: rawMarker, timestamp: "2026-12-30T11:01:09Z" })}\n\n`,
+        `id: 10\nevent: message\ndata: ${JSON.stringify({ seq: 10, run_seq: 10, kind: "stage_failed", run_id: runId, stage: "ingestion", operation: "parsing", error_code: "parsing_invalid_output", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "Parsing stopped", timestamp: "2026-12-30T11:01:10Z" })}\n\n`,
+        `id: 11\nevent: message\ndata: ${JSON.stringify({ seq: 11, run_seq: 11, kind: "run_rejected", run_id: runId, stage: "paused", failed_stage: "ingestion", terminal_outcome: "infrastructure_error", error_code: "parsing_invalid_output", recovery_options: ["retry", "stop"], message: "paused", timestamp: "2026-12-30T11:01:11Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) {
+            return { ok: true, body: sseBody } as Response;
+          }
+          if (url === "/api/health") {
+            return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-parse-sse-fail" }) } as Response;
+          }
+          if (url === "/api/state") {
+            return { ok: true, json: async () => ({ instance_id: "inst-parse-sse-fail", modes: {}, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          }
+          if (url === "/api/journals") {
+            return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          }
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("parsing-line")).toHaveLength(2);
+        });
+
+        const parseLines = screen.getAllByTestId("parsing-line");
+        expect(parseLines[0]).toHaveAttribute("data-phase", "started");
+        expect(parseLines[1]).toHaveAttribute("data-phase", "failed");
+        expect(parseLines[1].textContent).toContain("invalid structural result");
+        expect(parseLines[1].textContent).not.toContain(rawMarker);
+
+        const ingestionLi = screen.getByRole("listitem", { name: /^INGESTION:/i });
+        const pills = within(within(ingestionLi).getByRole("list", { name: "Ingestion Substeps" })).getAllByRole("listitem");
+        expect(pills[4]).toHaveAttribute("data-substep", "parsing");
+        expect(pills[4]).toHaveAttribute("data-status", "failed");
+        expect(pills[4]).toHaveAttribute("data-evidence", "direct_stream");
+        expect(pills[4]).not.toHaveAttribute("data-conflict");
+        for (const downstream of pills.slice(5)) {
+          expect(downstream).toHaveAttribute("data-status", "unknown");
+        }
+        const retrievalLi = screen.getByRole("listitem", { name: /^RETRIEVAL:/i });
+        expect(retrievalLi).toHaveAttribute("data-state", "pending");
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
   });
 });

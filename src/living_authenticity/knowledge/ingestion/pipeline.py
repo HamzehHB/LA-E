@@ -34,7 +34,11 @@ from src.living_authenticity.knowledge.ingestion.extraction.knowledge_unit impor
     KnowledgeUnit,
 )
 from src.living_authenticity.knowledge.ingestion.metadata.extractor import MetadataExtractor
-from src.living_authenticity.knowledge.ingestion.parser.base_parser import BaseParser
+from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
+    BaseParser,
+    ParsingError,
+    ParsingResult,
+)
 from src.living_authenticity.knowledge.ingestion.parser.parsed_note import ParsedNote
 from src.living_authenticity.knowledge.ingestion.readers.base_reader import (
     BaseReader,
@@ -634,6 +638,224 @@ class IngestionPipeline:
         )
         return normalization_result
 
+    def _execute_parsing(
+        self,
+        reading: ReadingResult,
+        text_for_analysis: str,
+        *,
+        observer: Callable | None,
+        is_phased: bool,
+        prov_run_id: str,
+        base_prov_extra: dict[str, Any] | None = None,
+        run_errors: list[dict] | None = None,
+    ) -> ParsingResult:
+        """Execute Stage 2 Parsing with strict exception isolation and output validation.
+
+        Privacy: never interpolates arbitrary ``str(exc)`` from parser exceptions,
+        raises fresh sanitized ``ParsingError`` outside the ``except`` block so
+        neither ``__cause__`` nor ``__context__`` retains the original exception,
+        uses authentic upstream provenance only, and never emits local filesystem
+        paths or raw input text in telemetry.
+        """
+        reader_name = reading.reader_class
+        reader_id = reading.reader_id
+        source_type = reading.source_type
+        prov_extra: dict[str, Any] = dict(base_prov_extra or {})
+        if reading.input_id and "input_id" not in prov_extra:
+            prov_extra["input_id"] = reading.input_id
+        if reading.input_hash and "input_hash" not in prov_extra:
+            prov_extra["input_hash"] = reading.input_hash
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Parsing structural note components",
+                operation="parsing",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_parsing(
+            message: str, *, error_code: str = "parsing_failed"
+        ) -> NoReturn:
+            parse_err = ParsingError(
+                message,
+                error_code=error_code,
+                source_type=source_type,
+                reader_id=reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Parsing failed: {parse_err}",
+                    operation="parsing",
+                    phase="failed",
+                    extra={
+                        "error": str(parse_err),
+                        "error_code": parse_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": reader_id,
+                        "source_type": source_type,
+                        **prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise parse_err
+
+        parser_name = type(self.parser).__name__
+        parse_fn: Any = None
+        attr_exc_type_name: str | None = None
+        try:
+            parse_fn = getattr(self.parser, "parse", None)
+        except Exception as exc:
+            attr_exc_type_name = type(exc).__name__
+
+        if attr_exc_type_name is not None:
+            _fail_parsing(
+                f"Parser '{parser_name}' failed during parsing ({attr_exc_type_name})",
+                error_code="parsing_failed",
+            )
+
+        if not callable(parse_fn):
+            _fail_parsing(
+                f"Configured parser '{parser_name}' does not implement callable parse()",
+                error_code="parsing_failed",
+            )
+
+        # Strict exception boundary around parser invocation:
+        # every parser-originated exception (including forged ParsingError)
+        # is reduced to its class name only and raised OUTSIDE the except block
+        # so neither __cause__ nor __context__ retains the original exception.
+        parsed: Any = None
+        parser_exc_type_name: str | None = None
+        try:
+            parsed = parse_fn(text_for_analysis)
+        except Exception as exc:
+            parser_exc_type_name = type(exc).__name__
+
+        if parser_exc_type_name is not None:
+            _fail_parsing(
+                f"Parser '{parser_name}' failed during parsing ({parser_exc_type_name})",
+                error_code="parsing_failed",
+            )
+
+        if not isinstance(parsed, ParsedNote):
+            _fail_parsing(
+                f"Configured parser '{parser_name}' returned non-ParsedNote output ({type(parsed).__name__})",
+                error_code="parsing_invalid_output",
+            )
+
+        # Validate runtime types and minimal structural contract of every
+        # ParsedNote field used for Parsing telemetry and downstream handoff.
+        # Exact built-in type checks prevent subclass __len__/__bool__/__iter__
+        # hooks from raising or masking invalid structures, and any exception
+        # during attribute lookup or validation is captured cleanly and converted
+        # OUTSIDE the except block so neither __cause__ nor __context__ leaks.
+        invalid_output_reason: str | None = None
+        note_type = ""
+        rel_count = 0
+        tag_count = 0
+        headings_count = 0
+        has_frontmatter = False
+        issues_count = 0
+        try:
+            raw_note_type = parsed.note_type
+            raw_title = parsed.title
+            raw_body = parsed.body
+            raw_relations = parsed.relations
+            raw_tags = parsed.tags
+            raw_headings = parsed.headings
+            raw_frontmatter = parsed.frontmatter
+            raw_issues = parsed.structural_issues
+
+            if type(raw_note_type) is not str:
+                invalid_output_reason = "invalid note_type"
+            elif type(raw_title) is not str:
+                invalid_output_reason = "invalid title"
+            elif type(raw_body) is not str:
+                invalid_output_reason = "invalid body"
+            elif type(raw_relations) not in (list, tuple) or not all(
+                type(item) is str for item in raw_relations
+            ):
+                invalid_output_reason = "invalid relations"
+            elif type(raw_tags) not in (list, tuple) or not all(
+                type(item) is str for item in raw_tags
+            ):
+                invalid_output_reason = "invalid tags"
+            elif type(raw_headings) not in (list, tuple) or not all(
+                type(item) is tuple
+                and len(item) == 2
+                and type(item[0]) is int
+                and item[0] >= 1
+                and type(item[1]) is str
+                for item in raw_headings
+            ):
+                invalid_output_reason = "invalid headings"
+            elif type(raw_frontmatter) is not dict:
+                invalid_output_reason = "invalid frontmatter"
+            elif type(raw_issues) not in (list, tuple) or not all(
+                type(item) is str for item in raw_issues
+            ):
+                invalid_output_reason = "invalid structural_issues"
+            else:
+                note_type = raw_note_type
+                rel_count = len(raw_relations)
+                tag_count = len(raw_tags)
+                headings_count = len(raw_headings)
+                has_frontmatter = bool(raw_frontmatter)
+                issues_count = len(raw_issues)
+        except Exception:
+            invalid_output_reason = "contract validation error"
+
+        if invalid_output_reason is not None:
+            _fail_parsing(
+                f"Configured parser '{parser_name}' returned invalid ParsedNote ({invalid_output_reason})",
+                error_code="parsing_invalid_output",
+            )
+
+        parsing_result = ParsingResult(
+            reading=reading,
+            parsed=parsed,
+            headings_count=headings_count,
+            relations_count=rel_count,
+            tags_count=tag_count,
+            has_frontmatter=has_frontmatter,
+            structural_issues_count=issues_count,
+        )
+        self._emit(
+            observer,
+            "status",
+            f"Parsing completed: note structure identified (type: {note_type}, relations: {rel_count}, tags: {tag_count})",
+            operation="parsing",
+            phase="completed",
+            extra={
+                "note_type": note_type,
+                "relations_count": rel_count,
+                "tags_count": tag_count,
+                "headings_count": headings_count,
+                "has_frontmatter": has_frontmatter,
+                "structural_issues_count": issues_count,
+                "reader": reader_name,
+                "reader_id": reader_id,
+                "source_type": source_type,
+                **prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return parsing_result
+
     def ingest(
         self,
         file_path: str,
@@ -968,47 +1190,19 @@ class IngestionPipeline:
             normalized_text = normalization_result.normalized_text
             text_for_analysis = normalized_text
 
-        # Sub-stage 5: Parsing
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                "Parsing structural note components",
-                operation="parsing",
-                phase="started",
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
+        # Sub-stage 5: Parsing (deterministic structural parsing)
+        if self.parser is None:
             parsed = None
-            if self.parser is not None:
-                parsed = self.parser.parse(text_for_analysis)
-            note_type = getattr(parsed, "note_type", "unparsed") if parsed else "unparsed"
-            rel_count = len(getattr(parsed, "relations", ()) or ()) if parsed else 0
-            tag_count = len(getattr(parsed, "tags", ()) or ()) if parsed else 0
-        except Exception as exc:
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Parsing failed: {exc}",
-                    operation="parsing",
-                    phase="failed",
-                    extra={"error": str(exc)},
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
-        self._emit(
-            obs,
-            "status",
-            f"Parsing completed: note structure identified (type: {note_type}, relations: {rel_count}, tags: {tag_count})",
-            operation="parsing",
-            phase="completed",
-            extra={"note_type": str(note_type), "relations_count": rel_count, "tags_count": tag_count},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
-        )
+        else:
+            parsing_result = self._execute_parsing(
+                reading,
+                text_for_analysis,
+                observer=obs,
+                is_phased=is_phased,
+                prov_run_id=prov_run_id,
+                run_errors=run_errors,
+            )
+            parsed = parsing_result.parsed
 
         # Sub-stage 6: Chunking
         if is_phased:

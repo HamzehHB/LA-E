@@ -327,7 +327,12 @@ export const en = {
   "ingestion.error.normalization_failed": "Normalization failed while processing the cleaned text.",
   "ingestion.error.normalization_content_loss": "Normalization stopped because deterministic conformance to the authorized transformation could not be verified.",
   "ui.ingestion.chunkingCompleted": "Chunking completed: {count} chunks formed",
+  "ui.ingestion.parsingStarted": "Parsing structural note components",
+  "ui.ingestion.parsingFailed": "Parsing failed: {reason}",
   "ui.ingestion.parsingCompleted": "Parsing completed: note structure identified",
+  "ui.ingestion.parsingCompletedDetailed": "Parsing completed: structure identified ({headings} headings, {relations} relations, {tags} tags)",
+  "ingestion.error.parsing_failed": "Parsing failed while analyzing the note structure.",
+  "ingestion.error.parsing_invalid_output": "Parsing stopped because the parser returned an invalid structural result.",
   "ui.ingestion.metadataCompleted": "Metadata extraction completed",
   "ui.ingestion.extractionCompleted": "Extraction completed: {count} knowledge units extracted",
   // Translation action & badges
@@ -842,7 +847,12 @@ export const fa: Record<UiKey, string> = {
   "ingestion.error.normalization_failed": "نرمال‌سازی هنگام پردازش متن پاک‌سازی‌شده دچار خطا شد.",
   "ingestion.error.normalization_content_loss": "نرمال‌سازی متوقف شد زیرا انطباق قطعی با تبدیل مجاز قابل تأیید نبود.",
   "ui.ingestion.chunkingCompleted": "بخش‌بندی تکمیل شد: {count} قطعه ساختاری تشکیل شد",
+  "ui.ingestion.parsingStarted": "در حال تجزیه ساختاری اجزای یادداشت",
+  "ui.ingestion.parsingFailed": "تجزیه ساختاری ناموفق بود: {reason}",
   "ui.ingestion.parsingCompleted": "تجزیه ساختاری تکمیل شد: ساختار یادداشت شناسایی گردید",
+  "ui.ingestion.parsingCompletedDetailed": "تجزیه ساختاری تکمیل شد: ساختار شناسایی گردید ({headings} سرعنوان، {relations} ارتباط، {tags} برچسب)",
+  "ingestion.error.parsing_failed": "تجزیه ساختاری هنگام تحلیل ساختار یادداشت دچار خطا شد.",
+  "ingestion.error.parsing_invalid_output": "تجزیه ساختاری متوقف شد زیرا تجزیه‌گر خروجی ساختاری نامعتبر برگرداند.",
   "ui.ingestion.metadataCompleted": "استخراج فرا‌داده تکمیل شد",
   "ui.ingestion.extractionCompleted": "استخراج تکمیل شد: {count} واحد دانشی استخراج گردید",
   // Translation action & badges
@@ -1117,4 +1127,6 @@ export const ERROR_CODE_TO_KEY: Record<string, UiKey> = {
   cleaning_content_loss: "ingestion.error.cleaning_content_loss",
   normalization_failed: "ingestion.error.normalization_failed",
   normalization_content_loss: "ingestion.error.normalization_content_loss",
+  parsing_failed: "ingestion.error.parsing_failed",
+  parsing_invalid_output: "ingestion.error.parsing_invalid_output",
 };

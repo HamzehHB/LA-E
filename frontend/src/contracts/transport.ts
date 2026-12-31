@@ -453,6 +453,12 @@ export interface RunEvent {
   raw_length?: number;
   cleaned_length?: number;
   normalized_length?: number;
+  note_type?: string;
+  relations_count?: number;
+  tags_count?: number;
+  headings_count?: number;
+  has_frontmatter?: boolean;
+  structural_issues_count?: number;
   resumed_from_run_id?: string;
   input_hash?: string;
   vault_id?: string;
