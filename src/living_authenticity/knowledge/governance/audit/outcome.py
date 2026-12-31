@@ -87,6 +87,7 @@ class AuditRecord:
     requires_human_review: bool = True
     input_hash_source: str = ""
     selected_reader: str = ""
+    metadata_summary: dict = field(default_factory=dict)
     narrative: str = ""
     narrative_language: str = "en"
     resumed_from_run_id: str = ""
@@ -109,6 +110,12 @@ class AuditRecord:
                            tuple(self.retrieval_candidates))
         object.__setattr__(self, "errors", tuple(self.errors))
         object.__setattr__(self, "warnings", tuple(self.warnings))
+        from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+            sanitize_metadata_summary,
+        )
+        object.__setattr__(
+            self, "metadata_summary", sanitize_metadata_summary(self.metadata_summary)
+        )
         stamp = self.timestamp if isinstance(self.timestamp, str) else ""
         object.__setattr__(self, "timestamp", stamp or local_now_iso())
         phase = self.audit_phase if isinstance(self.audit_phase, str) else ""
@@ -281,6 +288,9 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         except Exception:
             narrative_text = ""
 
+    raw_meta_summary = info.get("metadata_summary")
+    safe_meta_summary: dict = raw_meta_summary if isinstance(raw_meta_summary, dict) else {}
+
     return AuditRecord(
         record_id=_text("record_id"),
         run_id=_text("run_id"),
@@ -288,6 +298,7 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         input_hash=_text("input_hash"),
         input_hash_source=_text("input_hash_source"),
         selected_reader=_text("selected_reader"),
+        metadata_summary=safe_meta_summary,
         proposal_hash=request.proposal_hash,
         query_unit_id=request.query_unit_id,
         query_source=request.query_source,

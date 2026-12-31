@@ -4252,8 +4252,8 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
         "cleaning",
         "normalization",
         "parsing",
-        "chunking",
         "metadata_extraction",
+        "chunking",
         "extraction",
       ]);
       expect(RETRIEVAL_SUBSTAGES.map((s) => s.key)).toEqual([
@@ -4289,8 +4289,8 @@ describe("Phase 2 Remediation: Retrieval Substeps & Comprehensive English/Persia
         { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "cleaning", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "normalization", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "parsing", phase: "completed", message: "", timestamp: "" },
-        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "chunking", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "metadata_extraction", phase: "completed", message: "", timestamp: "" },
+        { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "chunking", phase: "completed", message: "", timestamp: "" },
         { kind: "status", run_id: "r-ing", stage: "ingestion", operation: "extraction", phase: "completed", message: "", timestamp: "" },
       ];
       const substeps = deriveStageSubsteps("ingestion", events, "r-ing");
@@ -11067,5 +11067,261 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
         delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
       }
     });
+  });
+
+  describe("Stage 2 metadata extraction SSE-to-UI integration", () => {
+    it("renders metadata_extraction before chunking with pending fields in EN and FA", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-meta-sse-ok",
+        version: "0.1.0",
+      };
+
+      const runId = "run-meta-sse-ok";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-31T11:00:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-31T11:00:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-31T11:00:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "parsing", phase: "completed", note_type: "Observation", relations_count: 1, tags_count: 1, headings_count: 0, message: "parsed", timestamp: "2026-12-31T11:00:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "metadata_extraction", phase: "started", reader: "ChatInputReader", reader_id: "chat_input_reader", source_type: "chat_input", message: "started", timestamp: "2026-12-31T11:00:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "status", run_id: runId, stage: "ingestion", operation: "metadata_extraction", phase: "completed", origin_kind: "External", has_title: true, has_origin: true, has_origin_source: true, invalid_declared_date: true, relations_count: 1, tags_count: 1, related_concepts_count: 0, chunk_count: null, pending_fields: ["related_concepts", "alternative_title", "chunk_count"], message: "done", timestamp: "2026-12-31T11:00:06Z" })}\n\n`,
+        `id: 7\nevent: message\ndata: ${JSON.stringify({ seq: 7, run_seq: 7, kind: "status", run_id: runId, stage: "ingestion", operation: "chunking", phase: "completed", chunk_count: 2, message: "chunked", timestamp: "2026-12-31T11:00:07Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) return { ok: true, body: sseBody } as Response;
+          if (url === "/api/health") return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-meta-sse-ok" }) } as Response;
+          if (url === "/api/state") return { ok: true, json: async () => ({ instance_id: "inst-meta-sse-ok", modes: { app_language: "en", audit_language: "en", staging_language: "en" }, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          if (url === "/api/journals") return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("metadata-extraction-line")).toHaveLength(2);
+        });
+
+        const metaLines = screen.getAllByTestId("metadata-extraction-line");
+        expect(metaLines[0]).toHaveAttribute("data-phase", "started");
+        expect(metaLines[1]).toHaveAttribute("data-phase", "completed");
+        expect(metaLines[1]).toHaveAttribute("data-origin-kind", "External");
+        expect(metaLines[1]).toHaveAttribute("data-invalid-declared-date", "true");
+        expect(metaLines[1]).toHaveAttribute("data-pending-fields", "related_concepts,alternative_title,chunk_count");
+        expect(metaLines[1].textContent).toContain("Pending:");
+        expect(metaLines[1].textContent).toContain("Declared date invalid");
+
+        const ingestionLi = screen.getByRole("listitem", { name: /^INGESTION:/i });
+        const pills = within(within(ingestionLi).getByRole("list", { name: "Ingestion Substeps" })).getAllByRole("listitem");
+        expect(pills[5]).toHaveAttribute("data-substep", "metadata_extraction");
+        expect(pills[5]).toHaveAttribute("data-status", "completed");
+        expect(pills[6]).toHaveAttribute("data-substep", "chunking");
+        expect(pills[6]).toHaveAttribute("data-status", "completed");
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+
+    it("suppresses raw event.message on metadata_extraction failure and renders localized reason", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-meta-sse-fail",
+        version: "0.1.0",
+      };
+
+      const runId = "run-meta-sse-fail";
+      const rawMarker = "meta-sse-ui-raw-marker-never-render";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-31T11:05:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-31T11:05:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-31T11:05:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "metadata_extraction", phase: "started", message: "Extracting note metadata", timestamp: "2026-12-31T11:05:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "metadata_extraction", phase: "failed", error_code: "missing_input_provenance", message: rawMarker, timestamp: "2026-12-31T11:05:05Z" })}\n\n`,
+        `id: 6\nevent: message\ndata: ${JSON.stringify({ seq: 6, run_seq: 6, kind: "run_rejected", run_id: runId, stage: "paused", failed_stage: "ingestion", terminal_outcome: "validation_failed", error_code: "missing_input_provenance", recovery_options: ["retry", "stop"], message: "paused", timestamp: "2026-12-31T11:05:06Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => {
+            if (closed || frames.length === 0) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: frames.shift()! };
+          },
+          cancel: async () => {
+            closed = true;
+          },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) return { ok: true, body: sseBody } as Response;
+          if (url === "/api/health") return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-meta-sse-fail" }) } as Response;
+          if (url === "/api/state") return { ok: true, json: async () => ({ instance_id: "inst-meta-sse-fail", modes: { app_language: "fa", audit_language: "fa", staging_language: "fa" }, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          if (url === "/api/journals") return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("metadata-extraction-line")).toHaveLength(2);
+        });
+
+        const metaLines = screen.getAllByTestId("metadata-extraction-line");
+        expect(metaLines[1]).toHaveAttribute("data-phase", "failed");
+        expect(metaLines[1]).toHaveAttribute("dir", "rtl");
+        expect(metaLines[1].textContent).toContain("ردپای ورودی الزامی");
+        expect(metaLines[1].textContent).not.toContain(rawMarker);
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+
+    it.each([
+      {
+        appLang: "en" as const,
+        stagingLang: "fa" as const,
+        expectedUiTitle: "Metadata Preview",
+        expectedDir: "rtl",
+        block: "منشأ:\nخارجی: private-ui-source\n\nپرسش‌های باز:\nprivate-ui-question?",
+        forbiddenLabel: "Origin:",
+      },
+      {
+        appLang: "fa" as const,
+        stagingLang: "en" as const,
+        expectedUiTitle: "پیش‌نمایش فراداده",
+        expectedDir: "ltr",
+        block: "Origin:\nExternal: private-ui-source",
+        forbiddenLabel: "پرسش‌های باز:",
+      },
+    ])(
+      "renders backend metadata preview verbatim following staging_language ($stagingLang) while UI follows app_language ($appLang)",
+      async ({ appLang, stagingLang, expectedUiTitle, expectedDir, block, forbiddenLabel }) => {
+        (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+          token: "test-token",
+          instanceId: `inst-preview-${appLang}-${stagingLang}`,
+          version: "0.1.0",
+        };
+        const runId = `run-preview-${appLang}-${stagingLang}`;
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: string) => {
+            if (String(url).startsWith("/api/events")) {
+              return {
+                ok: true,
+                body: {
+                  getReader: () => ({
+                    read: async () => ({ done: true as const, value: undefined }),
+                    cancel: async () => {},
+                  }),
+                } as unknown as ReadableStream<Uint8Array>,
+              } as Response;
+            }
+            if (url === "/api/health") {
+              return {
+                ok: true,
+                json: async () => ({
+                  app: "living-authenticity",
+                  version: "0.1.0",
+                  instance_id: `inst-preview-${appLang}-${stagingLang}`,
+                }),
+              } as Response;
+            }
+            if (url === "/api/state") {
+              return {
+                ok: true,
+                json: async () => ({
+                  instance_id: `inst-preview-${appLang}-${stagingLang}`,
+                  modes: {
+                    source_mode: "examples",
+                    retrieval_mode: "lexical",
+                    app_language: appLang,
+                    staging_language: stagingLang,
+                    audit_language: appLang,
+                  },
+                  folders: {},
+                  llm: {},
+                  active_run_id: runId,
+                  paused_run: null,
+                  metadata_preview: {
+                    run_id: runId,
+                    staging_language: stagingLang,
+                    rendered_block: block,
+                  },
+                }),
+              } as Response;
+            }
+            if (url === "/api/journals") {
+              return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+            }
+            return { ok: true, json: async () => ({}) } as Response;
+          }),
+        );
+
+        try {
+          render(
+            <StoreProvider>
+              <CurrentAudit />
+              <ProcessingResult />
+            </StoreProvider>,
+          );
+
+          await vi.waitFor(() => {
+            expect(screen.getByTestId("metadata-block-preview")).toBeInTheDocument();
+          });
+
+          expect(screen.getByTestId("metadata-block-preview-title").textContent).toBe(
+            expectedUiTitle,
+          );
+          const pre = screen.getByTestId("metadata-block-preview-content");
+          expect(pre).toHaveAttribute("dir", expectedDir);
+          expect(pre).toHaveAttribute("lang", stagingLang);
+          expect(pre.textContent).toBe(block);
+          expect(pre.textContent).not.toContain(forbiddenLabel);
+          // CurrentAudit stays absent (no private preview text leaked to audit/SSE)
+          expect(screen.queryByRole("region", { name: /Current Audit/i })).not.toBeInTheDocument();
+        } finally {
+          vi.unstubAllGlobals();
+          delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+        }
+      },
+    );
   });
 });

@@ -818,4 +818,46 @@ describe("SSE CRLF chunk-boundary parsing", () => {
     expect(splitter.push(completePlusIncomplete[1])).toEqual([]);
     expect(splitter.hasPendingData()).toBe(true);
   });
+
+  it("parseSseFrame preserves metadata_extraction privacy-safe summary fields", () => {
+    const payload = {
+      seq: 20,
+      run_seq: 6,
+      kind: "status",
+      run_id: "r-meta",
+      stage: "ingestion",
+      operation: "metadata_extraction",
+      phase: "completed",
+      origin_kind: "External",
+      has_title: true,
+      has_origin: true,
+      has_origin_source: true,
+      has_registration_date: true,
+      invalid_declared_date: true,
+      relations_count: 2,
+      tags_count: 1,
+      related_concepts_count: 3,
+      has_alternative_title: false,
+      chunk_count: null,
+      pending_fields: ["alternative_title", "chunk_count"],
+      message: "ok",
+      timestamp: "2026-12-31T00:00:00Z",
+    };
+    const parsed = parseSseFrame(`id: 20\nevent: message\ndata: ${JSON.stringify(payload)}`);
+    expect(parsed.type).toBe("event");
+    if (parsed.type === "event") {
+      expect(parsed.event).toMatchObject({
+        operation: "metadata_extraction",
+        phase: "completed",
+        origin_kind: "External",
+        has_title: true,
+        invalid_declared_date: true,
+        relations_count: 2,
+        tags_count: 1,
+        related_concepts_count: 3,
+        chunk_count: null,
+        pending_fields: ["alternative_title", "chunk_count"],
+      });
+    }
+  });
 });

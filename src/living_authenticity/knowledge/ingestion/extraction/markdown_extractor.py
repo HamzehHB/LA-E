@@ -4,8 +4,15 @@ from .base_extractor import KnowledgeUnitExtractor, make_unit_id
 from .knowledge_unit import KnowledgeUnit
 
 _METADATA_LABELS = {
-    "relations", "ارتباطات", "tags", "تگ", "برچسب", "origin",
-    "questions", "سؤال های باز", "سوال های باز", "status", "وضعیت",
+    "relation", "relations", "ارتباط", "ارتباطات", "ارتباط ها",
+    "tag", "tags", "تگ", "تگ ها", "برچسب", "برچسب ها",
+    "origin", "منشأ", "منشا",
+    "registration date", "تاریخ ثبت",
+    "also related to", "همچنین مرتبط با", "مرتبط با", "مرتبط با مفاهیم",
+    "alternative title", "possible alternative title",
+    "عنوان جایگزین", "عنوان جایگزین احتمالی",
+    "questions", "open questions", "پرسش های باز",
+    "سؤال های باز", "سوال های باز", "status", "وضعیت",
     "conflict", "تعارض", "تعارض با مدل فعلی",
 }
 _MIN_WORDS = 3
@@ -87,7 +94,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
                 source, original_text, cleaned_text, normalized_text, parser,
                 input_id=input_id, input_hash=input_hash,
             )
-            if units:
+            if units is not None:
                 return units
         return self._from_blocks(
             source, original_text, cleaned_text, normalized_text,
@@ -121,7 +128,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
             ):
                 units.append(u)
                 pos += 1
-        return units or None
+        return units
 
     def _split(self, source, orig, norm_sec, body, label, pos,
                input_id="", input_hash=""):

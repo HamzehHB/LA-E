@@ -67,12 +67,13 @@ class TestPipelineSubstages:
             "cleaning",
             "normalization",
             "parsing",
-            "chunking",
             "metadata_extraction",
+            "chunking",
             "extraction",
         ]
         assert operations == expected_sequence
-        assert operations.index("parsing") < operations.index("chunking")
+        assert operations.index("parsing") < operations.index("metadata_extraction")
+        assert operations.index("metadata_extraction") < operations.index("chunking")
 
         # Verify real counts, no fake monologues
         reading_ev = next(e for e in events if e.get("operation") == "reading")
@@ -116,11 +117,12 @@ class TestPipelineSubstages:
             "cleaning",
             "normalization",
             "parsing",
-            "chunking",
             "metadata_extraction",
+            "chunking",
             "extraction",
         ]
-        assert operations.index("parsing") < operations.index("chunking")
+        assert operations.index("parsing") < operations.index("metadata_extraction")
+        assert operations.index("metadata_extraction") < operations.index("chunking")
 
     def test_unsupported_kind_fails_at_reader_selection_without_bypassing(self):
         events = []
@@ -548,13 +550,28 @@ class TestPipelineSubstages:
         assert getattr(exc_nc.value, "error_code", "") in ("reader_selection_failed", "reader_execution_failed")
 
     def test_ingest_text_interactive_records_stable_reader_id_in_metadata(self):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
         events = []
         pipe = _pipeline(stage_observer=events.append)
+        prov = InputProvenance(
+            input_id="inp-v1",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=40,
+            char_length=40,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-v1",
+            input_type="text",
+        )
         raw = "\ufeffObservation:\nLine with spaces   \r\n\r\n\r\n[[Link]]\r\n"
         result = pipe.ingest_text(
             raw,
             source="chat_input:inp-v1",
             kind="chat_input",
+            input_provenance=prov,
             phased=True,
             interactive_only=True,
         )
@@ -662,11 +679,24 @@ class TestPipelineSubstages:
         assert rr_bom.input_hash == "a" * 64
 
         # Interactive text without BOM
+        prov_plain = InputProvenance(
+            input_id="inp-read-02",
+            input_hash="b" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=40,
+            char_length=40,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-read-02",
+            input_type="text",
+        )
         raw_plain = "Observation:\nPlain text without BOM.\n"
         pipe.ingest_text(
             raw_plain,
             source="chat_input:inp-read-02",
             kind="chat_input",
+            input_provenance=prov_plain,
             phased=True,
             interactive_only=True,
         )
@@ -713,11 +743,26 @@ class TestPipelineSubstages:
             assert not any(e.get("operation") == "cleaning" for e in events)
 
         # Valid interactive input with surrounding whitespace is NOT stripped during Reading
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        prov_spaced = InputProvenance(
+            input_id="inp-spaced",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=45,
+            char_length=45,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-spaced",
+            input_type="text",
+        )
         spaced = "  Observation:\nValid content kept verbatim.  "
         res = _pipeline().ingest_text(
             spaced,
             source="chat_input:inp-spaced",
             kind="chat_input",
+            input_provenance=prov_spaced,
             phased=True,
             interactive_only=True,
         )
@@ -1170,6 +1215,8 @@ class TestNormalizationSubstage:
         assert marker not in str(norm_done)
 
     def test_normalizer_none_preserves_pass_through_and_emits_no_normalization_events(self):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
         events = []
         pipe = _pipeline(stage_observer=events.append)
         pipe.normalizer = None
@@ -1183,11 +1230,24 @@ class TestNormalizationSubstage:
             return orig_parse(text)
 
         pipe.parser.parse = _spy_parse  # type: ignore[method-assign]
+        prov = InputProvenance(
+            input_id="inp-norm-none",
+            input_hash="c" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=30,
+            char_length=30,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-norm-none",
+            input_type="text",
+        )
 
         result = pipe.ingest_text(
             "Observation:\nAlpha   Beta.\n",
             source="chat_input:inp-norm-none",
             kind="chat_input",
+            input_provenance=prov,
             phased=True,
             interactive_only=True,
         )
@@ -1505,7 +1565,7 @@ class TestParsingSubstage:
         assert pr.reading.input_hash == "e" * 64
 
         ops = [(e.get("operation"), e.get("phase")) for e in events if e.get("stage") == "ingestion"]
-        assert ops[:12] == [
+        assert ops[:14] == [
             ("reader_selection", "started"),
             ("reader_selection", "completed"),
             ("reading", "started"),
@@ -1516,6 +1576,8 @@ class TestParsingSubstage:
             ("normalization", "completed"),
             ("parsing", "started"),
             ("parsing", "completed"),
+            ("metadata_extraction", "started"),
+            ("metadata_extraction", "completed"),
             ("chunking", "started"),
             ("chunking", "completed"),
         ]
@@ -1540,14 +1602,29 @@ class TestParsingSubstage:
         assert marker not in str(parse_done)
 
     def test_parser_none_preserves_pass_through_and_emits_no_parsing_events(self):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
         events = []
         pipe = _pipeline(stage_observer=events.append)
         pipe.parser = None
+        prov = InputProvenance(
+            input_id="inp-parse-none",
+            input_hash="d" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=35,
+            char_length=35,
+            timestamp="2026-12-30T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-parse-none",
+            input_type="text",
+        )
 
         result = pipe.ingest_text(
             "Observation:\nAlpha Beta paragraph.\n",
             source="chat_input:inp-parse-none",
             kind="chat_input",
+            input_provenance=prov,
             phased=True,
             interactive_only=True,
         )
@@ -1813,3 +1890,290 @@ class TestParsingSubstage:
                 assert marker not in str(ev)
             for obs_err in pipe.observer_errors:
                 assert marker not in str(obs_err)
+
+    def test_metadata_extraction_precedes_chunking_and_single_object_travels_to_units(self):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        prov = InputProvenance(
+            input_id="inp-meta-order-1",
+            input_hash="a" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=120,
+            char_length=120,
+            timestamp="2026-12-31T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-meta-order-1",
+            input_type="text",
+        )
+        text = (
+            "Observation:\n"
+            "First distinct unit regarding metadata ordering and traceability.\n\n"
+            "Observation:\n"
+            "Second distinct unit verifying shared NoteMetadata reference.\n\n"
+            "Origin:\nPersonal\n"
+        )
+        res = pipe.ingest_text(
+            text,
+            source="chat_input:inp-meta-order-1",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+            registration_date="2026-12-31",
+        )
+
+        # Event ordering: metadata_extraction completes BEFORE chunking starts
+        op_phases = [
+            (e.get("operation"), e.get("phase"))
+            for e in events
+            if e.get("stage") == "ingestion"
+        ]
+        meta_done_idx = op_phases.index(("metadata_extraction", "completed"))
+        chunk_start_idx = op_phases.index(("chunking", "started"))
+        assert meta_done_idx < chunk_start_idx
+
+        # chunk_count is None when metadata_extraction completes, then filled by chunking
+        meta_done_ev = next(
+            e for e in events
+            if e.get("operation") == "metadata_extraction" and e.get("phase") == "completed"
+        )
+        assert meta_done_ev["chunk_count"] is None
+        assert "chunk_count" in meta_done_ev["pending_fields"]
+        assert res.note_metadata is not None
+        assert res.note_metadata.chunk_count == len(res.chunks)
+        assert res.metadata["chunk_count"] == len(res.chunks)
+        assert res.metadata["metadata_summary"]["chunk_count"] == len(res.chunks)
+        assert "chunk_count" not in res.metadata["metadata_summary"]["pending_fields"]
+
+        # One frozen NoteMetadata object travels unchanged to every KnowledgeUnit
+        assert len(res.knowledge_units) == 2
+        for unit in res.knowledge_units:
+            assert unit.note_metadata is res.note_metadata
+            assert unit.note_metadata.input_id == "inp-meta-order-1"
+
+        # Date injection affects no ID or hash
+        res_other_date = pipe.ingest_text(
+            text,
+            source="chat_input:inp-meta-order-1",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+            registration_date="2025-01-01",
+        )
+        assert res_other_date.note_metadata is not None
+        assert res_other_date.note_metadata.registration_date == "2025-01-01"
+        assert res_other_date.metadata["input_id"] == res.metadata["input_id"]
+        assert res_other_date.metadata["input_hash"] == res.metadata["input_hash"]
+        assert [u.id for u in res_other_date.knowledge_units] == [u.id for u in res.knowledge_units]
+
+    def test_metadata_fail_closed_missing_provenance_and_exception_privacy(self):
+        import traceback
+        from typing import Any, cast
+
+        from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+            MetadataExtractionError,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        # 1. interactive_only=True without input_provenance stops with missing_input_provenance
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        with pytest.raises(MetadataExtractionError) as exc_info:
+            pipe.ingest_text(
+                "Observation:\nMissing provenance must fail closed in interactive mode.",
+                kind="chat_input",
+                phased=True,
+                interactive_only=True,
+            )
+        assert exc_info.value.error_code == "missing_input_provenance"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert not any(e.get("operation") == "chunking" for e in events)
+        assert not any(
+            e.get("operation") == "metadata_extraction" and e.get("phase") == "completed"
+            for e in events
+        )
+
+        # 2. Custom throwing extractor never leaks raw exception text or chains context
+        marker = "meta-secret-exception-marker"
+        prov = InputProvenance(
+            input_id="inp-meta-err-1",
+            input_hash="b" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=40,
+            char_length=40,
+            timestamp="2026-12-31T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-meta-err-1",
+            input_type="text",
+        )
+
+        class ThrowingMetaExtractor:
+            def extract(self, *args, **kwargs):
+                raise RuntimeError(f"leaked {marker}")
+
+        events2 = []
+        pipe2 = _pipeline(stage_observer=events2.append)
+        pipe2.metadata_extractor = cast(Any, ThrowingMetaExtractor())
+        with pytest.raises(MetadataExtractionError) as exc_info2:
+            pipe2.ingest_text(
+                f"Observation:\n{marker} body text.",
+                kind="chat_input",
+                input_provenance=prov,
+                phased=True,
+                interactive_only=True,
+            )
+        err2 = exc_info2.value
+        assert err2.error_code == "metadata_extraction_failed"
+        assert err2.__cause__ is None
+        assert err2.__context__ is None
+        assert marker not in str(err2)
+        tb_text = "".join(traceback.format_exception(type(err2), err2, err2.__traceback__))
+        assert marker not in tb_text
+        for ev in events2:
+            assert marker not in str(ev)
+
+        # 3. Throwing attribute lookup on extractor fails closed & sanitized
+        class ThrowingAttrMetaExtractor:
+            @property
+            def extract(self):
+                raise RuntimeError(f"attr leak {marker}")
+
+        pipe3 = _pipeline(stage_observer=[].append)
+        pipe3.metadata_extractor = cast(Any, ThrowingAttrMetaExtractor())
+        with pytest.raises(MetadataExtractionError) as exc_info3:
+            pipe3.ingest_text(
+                f"Observation:\n{marker} body text.",
+                kind="chat_input",
+                input_provenance=prov,
+                phased=True,
+                interactive_only=True,
+            )
+        assert exc_info3.value.error_code == "metadata_extraction_failed"
+        assert exc_info3.value.__cause__ is None
+        assert exc_info3.value.__context__ is None
+        assert marker not in str(exc_info3.value)
+
+        # 4. Non-dict return value fails closed with metadata_invalid_output
+        class InvalidOutputMetaExtractor:
+            def extract(self, *args, **kwargs):
+                return f"bad-output-{marker}"
+
+        pipe4 = _pipeline(stage_observer=[].append)
+        pipe4.metadata_extractor = cast(Any, InvalidOutputMetaExtractor())
+        with pytest.raises(MetadataExtractionError) as exc_info4:
+            pipe4.ingest_text(
+                f"Observation:\n{marker} body text.",
+                kind="chat_input",
+                input_provenance=prov,
+                phased=True,
+                interactive_only=True,
+            )
+        assert exc_info4.value.error_code == "metadata_invalid_output"
+        assert marker not in str(exc_info4.value)
+
+    def test_open_questions_create_no_knowledge_unit_and_count_only_in_summary(self):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        pipe = _pipeline()
+        prov = InputProvenance(
+            input_id="inp-open-q-1",
+            input_hash="c" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=100,
+            char_length=100,
+            timestamp="2026-12-31T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-open-q-1",
+            input_type="text",
+        )
+        question_marker = "private-question-never-a-unit"
+        text = (
+            "Observation:\n"
+            "Sustained noise degrades short-term conceptual synthesis.\n\n"
+            "پرسش‌های باز:\n"
+            f"- {question_marker}?\n"
+        )
+        res = pipe.ingest_text(
+            text,
+            source="chat_input:inp-open-q-1",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+        assert res.note_metadata is not None
+        assert res.note_metadata.open_questions == (f"{question_marker}?",)
+        assert res.metadata["metadata_summary"]["has_open_questions"] is True
+        assert res.metadata["metadata_summary"]["open_questions_count"] == 1
+        assert question_marker not in str(res.metadata["metadata_summary"])
+        assert len(res.knowledge_units) == 1
+        assert question_marker not in res.knowledge_units[0].original_text
+        assert question_marker not in res.knowledge_units[0].meaning
+
+        # Questions-only input creates ZERO KnowledgeUnits (never falls back to blocks)
+        only_q_text = f"Open questions:\n{question_marker}?\n"
+        res_only_q = pipe.ingest_text(
+            only_q_text,
+            source="chat_input:inp-open-q-2",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+        assert res_only_q.knowledge_units == []
+        assert res_only_q.note_metadata is not None
+        assert res_only_q.note_metadata.open_questions == (f"{question_marker}?",)
+
+    @pytest.mark.parametrize(
+        "label,value,forbidden_marker",
+        [
+            ("Tags", "#awareness", "#awareness"),
+            ("تگ‌ها", "#آگاهی", "#آگاهی"),
+            ("Origin", "External: sample-source-marker", "sample-source-marker"),
+            ("منشأ", "خارجی: منبع-آزمایشی", "منبع-آزمایشی"),
+            ("Open questions", "Does this claim hold under noise?", "Does this claim hold under noise?"),
+            ("پرسش‌های باز", "آیا این ادعا در شرایط فشار برقرار است؟", "آیا این ادعا در شرایط فشار برقرار است؟"),
+        ],
+    )
+    def test_unlabeled_free_text_before_metadata_produces_knowledge_units(
+        self, label, value, forbidden_marker
+    ):
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        pipe = _pipeline()
+        prov = InputProvenance(
+            input_id="inp-unlabeled-meta-1",
+            input_hash="d" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=120,
+            char_length=120,
+            timestamp="2026-12-31T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-unlabeled-meta-1",
+            input_type="text",
+        )
+        free_text = "Unlabeled empirical observation regarding sustained attention drift."
+        text = f"{free_text}\n\n{label}:\n{value}\n"
+        res = pipe.ingest_text(
+            text,
+            source="chat_input:inp-unlabeled-meta-1",
+            kind="chat_input",
+            input_provenance=prov,
+            phased=True,
+            interactive_only=True,
+        )
+        assert len(res.knowledge_units) >= 1
+        assert any(free_text in u.meaning for u in res.knowledge_units)
+        for u in res.knowledge_units:
+            assert forbidden_marker not in u.meaning
+            assert forbidden_marker not in u.original_text
+
+

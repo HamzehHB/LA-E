@@ -57,8 +57,8 @@ def test_live_run_emits_granular_ingestion_events(tmp_path):
         "cleaning",
         "normalization",
         "parsing",
-        "chunking",
         "metadata_extraction",
+        "chunking",
         "extraction",
     ]
     distinct_ops = list(dict.fromkeys(operations))
@@ -71,7 +71,8 @@ def test_live_run_emits_granular_ingestion_events(tmp_path):
         assert op_events[0]["phase"] == "started"
         assert op_events[1]["phase"] == "completed"
 
-    assert operations.index("parsing") < operations.index("chunking")
+    assert operations.index("parsing") < operations.index("metadata_extraction")
+    assert operations.index("metadata_extraction") < operations.index("chunking")
 
     # Verify that all events have run_id stamped
     for ev in ingestion_events:
@@ -1166,3 +1167,205 @@ def test_live_parsing_completed_emits_structure_counts_and_provenance(tmp_path):
     assert parse_done["input_id"].startswith("inp-")
     assert len(parse_done["input_hash"]) == 64
     assert marker not in json.dumps(parse_done, ensure_ascii=False)
+
+
+def test_live_metadata_extraction_privacy_and_ordering(tmp_path):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+
+    secret_title = "meta-live-secret-title"
+    secret_alt = "meta-live-secret-alt-title"
+    secret_origin = "meta-live-secret-external-source"
+    text = (
+        "Observation:\n"
+        f"{secret_title}\n"
+        "Body discussing deterministic metadata extraction and strict privacy guarantees.\n\n"
+        "ارتباط‌ها:\n"
+        "[[LinkedNote]]\n\n"
+        "Origin:\n"
+        f"External: {secret_origin}\n\n"
+        "عنوان جایگزین احتمالی:\n"
+        f"{secret_alt}\n"
+    )
+    run_id = "run-meta-live-privacy"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    meta_done = next(
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "metadata_extraction"
+        and e.get("phase") == "completed"
+    )
+    chunk_started = next(
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "chunking"
+        and e.get("phase") == "started"
+    )
+    assert events.index(meta_done) < events.index(chunk_started)
+    assert meta_done["origin_kind"] == "External"
+    assert meta_done["has_title"] is True
+    assert meta_done["has_alternative_title"] is True
+    assert meta_done["has_origin_source"] is True
+    assert meta_done["chunk_count"] is None
+    assert "chunk_count" in meta_done["pending_fields"]
+    ev_json = json.dumps(meta_done, ensure_ascii=False)
+    for forbidden in (secret_title, secret_alt, secret_origin, "LinkedNote"):
+        assert forbidden not in ev_json
+
+
+@pytest.mark.parametrize(
+    "error_code,expected_partition,expected_outcome",
+    [
+        ("missing_input_provenance", "failed", "validation_failed"),
+        ("metadata_extraction_failed", "errors", "infrastructure_error"),
+        ("metadata_invalid_output", "errors", "infrastructure_error"),
+    ],
+)
+def test_live_metadata_extraction_error_routing(
+    tmp_path, error_code, expected_partition, expected_outcome
+):
+    from typing import Any, cast
+
+    from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+        MetadataExtractionError,
+    )
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    class _MissingProvExtractor:
+        def extract(self, *args, **kwargs):
+            raise MetadataExtractionError(
+                "missing provenance",
+                error_code="missing_input_provenance",
+            )
+
+    class _FailingExtractor:
+        def extract(self, *args, **kwargs):
+            raise RuntimeError("secret-extractor-leak")
+
+    class _InvalidExtractor:
+        def extract(self, *args, **kwargs):
+            return "not-a-dict"
+
+    extractor_map: dict[str, Any] = {
+        "missing_input_provenance": _MissingProvExtractor(),
+        "metadata_extraction_failed": _FailingExtractor(),
+        "metadata_invalid_output": _InvalidExtractor(),
+    }
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+        pipe.ingestion.metadata_extractor = cast(Any, extractor_map[error_code])
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    run_id = f"run-meta-route-{error_code}"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text="Observation:\nTesting adapter error routing for metadata extraction failures.",
+        mode_value="examples",
+    )
+
+    audit_file = audit_root / expected_partition / "audit.jsonl"
+    assert audit_file.exists()
+    records = [
+        json.loads(line)
+        for line in audit_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rec = next(r for r in records if r.get("run_id") == run_id)
+    assert rec["terminal_outcome"] == expected_outcome
+    assert rec["validation_result"] == error_code
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:metadata_extraction" in rec["provenance"]
+    assert "secret-extractor-leak" not in json.dumps(rec, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "app_lang,staging_lang,expected_label,forbidden_label",
+    [
+        ("en", "fa", "منشأ:", "Origin:"),
+        ("fa", "en", "Origin:", "منشأ:"),
+    ],
+)
+def test_live_metadata_preview_follows_staging_language_and_stays_private(
+    tmp_path, app_lang, staging_lang, expected_label, forbidden_label
+):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    launcher.update_config({"app_language": app_lang, "staging_language": staging_lang})
+
+    secret_source = "private-preview-source-xyz"
+    secret_question = "private-preview-question-xyz?"
+    text = (
+        "Observation:\n"
+        "Deterministic preview language separation under mismatched app and staging languages.\n\n"
+        "Origin:\n"
+        f"External: {secret_source}\n\n"
+        "Open questions:\n"
+        f"{secret_question}\n"
+    )
+    run_id = f"run-preview-{app_lang}-{staging_lang}"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text=text,
+        mode_value="examples",
+        staging_language=staging_lang,
+    )
+
+    state = launcher.state()
+    preview = state["metadata_preview"]
+    assert preview is not None
+    assert preview["run_id"] == run_id
+    assert preview["staging_language"] == staging_lang
+    block = preview["rendered_block"]
+    assert expected_label in block
+    assert forbidden_label not in block
+    assert secret_source in block
+    assert secret_question in block
+
+    # Strictly excluded from SSE events, audit files, and staging writes
+    for ev in launcher.events.since(0):
+        ev_json = json.dumps(ev, ensure_ascii=False)
+        assert secret_source not in ev_json
+        assert secret_question not in ev_json
+        assert "rendered_block" not in ev_json
+    for audit_file in audit_root.rglob("audit.jsonl"):
+        content = audit_file.read_text(encoding="utf-8")
+        assert secret_source not in content
+        assert secret_question not in content
+    assert list(staging_root.rglob("*.md")) == []
+

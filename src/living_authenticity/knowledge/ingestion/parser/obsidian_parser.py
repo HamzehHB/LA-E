@@ -115,22 +115,51 @@ _BODY_LABELS = {
 }
 
 _RELATION_LABELS = {
+    "relation",
     "relations",
+    "ارتباط",
     "ارتباطات",
+    "ارتباط ها",
 }
 
 _TAG_LABELS = {
+    "tag",
     "tags",
     "تگ",
+    "تگ ها",
     "برچسب",
+    "برچسب ها",
 }
 
 _ORIGIN_LABELS = {
     "origin",
+    "منشأ",
+    "منشا",
+}
+
+_REGISTRATION_DATE_LABELS = {
+    "registration date",
+    "تاریخ ثبت",
+}
+
+_RELATED_CONCEPT_LABELS = {
+    "also related to",
+    "همچنین مرتبط با",
+    "مرتبط با",
+    "مرتبط با مفاهیم",
+}
+
+_ALTERNATIVE_TITLE_LABELS = {
+    "alternative title",
+    "possible alternative title",
+    "عنوان جایگزین",
+    "عنوان جایگزین احتمالی",
 }
 
 _QUESTION_LABELS = {
     "questions",
+    "open questions",
+    "پرسش های باز",
     "سؤال های باز",
     "سوال های باز",
 }
@@ -157,6 +186,9 @@ _KNOWN_LABELS = (
     | _RELATION_LABELS
     | _TAG_LABELS
     | _ORIGIN_LABELS
+    | _REGISTRATION_DATE_LABELS
+    | _RELATED_CONCEPT_LABELS
+    | _ALTERNATIVE_TITLE_LABELS
     | _QUESTION_LABELS
     | _STATUS_LABELS
     | _CONFLICT_LABELS
@@ -212,11 +244,14 @@ class ObsidianParser(BaseParser):
         additional_parts: list[str] = []
         relations: list[str] = []
         tags: list[str] = []
+        related_concepts: list[str] = []
         open_questions: list[str] = []
         conflicts: list[str] = []
         origin = ""
         status = ""
         note_type = ""
+        alternative_title = ""
+        registration_date = ""
 
         unlabeled_prefix = sections[0][1] if sections and sections[0][0] == "" else ""
 
@@ -237,8 +272,30 @@ class ObsidianParser(BaseParser):
                 tags.extend(self._extract_tags(content))
             elif key in _ORIGIN_LABELS:
                 origin = content.strip()
+            elif key in _REGISTRATION_DATE_LABELS:
+                date_lines = _non_empty_lines(content)
+                if date_lines and not registration_date:
+                    registration_date = date_lines[0]
+            elif key in _RELATED_CONCEPT_LABELS:
+                masked_content = _mask_fenced_code_blocks(content)
+                # [[...]] is always a note link (relation), never a plain-text concept.
+                found_links = self._extract_wikilinks(content)
+                if found_links:
+                    relations.extend(found_links)
+                plain_content = WIKILINK_PATTERN.sub("", masked_content)
+                for line in plain_content.splitlines():
+                    item = line.strip().lstrip("-*• \t").strip()
+                    if item:
+                        related_concepts.append(item)
+            elif key in _ALTERNATIVE_TITLE_LABELS:
+                alt_lines = _non_empty_lines(content)
+                if alt_lines and not alternative_title:
+                    alternative_title = alt_lines[0]
             elif key in _QUESTION_LABELS:
-                open_questions.extend(_non_empty_lines(content))
+                for line in _non_empty_lines(content):
+                    q_item = line.lstrip("-*• \t").strip()
+                    if q_item:
+                        open_questions.append(q_item)
             elif key in _STATUS_LABELS:
                 status = content.strip()
             elif key in _CONFLICT_LABELS:
@@ -275,6 +332,9 @@ class ObsidianParser(BaseParser):
             frontmatter=frontmatter,
             headings=headings,
             structural_issues=self._unique(issues),
+            related_concepts=self._unique(related_concepts),
+            alternative_title=alternative_title,
+            registration_date=registration_date,
         )
 
     def _extract_leading_frontmatter(

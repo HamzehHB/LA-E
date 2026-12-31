@@ -107,8 +107,8 @@ export const INGESTION_SUBSTAGES = [
   { key: "cleaning", label: "Cleaning" },
   { key: "normalization", label: "Normalization" },
   { key: "parsing", label: "Parsing" },
-  { key: "chunking", label: "Chunking" },
   { key: "metadata_extraction", label: "Metadata Extraction" },
+  { key: "chunking", label: "Chunking" },
   { key: "extraction", label: "Extraction" },
 ] as const;
 

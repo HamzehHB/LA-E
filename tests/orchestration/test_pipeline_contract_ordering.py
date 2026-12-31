@@ -71,17 +71,17 @@ def test_ingestion_exact_substage_ordering():
         "cleaning",
         "normalization",
         "parsing",
-        "chunking",
         "metadata_extraction",
+        "chunking",
         "extraction",
     ]
     assert ops == expected
     # Explicit contract assertions
     assert ops.index("cleaning") < ops.index("normalization")
     assert ops.index("normalization") < ops.index("parsing")
-    assert ops.index("parsing") < ops.index("chunking")
-    assert ops.index("chunking") < ops.index("metadata_extraction")
-    assert ops.index("metadata_extraction") < ops.index("extraction")
+    assert ops.index("parsing") < ops.index("metadata_extraction")
+    assert ops.index("metadata_extraction") < ops.index("chunking")
+    assert ops.index("chunking") < ops.index("extraction")
 
 
 def test_chunking_operates_on_processed_and_parsed_content():

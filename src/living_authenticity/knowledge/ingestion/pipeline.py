@@ -33,7 +33,16 @@ from src.living_authenticity.knowledge.ingestion.extraction.extractor_registry i
 from src.living_authenticity.knowledge.ingestion.extraction.knowledge_unit import (
     KnowledgeUnit,
 )
-from src.living_authenticity.knowledge.ingestion.metadata.extractor import MetadataExtractor
+from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+    MetadataAuditSummary,
+    MetadataExtractionError,
+    MetadataExtractor,
+    MetadataResult,
+    NoteMetadata,
+    build_metadata_audit_summary,
+    complete_metadata,
+    sanitize_metadata_summary,
+)
 from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
     BaseParser,
     ParsingError,
@@ -63,10 +72,11 @@ class IngestionResult:
     parsed: ParsedNote | None
     metadata: dict
     classifications: list[ClassificationResult] = field(default_factory=list)
+    note_metadata: NoteMetadata | None = None
 
 
 class IngestionPipeline:
-    """Pipeline: Reader Selection -> Reading -> Cleaning -> Normalization -> Parsing -> Chunking -> Metadata Extraction -> Knowledge Unit Extraction & Provenance Recording.
+    """Pipeline: Reader Selection -> Reading -> Cleaning -> Normalization -> Parsing -> Metadata Extraction -> Chunking -> Knowledge Unit Extraction & Provenance Recording.
 
     Reader Selection
         ↓
@@ -78,9 +88,9 @@ class IngestionPipeline:
         ↓
     Parsing (optional)
         ↓
-    Chunking
-        ↓
     Metadata Extraction
+        ↓
+    Chunking
         ↓
     Knowledge Unit Extraction & Provenance Recording
 
@@ -778,6 +788,10 @@ class IngestionPipeline:
             raw_headings = parsed.headings
             raw_frontmatter = parsed.frontmatter
             raw_issues = parsed.structural_issues
+            raw_related_concepts = parsed.related_concepts
+            raw_alt_title = parsed.alternative_title
+            raw_reg_date = parsed.registration_date
+            raw_open_questions = parsed.open_questions
 
             if type(raw_note_type) is not str:
                 invalid_output_reason = "invalid note_type"
@@ -808,6 +822,18 @@ class IngestionPipeline:
                 type(item) is str for item in raw_issues
             ):
                 invalid_output_reason = "invalid structural_issues"
+            elif type(raw_related_concepts) not in (list, tuple) or not all(
+                type(item) is str for item in raw_related_concepts
+            ):
+                invalid_output_reason = "invalid related_concepts"
+            elif type(raw_alt_title) is not str:
+                invalid_output_reason = "invalid alternative_title"
+            elif type(raw_reg_date) is not str:
+                invalid_output_reason = "invalid registration_date"
+            elif type(raw_open_questions) not in (list, tuple) or not all(
+                type(item) is str for item in raw_open_questions
+            ):
+                invalid_output_reason = "invalid open_questions"
             else:
                 note_type = raw_note_type
                 rel_count = len(raw_relations)
@@ -856,12 +882,281 @@ class IngestionPipeline:
         )
         return parsing_result
 
+    def _execute_metadata_extraction(
+        self,
+        reading: ReadingResult,
+        parsed: ParsedNote | None,
+        *,
+        reader: BaseReader | None = None,
+        reader_id: str = "",
+        input_provenance: object | None = None,
+        registration_date: str | None = None,
+        interactive_only: bool = False,
+        observer: Callable | None = None,
+        is_phased: bool = False,
+        prov_run_id: str = "",
+        run_errors: list[dict] | None = None,
+    ) -> MetadataResult:
+        """Execute Stage 2 Metadata Extraction with fail-closed provenance and strict privacy.
+
+        Privacy: never emits raw note text, titles, alternative titles, origin
+        sources, relation targets, tag values, concept names, raw invalid dates,
+        local filesystem paths, or arbitrary ``str(exc)`` from extractors.
+        Fresh ``MetadataExtractionError`` instances are raised OUTSIDE ``except``
+        blocks so neither ``__cause__`` nor ``__context__`` retains the original.
+        """
+        source = reading.source
+        raw_text = reading.raw_text
+        reader_name = type(reader).__name__ if reader is not None else reading.reader_class
+        resolved_reader_id = (
+            reader_id
+            or reading.reader_id
+            or (getattr(reader, "reader_id", "") if reader is not None else "")
+            or reader_name
+        )
+        source_type = reading.source_type
+        prov_source_type = (
+            getattr(input_provenance, "source_type", "") if input_provenance is not None else ""
+        )
+        prov_input_type = (
+            getattr(input_provenance, "input_type", "") if input_provenance is not None else ""
+        )
+        raw_input_id = (
+            getattr(input_provenance, "input_id", "") if input_provenance is not None else ""
+        )
+        raw_input_hash = (
+            getattr(input_provenance, "input_hash", "") if input_provenance is not None else ""
+        )
+        input_id = raw_input_id.strip() if type(raw_input_id) is str else ""
+        prov_input_hash = raw_input_hash.strip() if type(raw_input_hash) is str else ""
+
+        base_prov_extra: dict[str, Any] = {}
+        if input_id:
+            base_prov_extra["input_id"] = input_id
+        if prov_input_hash:
+            base_prov_extra["input_hash"] = prov_input_hash
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Extracting note metadata",
+                operation="metadata_extraction",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": resolved_reader_id,
+                    "source_type": source_type,
+                    **base_prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_metadata(
+            message: str, *, error_code: str = "metadata_extraction_failed"
+        ) -> NoReturn:
+            meta_err = MetadataExtractionError(
+                message,
+                error_code=error_code,
+                source_type=source_type,
+                reader_id=resolved_reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Metadata extraction failed: {meta_err}",
+                    operation="metadata_extraction",
+                    phase="failed",
+                    extra={
+                        "error": str(meta_err),
+                        "error_code": meta_err.error_code,
+                        "reader": reader_name,
+                        "reader_id": resolved_reader_id,
+                        "source_type": source_type,
+                        **base_prov_extra,
+                    },
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise meta_err
+
+        require_provenance = interactive_only or (input_provenance is not None)
+        if require_provenance and (not input_id or not prov_input_hash):
+            missing: list[str] = []
+            if not input_id:
+                missing.append("input_id")
+            if not prov_input_hash:
+                missing.append("input_hash")
+            _fail_metadata(
+                f"Missing required provenance field(s): {', '.join(missing)}",
+                error_code="missing_input_provenance",
+            )
+
+        input_hash = prov_input_hash
+        input_hash_source = "input_provenance" if prov_input_hash else ""
+        if not input_hash and raw_text:
+            input_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+        extra_meta: dict[str, Any] = {}
+        if resolved_reader_id:
+            extra_meta["reader_id"] = resolved_reader_id
+        if prov_source_type:
+            extra_meta["source_type"] = prov_source_type
+        if isinstance(prov_input_type, str) and prov_input_type:
+            extra_meta["input_type"] = prov_input_type
+        if input_hash_source:
+            extra_meta["input_hash_source"] = input_hash_source
+
+        extractor_name = type(self.metadata_extractor).__name__
+        extract_fn: Any = None
+        attr_exc_type_name: str | None = None
+        try:
+            extract_fn = getattr(self.metadata_extractor, "extract", None)
+        except Exception as exc:
+            attr_exc_type_name = type(exc).__name__
+
+        if attr_exc_type_name is not None:
+            _fail_metadata(
+                f"Metadata extractor '{extractor_name}' failed during metadata extraction ({attr_exc_type_name})",
+                error_code="metadata_extraction_failed",
+            )
+
+        if not callable(extract_fn):
+            _fail_metadata(
+                f"Configured metadata extractor '{extractor_name}' does not implement callable extract()",
+                error_code="metadata_extraction_failed",
+            )
+
+        call_kwargs: dict[str, Any] = {
+            "reader": reader_name,
+            "chunk_count": None,
+            "input_id": input_id,
+            "input_hash": input_hash,
+            **extra_meta,
+        }
+        try:
+            sig = inspect.signature(extract_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "parsed" in params or has_var_kw:
+                call_kwargs["parsed"] = parsed
+            if "registration_date" in params or has_var_kw:
+                call_kwargs["registration_date"] = registration_date
+            if "require_provenance" in params or has_var_kw:
+                call_kwargs["require_provenance"] = require_provenance
+        except (ValueError, TypeError):
+            pass
+
+        metadata: Any = None
+        extract_exc_type_name: str | None = None
+        is_missing_prov_err = False
+        try:
+            metadata = extract_fn(source, **call_kwargs)
+        except Exception as exc:
+            if (
+                type(exc) is MetadataExtractionError
+                and getattr(exc, "error_code", "") == "missing_input_provenance"
+            ):
+                is_missing_prov_err = True
+            else:
+                extract_exc_type_name = type(exc).__name__
+
+        if is_missing_prov_err:
+            _fail_metadata(
+                "Missing required provenance field(s)",
+                error_code="missing_input_provenance",
+            )
+
+        if extract_exc_type_name is not None:
+            _fail_metadata(
+                f"Metadata extractor '{extractor_name}' failed during metadata extraction ({extract_exc_type_name})",
+                error_code="metadata_extraction_failed",
+            )
+
+        if type(metadata) is not dict:
+            _fail_metadata(
+                f"Configured metadata extractor '{extractor_name}' returned non-dict output ({type(metadata).__name__})",
+                error_code="metadata_invalid_output",
+            )
+
+        invalid_reason: str | None = None
+        try:
+            if "metadata_summary" in metadata:
+                raw_summary = metadata["metadata_summary"]
+                if type(raw_summary) is not dict:
+                    invalid_reason = "invalid metadata_summary"
+                else:
+                    sanitized_check = sanitize_metadata_summary(raw_summary)
+                    if not sanitized_check or "origin_kind" not in sanitized_check:
+                        invalid_reason = "invalid metadata_summary fields"
+            if invalid_reason is None and "note_metadata" in metadata:
+                if type(metadata["note_metadata"]) is not dict:
+                    invalid_reason = "invalid note_metadata"
+        except Exception:
+            invalid_reason = "contract validation error"
+
+        if invalid_reason is not None:
+            _fail_metadata(
+                f"Configured metadata extractor '{extractor_name}' returned invalid metadata ({invalid_reason})",
+                error_code="metadata_invalid_output",
+            )
+
+        canonical_extractor = MetadataExtractor()
+        canonical_note_meta = canonical_extractor.extract_structured(
+            parsed=parsed,
+            input_id=input_id,
+            input_hash=input_hash,
+            source_type=str(prov_source_type or source_type or ""),
+            reader_id=resolved_reader_id,
+            chunk_count=None,
+            registration_date=registration_date,
+            require_provenance=require_provenance,
+        )
+        summary: MetadataAuditSummary = build_metadata_audit_summary(canonical_note_meta)
+        metadata["note_metadata"] = canonical_note_meta.to_dict()
+        metadata["metadata_summary"] = summary.to_dict()
+
+        if input_id and "input_id" not in base_prov_extra:
+            base_prov_extra["input_id"] = input_id
+        if input_hash and "input_hash" not in base_prov_extra:
+            base_prov_extra["input_hash"] = input_hash
+
+        self._emit(
+            observer,
+            "status",
+            (
+                f"Metadata extraction completed: origin={summary.origin_kind}, "
+                f"relations={summary.relations_count}, tags={summary.tags_count}"
+            ),
+            operation="metadata_extraction",
+            phase="completed",
+            extra={
+                "reader": reader_name,
+                "reader_id": resolved_reader_id,
+                "source_type": source_type,
+                **summary.to_dict(),
+                **base_prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return MetadataResult(
+            note_metadata=canonical_note_meta,
+            metadata_dict=metadata,
+            summary=summary,
+        )
+
     def ingest(
         self,
         file_path: str,
         observer: Callable | None = None,
         input_provenance: object | None = None,
         phased: bool | None = None,
+        *,
+        registration_date: str | None = None,
     ) -> IngestionResult:
         obs = observer if observer is not None else self.stage_observer
         is_phased = self.phased if phased is None else bool(phased)
@@ -959,6 +1254,7 @@ class IngestionPipeline:
             run_errors=run_errors,
             phased=is_phased,
             interactive_only=False,
+            registration_date=registration_date,
         )
 
     def ingest_text(
@@ -971,12 +1267,13 @@ class IngestionPipeline:
         phased: bool | None = None,
         *,
         interactive_only: bool = False,
+        registration_date: str | None = None,
     ) -> IngestionResult:
         """Process already-available text through the same stages as a file.
 
         This keeps terminal text input on the single existing ingestion
         path (reader selection, reading, cleaning, normalization, parsing,
-        chunking, metadata extraction, knowledge unit extraction & provenance recording)
+        metadata extraction, chunking, knowledge unit extraction & provenance recording)
         without creating a temporary file and without a second parsing/extraction implementation.
         ``source`` is the inert provenance label; ``kind`` selects the
         registered reader, chunker, and extractor. When ``interactive_only=True``,
@@ -1136,6 +1433,7 @@ class IngestionPipeline:
             run_errors=run_errors,
             phased=is_phased,
             interactive_only=interactive_only,
+            registration_date=registration_date,
         )
 
     def _process(
@@ -1149,6 +1447,7 @@ class IngestionPipeline:
         run_errors: list[dict] | None = None,
         phased: bool = False,
         interactive_only: bool = False,
+        registration_date: str | None = None,
     ) -> IngestionResult:
         """Shared ingestion body over a structured ReadingResult (analysis-only, no writes)."""
         raw_text = reading.raw_text
@@ -1204,7 +1503,26 @@ class IngestionPipeline:
             )
             parsed = parsing_result.parsed
 
-        # Sub-stage 6: Chunking
+        # Sub-stage 6: Metadata Extraction (before Chunking; chunk_count is None here)
+        metadata_result = self._execute_metadata_extraction(
+            reading,
+            parsed,
+            reader=reader,
+            reader_id=reader_id,
+            input_provenance=input_provenance,
+            registration_date=registration_date,
+            interactive_only=interactive_only,
+            observer=obs,
+            is_phased=is_phased,
+            prov_run_id=prov_run_id,
+            run_errors=run_errors,
+        )
+        metadata = metadata_result.metadata_dict
+        note_metadata = metadata_result.note_metadata
+        input_id = note_metadata.input_id
+        input_hash = note_metadata.input_hash
+
+        # Sub-stage 7: Chunking (separate, later substage; owns chunk_count completion)
         if is_phased:
             self._emit(
                 obs,
@@ -1250,6 +1568,13 @@ class IngestionPipeline:
                     errors_collector=run_errors,
                 )
             raise
+        note_metadata = complete_metadata(
+            note_metadata, "chunking", {"chunk_count": len(chunks)}
+        )
+        metadata["note_metadata"] = note_metadata.to_dict()
+        metadata["metadata_summary"] = build_metadata_audit_summary(note_metadata).to_dict()
+        if len(chunks) > 0:
+            metadata["chunk_count"] = len(chunks)
         self._emit(
             obs,
             "status",
@@ -1257,82 +1582,6 @@ class IngestionPipeline:
             operation="chunking",
             phase="completed",
             extra={"chunk_count": len(chunks), "chunker": chunker_name},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
-        )
-
-        # Sub-stage 7: Metadata Extraction
-        reader_name = type(reader).__name__ if reader is not None else ""
-        resolved_reader_id = (
-            reader_id
-            or (getattr(reader, "reader_id", "") if reader is not None else "")
-            or reader_name
-        )
-        prov_source_type = (
-            getattr(input_provenance, "source_type", "") if input_provenance else ""
-        )
-        prov_input_type = (
-            getattr(input_provenance, "input_type", "") if input_provenance else ""
-        )
-        input_id = getattr(input_provenance, "input_id", "") if input_provenance else ""
-        prov_input_hash = (
-            getattr(input_provenance, "input_hash", "") if input_provenance else ""
-        )
-        input_hash = prov_input_hash
-        input_hash_source = "input_provenance" if prov_input_hash else ""
-        if not input_hash and raw_text:
-            input_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
-
-        extra_meta: dict[str, Any] = {}
-        if resolved_reader_id:
-            extra_meta["reader_id"] = resolved_reader_id
-        if prov_source_type:
-            extra_meta["source_type"] = prov_source_type
-        if isinstance(prov_input_type, str) and prov_input_type:
-            extra_meta["input_type"] = prov_input_type
-        if input_hash_source:
-            extra_meta["input_hash_source"] = input_hash_source
-
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                f"Extracting metadata for source '{source}'",
-                operation="metadata_extraction",
-                phase="started",
-                extra={"source": source, "reader": reader_name},
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        try:
-            metadata = self.metadata_extractor.extract(
-                source,
-                reader=reader_name,
-                chunk_count=len(chunks),
-                input_id=input_id,
-                input_hash=input_hash,
-                **extra_meta,
-            )
-        except Exception as exc:
-            if is_phased:
-                self._emit(
-                    obs,
-                    "status",
-                    f"Metadata extraction failed: {exc}",
-                    operation="metadata_extraction",
-                    phase="failed",
-                    extra={"error": str(exc), "source": source},
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
-        self._emit(
-            obs,
-            "status",
-            f"Metadata extraction completed for source '{source}'",
-            operation="metadata_extraction",
-            phase="completed",
-            extra={"source": source, "reader": reader_name},
             run_id=prov_run_id,
             errors_collector=run_errors,
         )
@@ -1390,6 +1639,8 @@ class IngestionPipeline:
                     unit.input_id = input_id
                 if not getattr(unit, "input_hash", "") and input_hash:
                     unit.input_hash = input_hash
+                if getattr(unit, "note_metadata", None) is None:
+                    unit.note_metadata = note_metadata
 
             unit_ids = [u.id for u in knowledge_units]
         except Exception as exc:
@@ -1435,4 +1686,5 @@ class IngestionPipeline:
             parsed=parsed,
             metadata=metadata,
             classifications=classifications,
+            note_metadata=note_metadata,
         )

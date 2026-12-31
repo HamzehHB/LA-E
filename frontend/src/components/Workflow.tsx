@@ -419,6 +419,180 @@ function ParsingLine({
   );
 }
 
+const ORIGIN_KIND_KEYS: Record<string, UiKey> = {
+  Personal: "ui.ingestion.origin.Personal",
+  External: "ui.ingestion.origin.External",
+  Unknown: "ui.ingestion.origin.Unknown",
+};
+
+const METADATA_PENDING_FIELD_KEYS: Record<string, UiKey> = {
+  relations: "ui.metadata.field.relations",
+  tags: "ui.metadata.field.tags",
+  related_concepts: "ui.metadata.field.related_concepts",
+  alternative_title: "ui.metadata.field.alternative_title",
+  open_questions: "ui.metadata.field.open_questions",
+  chunk_count: "ui.metadata.field.chunk_count",
+};
+
+function isMetadataExtractionEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "ingestion" &&
+    e.operation === "metadata_extraction" &&
+    e.kind === "status"
+  );
+}
+
+function MetadataExtractionLine({
+  event,
+  auditLanguage,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+}) {
+  const isRtl = auditLanguage === "fa";
+  const prefix = "[ingestion:metadata_extraction] ";
+  const renderMulti = (
+    template: string,
+    tokens: ReadonlyArray<{ token: string; value: string; dir: "ltr" | "rtl" }>,
+  ) => {
+    const nodes: Array<ReactElement | string> = [];
+    let rest = template;
+    let keyIdx = 0;
+    while (rest.length > 0) {
+      let earliestPos = -1;
+      let matched: { token: string; value: string; dir: "ltr" | "rtl" } | null = null;
+      for (const entry of tokens) {
+        const pos = rest.indexOf(entry.token);
+        if (pos !== -1 && (earliestPos === -1 || pos < earliestPos)) {
+          earliestPos = pos;
+          matched = entry;
+        }
+      }
+      if (!matched || earliestPos === -1) {
+        nodes.push(rest);
+        break;
+      }
+      if (earliestPos > 0) {
+        nodes.push(rest.slice(0, earliestPos));
+      }
+      nodes.push(
+        <bdi key={keyIdx++} dir={matched.dir}>
+          {matched.value}
+        </bdi>,
+      );
+      rest = rest.slice(earliestPos + matched.token.length);
+    }
+    return <>{nodes}</>;
+  };
+
+  let content: ReactElement;
+  let pendingList: string[] = [];
+  if (Array.isArray(event.pending_fields)) {
+    pendingList = event.pending_fields.filter(
+      (f): f is string =>
+        typeof f === "string" &&
+        Object.prototype.hasOwnProperty.call(METADATA_PENDING_FIELD_KEYS, f),
+    );
+  }
+
+  if (event.phase === "started") {
+    content = <>{translate(auditLanguage, "ui.ingestion.metadataStarted")}</>;
+  } else if (event.phase === "completed") {
+    const hasOrigin =
+      typeof event.origin_kind === "string" &&
+      Object.prototype.hasOwnProperty.call(ORIGIN_KIND_KEYS, event.origin_kind);
+    const hasCounts =
+      typeof event.relations_count === "number" &&
+      Number.isFinite(event.relations_count) &&
+      typeof event.tags_count === "number" &&
+      Number.isFinite(event.tags_count) &&
+      typeof event.related_concepts_count === "number" &&
+      Number.isFinite(event.related_concepts_count);
+    const mainNode =
+      hasOrigin && hasCounts
+        ? renderMulti(
+            translate(auditLanguage, "ui.ingestion.metadataCompletedDetailed"),
+            [
+              {
+                token: "{origin}",
+                value: translate(auditLanguage, ORIGIN_KIND_KEYS[event.origin_kind!]),
+                dir: isRtl ? "rtl" : "ltr",
+              },
+              { token: "{relations}", value: String(event.relations_count), dir: "ltr" },
+              { token: "{tags}", value: String(event.tags_count), dir: "ltr" },
+              { token: "{concepts}", value: String(event.related_concepts_count), dir: "ltr" },
+            ],
+          )
+        : translate(auditLanguage, "ui.ingestion.metadataCompleted");
+    const invalidDateNotice =
+      event.invalid_declared_date === true
+        ? ` · ${translate(auditLanguage, "ui.ingestion.invalidDeclaredDate")}`
+        : "";
+    const pendingNode =
+      pendingList.length > 0
+        ? (
+          <>
+            {" · "}
+            {renderMulti(
+              translate(auditLanguage, "ui.ingestion.metadataPending"),
+              [
+                {
+                  token: "{fields}",
+                  value: pendingList
+                    .map((f) => translate(auditLanguage, METADATA_PENDING_FIELD_KEYS[f]))
+                    .join(isRtl ? "، " : ", "),
+                  dir: isRtl ? "rtl" : "ltr",
+                },
+              ],
+            )}
+          </>
+        )
+        : null;
+    content = (
+      <>
+        {mainNode}
+        {invalidDateNotice}
+        {pendingNode}
+      </>
+    );
+  } else if (event.phase === "failed") {
+    const hasCode = Boolean(
+      event.error_code &&
+        Object.prototype.hasOwnProperty.call(ERROR_CODE_TO_KEY, event.error_code),
+    );
+    const codeKey = hasCode ? ERROR_CODE_TO_KEY[event.error_code!] : undefined;
+    const reason = codeKey
+      ? translate(auditLanguage, codeKey)
+      : translate(auditLanguage, "ingestion.error.metadata_extraction_failed");
+    const tmpl = translate(auditLanguage, "ui.ingestion.metadataFailed");
+    content = renderMulti(tmpl, [
+      { token: "{reason}", value: reason, dir: isRtl ? "rtl" : "ltr" },
+    ]);
+  } else {
+    content = <>{event.phase || event.kind}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="metadata-extraction-line"
+      data-phase={event.phase || undefined}
+      data-origin-kind={
+        event.origin_kind &&
+        Object.prototype.hasOwnProperty.call(ORIGIN_KIND_KEYS, event.origin_kind)
+          ? event.origin_kind
+          : undefined
+      }
+      data-pending-fields={pendingList.length > 0 ? pendingList.join(",") : undefined}
+      data-invalid-declared-date={event.invalid_declared_date === true ? "true" : undefined}
+      dir={isRtl ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
+}
+
 function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
   const status = event.runtime_status || "";
   const model = event.model || "—";
@@ -812,6 +986,8 @@ export function CurrentAudit() {
                   <NormalizationLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isParsingEvent(e) ? (
                   <ParsingLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isMetadataExtractionEvent(e) ? (
+                  <MetadataExtractionLine event={e} auditLanguage={state.auditLanguage} />
                 ) : e.operation === "ollama_runtime" ? (
                   <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isLlmSynthesisLifecycleEvent(e) ? (

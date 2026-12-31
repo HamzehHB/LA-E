@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -29,6 +30,7 @@ class KnowledgeUnit:
     is_core: bool = False
     core_hash: str = ""
     core_source_path: str = ""
+    note_metadata: Any = None
 
     def __init__(
         self,
@@ -48,6 +50,7 @@ class KnowledgeUnit:
         is_core: bool = False,
         core_hash: str = "",
         core_source_path: str = "",
+        note_metadata: Any = None,
     ) -> None:
         self.id = id
         self.source = source
@@ -65,3 +68,4 @@ class KnowledgeUnit:
         self.is_core = is_core
         self.core_hash = core_hash
         self.core_source_path = core_source_path
+        self.note_metadata = note_metadata

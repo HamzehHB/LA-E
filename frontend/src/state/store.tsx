@@ -14,6 +14,7 @@ import {
   type InputSourceType,
   type InputType,
   type JournalItem,
+  type MetadataPreview,
   type PendingSyncApprovalInfo,
   type RunEvent,
   type TranslateResponse,
@@ -219,6 +220,7 @@ interface Store {
   } | null;
   liveConsentRequest: { consent_id: string; message: string } | null;
   pendingSyncApproval: PendingSyncApprovalInfo | null;
+  liveMetadataPreview: MetadataPreview | null;
 }
 
 export const StoreContext = createContext<Store | null>(null);
@@ -822,6 +824,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     Store["liveConsentRequest"]
   >(null);
   const [pendingSyncApproval, setPendingSyncApproval] = useState<PendingSyncApprovalInfo | null>(null);
+  const [liveMetadataPreview, setLiveMetadataPreview] = useState<MetadataPreview | null>(null);
   const lastInstanceIdRef = useRef<string>("");
   const currentRunIdRef = useRef<string>(live.available ? "" : "run-fixture-001");
   const isStoppedRef = useRef<boolean>(false);
@@ -918,6 +921,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       isStoppedRef.current = false;
       setLiveApproval(null);
       setPendingSyncApproval(null);
+      setLiveMetadataPreview(null);
     } else if (
       event.kind === "stopped" ||
       event.kind === "run_rejected" ||
@@ -1276,6 +1280,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (event.kind === "completed" || event.kind === "run_completed") {
         setPendingSyncApproval(null);
         void refreshJournalsQuiet();
+      } else if (event.kind === "stage_completed" && stage === "ingestion" && live.available) {
+        const expectedRid = runId || currentRunIdRef.current;
+        void live
+          .state()
+          .then((st) => {
+            const p = st?.metadata_preview ?? null;
+            if (!p || typeof p.rendered_block !== "string") return;
+            if (expectedRid && p.run_id && p.run_id !== expectedRid) return;
+            setLiveMetadataPreview({
+              run_id: String(p.run_id || ""),
+              staging_language: p.staging_language === "fa" ? "fa" : "en",
+              rendered_block: p.rendered_block,
+            });
+          })
+          .catch(() => {
+            /* non-fatal ephemeral preview fetch */
+          });
       }
       return;
     }
@@ -1547,6 +1568,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setLiveError(null);
     setLiveApproval(null);
     setPendingSyncApproval(null);
+    setLiveMetadataPreview(null);
     setState((s) => ({
       ...s,
       runEvents: [],
@@ -1681,7 +1703,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((s) => ({ ...s, stagingLanguage }));
         if (live.available) {
           live.updateConfig({ staging_language: stagingLanguage })
-            .then(() => setLiveError(null))
+            .then(() => {
+              setLiveError(null);
+              void live
+                .state()
+                .then((st) => {
+                  const p = st?.metadata_preview ?? null;
+                  if (p && typeof p.rendered_block === "string") {
+                    setLiveMetadataPreview({
+                      run_id: String(p.run_id || ""),
+                      staging_language: p.staging_language === "fa" ? "fa" : "en",
+                      rendered_block: p.rendered_block,
+                    });
+                  } else {
+                    setLiveMetadataPreview(null);
+                  }
+                })
+                .catch(() => {
+                  /* non-fatal preview refresh */
+                });
+            })
             .catch((e) => setLiveError((e as Error)?.message || "connection_unavailable"));
         }
       },
@@ -1987,6 +2028,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         isStoppedRef.current = false;
         setLiveError(null);
         setPendingSyncApproval(null);
+        setLiveMetadataPreview(null);
         setState((s) => ({
           ...s,
           runEvents: [],
@@ -2273,6 +2315,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLiveError(null);
         try {
           await live.stopPausedRun(state.run.run_id);
+          setLiveMetadataPreview(null);
           setState((s) => ({
             ...s,
             inputErrorCode: null,
@@ -2453,6 +2496,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
       },
       pendingSyncApproval,
+      liveMetadataPreview,
       liveCancel: async () => {
         if (!live.available) {
           setLiveError("connection_unavailable");
@@ -2658,8 +2702,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           if (st?.instance_id) {
             if (lastInstanceIdRef.current && lastInstanceIdRef.current !== st.instance_id) {
               setPendingSyncApproval(null);
+              setLiveMetadataPreview(null);
             }
             lastInstanceIdRef.current = st.instance_id;
+          }
+          if (st?.metadata_preview && typeof st.metadata_preview.rendered_block === "string") {
+            setLiveMetadataPreview({
+              run_id: String(st.metadata_preview.run_id || ""),
+              staging_language: st.metadata_preview.staging_language === "fa" ? "fa" : "en",
+              rendered_block: st.metadata_preview.rendered_block,
+            });
+          } else {
+            setLiveMetadataPreview(null);
           }
           if (st?.pending_sync_approval) {
             const apprId = st.pending_sync_approval.approval_id ? String(st.pending_sync_approval.approval_id).trim() : "";
@@ -2745,6 +2799,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       liveApproval,
       liveConsentRequest,
       pendingSyncApproval,
+      liveMetadataPreview,
       actionInFlight,
     ],
   );
@@ -2768,8 +2823,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           if (st?.instance_id) {
             if (lastInstanceIdRef.current && lastInstanceIdRef.current !== st.instance_id) {
               setPendingSyncApproval(null);
+              setLiveMetadataPreview(null);
             }
             lastInstanceIdRef.current = st.instance_id;
+          }
+          if (st?.metadata_preview && typeof st.metadata_preview.rendered_block === "string") {
+            setLiveMetadataPreview({
+              run_id: String(st.metadata_preview.run_id || ""),
+              staging_language: st.metadata_preview.staging_language === "fa" ? "fa" : "en",
+              rendered_block: st.metadata_preview.rendered_block,
+            });
+          } else {
+            setLiveMetadataPreview(null);
           }
           if (st?.pending_sync_approval) {
             const apprId = st.pending_sync_approval.approval_id ? String(st.pending_sync_approval.approval_id).trim() : "";

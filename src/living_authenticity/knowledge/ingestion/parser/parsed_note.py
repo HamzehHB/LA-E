@@ -30,3 +30,9 @@ class ParsedNote:
     headings: list[tuple[int, str]] = field(default_factory=list)
 
     structural_issues: list[str] = field(default_factory=list)
+
+    related_concepts: list[str] = field(default_factory=list)
+
+    alternative_title: str = ""
+
+    registration_date: str = ""

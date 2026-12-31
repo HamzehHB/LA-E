@@ -283,6 +283,11 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
         else ""
     )
 
+    from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+        sanitize_metadata_summary,
+    )
+    metadata_summary = sanitize_metadata_summary(meta.get("metadata_summary"))
+
     return {
         "source_type": source_type,
         "input_type": input_type,
@@ -293,6 +298,7 @@ def _extract_ingestion_provenance(ingestion: Any) -> dict[str, Any]:
         "query_unit_id": query_unit_id,
         "provenance": tuple(prov_items),
         "selected_reader": selected_reader,
+        "metadata_summary": metadata_summary,
     }
 
 
@@ -428,6 +434,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     input_hash=ing_prov["input_hash"],
                     input_hash_source=ing_prov["input_hash_source"],
                     selected_reader=ing_prov["selected_reader"],
+                    metadata_summary=ing_prov["metadata_summary"],
                     query_unit_id=ing_prov["query_unit_id"],
                     query_source=ing_prov["query_source"],
                     terminal_outcome="validation_failed",
@@ -448,6 +455,7 @@ def _run_one(child, ingestion, pipe, corpus_units, cores, gate, validator,
                     input_hash=ing_prov["input_hash"],
                     input_hash_source=ing_prov["input_hash_source"],
                     selected_reader=ing_prov["selected_reader"],
+                    metadata_summary=ing_prov["metadata_summary"],
                     query_unit_id=ing_prov["query_unit_id"],
                     query_source=ing_prov["query_source"],
                     terminal_outcome="infrastructure_error",

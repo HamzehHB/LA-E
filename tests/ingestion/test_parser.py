@@ -466,3 +466,83 @@ def test_parse_ignores_canonical_labels_inside_tilde_fenced_blocks():
     research_start = text.rfind("Research:")
     assert spans[1] == ("Research", research_start, len(text))
     assert text[spans[1][1] : spans[1][2]] == "Research:\nReal research after tilde fence.\n"
+
+
+def test_parse_persian_metadata_aliases_with_and_without_zwnj():
+    text = (
+        "مشاهده:\n"
+        "یادداشت آزمایشی برای بررسی برچسب‌ها.\n\n"
+        "ارتباط ها:\n"
+        "[[یادداشت یک]]\n\n"
+        "تگ ها:\n"
+        "#آگاهی\n\n"
+        "منشأ:\n"
+        "شخصی\n\n"
+        "تاریخ ثبت:\n"
+        "2026-12-31\n\n"
+        "همچنین مرتبط با:\n"
+        "مفهوم گسترده\n"
+        "[[یادداشت دو]]\n\n"
+        "عنوان جایگزین احتمالی:\n"
+        "عنوان دوم\n"
+    )
+    parsed = ObsidianParser().parse(text)
+    assert parsed.relations == ["یادداشت یک", "یادداشت دو"]
+    assert parsed.tags == ["آگاهی"]
+    assert parsed.origin == "شخصی"
+    assert parsed.registration_date == "2026-12-31"
+    assert parsed.related_concepts == ["مفهوم گسترده"]
+    assert parsed.alternative_title == "عنوان دوم"
+    assert "یادداشت دو" not in parsed.related_concepts
+    assert "مفهوم گسترده" not in parsed.body
+    assert "عنوان دوم" not in parsed.body
+
+    text_zwnj = (
+        "ارتباط\u200cها:\n"
+        "[[یادداشت سه]]\n\n"
+        "تگ\u200cها:\n"
+        "#تمرکز\n"
+    )
+    parsed_zwnj = ObsidianParser().parse(text_zwnj)
+    assert parsed_zwnj.relations == ["یادداشت سه"]
+    assert parsed_zwnj.tags == ["تمرکز"]
+
+
+def test_parse_ignores_metadata_labels_inside_fenced_code_blocks():
+    text = (
+        "Observation:\n"
+        "Real body line.\n\n"
+        "```markdown\n"
+        "عنوان جایگزین احتمالی:\n"
+        "Fake title in code\n\n"
+        "تاریخ ثبت:\n"
+        "2099-01-01\n"
+        "```\n"
+    )
+    parsed = ObsidianParser().parse(text)
+    assert parsed.alternative_title == ""
+    assert parsed.registration_date == ""
+
+
+def test_parse_bilingual_open_questions_and_unknown_origin():
+    fa_text = (
+        "منشأ:\n"
+        "نامشخص\n\n"
+        "پرسش\u200cهای باز:\n"
+        "- این ادعا در چه شرایطی نقض می‌شود؟\n"
+    )
+    p_fa = ObsidianParser().parse(fa_text)
+    assert p_fa.origin == "نامشخص"
+    assert p_fa.open_questions == ["این ادعا در چه شرایطی نقض می‌شود؟"]
+
+    en_text = (
+        "Origin:\n"
+        "Unknown\n\n"
+        "Open questions:\n"
+        "What counterexample challenges this claim?\n"
+    )
+    p_en = ObsidianParser().parse(en_text)
+    assert p_en.origin == "Unknown"
+    assert p_en.open_questions == ["What counterexample challenges this claim?"]
+
+

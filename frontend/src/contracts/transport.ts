@@ -195,6 +195,13 @@ export interface CoreErrorDetails {
   required_header: string;
 }
 
+/** @category transport — ephemeral read-only preview rendered by backend in staging_language */
+export interface MetadataPreview {
+  run_id: string;
+  staging_language: "en" | "fa";
+  rendered_block: string;
+}
+
 /** @category transport — GET /api/state response */
 export interface StateResponse {
   app: string;
@@ -238,6 +245,7 @@ export interface StateResponse {
     timestamp: string;
   } | null;
   pending_sync_approval?: PendingSyncApprovalInfo | null;
+  metadata_preview?: MetadataPreview | null;
 }
 
 /** @category transport — Vault change diff */
@@ -459,6 +467,21 @@ export interface RunEvent {
   headings_count?: number;
   has_frontmatter?: boolean;
   structural_issues_count?: number;
+  has_title?: boolean;
+  has_relations?: boolean;
+  has_tags?: boolean;
+  has_origin?: boolean;
+  origin_kind?: "Personal" | "External" | "Unknown";
+  has_origin_source?: boolean;
+  has_registration_date?: boolean;
+  invalid_declared_date?: boolean;
+  has_related_concepts?: boolean;
+  related_concepts_count?: number;
+  has_alternative_title?: boolean;
+  has_open_questions?: boolean;
+  open_questions_count?: number;
+  chunk_count?: number | null;
+  pending_fields?: string[];
   resumed_from_run_id?: string;
   input_hash?: string;
   vault_id?: string;

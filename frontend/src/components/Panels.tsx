@@ -180,6 +180,7 @@ export function ProcessingResult() {
     cancelActiveRun,
     pendingSyncApproval,
     liveDecideVaultSync,
+    liveMetadataPreview,
   } = useStore();
 
   const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
@@ -984,6 +985,53 @@ export function ProcessingResult() {
           </p>
         </div>
       )}
+      {liveMetadataPreview &&
+        liveMetadataPreview.rendered_block &&
+        (!state.run.run_id || liveMetadataPreview.run_id === state.run.run_id) && (
+          <div
+            className="metadata-preview-card"
+            data-testid="metadata-block-preview"
+            aria-label={t("ui.metadataPreview.title")}
+            style={{
+              marginTop: "0.75rem",
+              padding: "0.75rem",
+              borderRadius: "6px",
+              border: "1px solid var(--border-color, #444)",
+              background: "var(--card-bg, rgba(255,255,255,0.03))",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "0.5rem",
+                marginBottom: "0.5rem",
+                flexWrap: "wrap",
+              }}
+            >
+              <strong data-testid="metadata-block-preview-title">
+                {t("ui.metadataPreview.title")}
+              </strong>
+              <span className="badge-chip" data-testid="metadata-block-preview-badge">
+                {t("ui.metadataPreview.readOnlyBadge")}
+              </span>
+            </div>
+            <pre
+              data-testid="metadata-block-preview-content"
+              dir={liveMetadataPreview.staging_language === "fa" ? "rtl" : "ltr"}
+              lang={liveMetadataPreview.staging_language}
+              style={{
+                margin: 0,
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                fontFamily: "inherit",
+              }}
+            >
+              {liveMetadataPreview.rendered_block}
+            </pre>
+          </div>
+        )}
       </div>
 
       {/* Generated Note Reader Modal */}

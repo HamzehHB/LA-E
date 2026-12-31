@@ -519,10 +519,24 @@ def _trace_for_audit(query=None, unit_result=None, llm_result=None,
         val = retrieval_meta.get(key)
         return val if isinstance(val, bool) else None
 
+    metadata_summary: dict = {}
+    q_note_meta = getattr(query, "note_metadata", None) if query is not None else None
+    if q_note_meta is not None:
+        try:
+            from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+                NoteMetadata,
+                build_metadata_audit_summary,
+            )
+            if isinstance(q_note_meta, NoteMetadata):
+                metadata_summary = build_metadata_audit_summary(q_note_meta).to_dict()
+        except Exception:
+            metadata_summary = {}
+
     return {"record_id": record_id, "run_id": run_id,
             "operating_mode": operating_mode, "input_hash": input_hash,
             "input_hash_source": input_hash_source,
             "selected_reader": selected_reader,
+            "metadata_summary": metadata_summary,
             "retrieval_strategy": strategy,
             "retrieval_candidates": tuple(candidates),
             "retrieval_note": note, "evidence_hash": evidence_hash,

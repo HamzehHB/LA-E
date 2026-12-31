@@ -397,6 +397,8 @@ class Launcher:
         self._app_language = "en"
         self._staging_language = "en"
         self._audit_language = "en"
+        self._live_metadata_note: tuple[str, Any] | None = None
+        self._live_metadata_staging_language: str = "en"
         self._paused_run: dict[str, Any] | None = None
         self._pending_approval = None
         self._pending_consent = None
@@ -1369,6 +1371,7 @@ class Launcher:
                 self._paused_run = None
             run_id = "run-" + uuid.uuid4().hex[:12]
             self._active_run_id = run_id
+            self._live_metadata_note = None
         return self._dispatch_run(
             run_id=run_id,
             input_text=input_text,
@@ -1499,6 +1502,10 @@ class Launcher:
                 with self._lock:
                     if not self._active_run_id:
                         self._active_run_id = run_id
+                    self._live_metadata_note = None
+                    self._live_metadata_staging_language = (
+                        "fa" if staging_language == "fa" else "en"
+                    )
                 self._sink({"kind": "run_started", "stage": "input",
                             "message": "run initiated", "run_id": run_id})
                 if resumed_from_run_id:
@@ -1839,6 +1846,9 @@ class Launcher:
             from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
                 NormalizationError,
             )
+            from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+                MetadataExtractionError,
+            )
             from src.living_authenticity.knowledge.ingestion.parser.base_parser import (
                 ParsingError,
             )
@@ -1859,14 +1869,23 @@ class Launcher:
             is_cleaning_error = isinstance(exc, CleaningError)
             is_normalization_error = isinstance(exc, NormalizationError)
             is_parsing_error = isinstance(exc, ParsingError)
+            is_metadata_error = isinstance(exc, MetadataExtractionError)
+            is_missing_meta_provenance = (
+                is_metadata_error and exc.error_code == "missing_input_provenance"
+            )
             is_stage2_error = (
                 is_reader_error
                 or is_cleaning_error
                 or is_normalization_error
                 or is_parsing_error
+                or is_metadata_error
             )
             diag_stage = "ingestion" if is_stage2_error else "infrastructure"
-            diag_cat = "validation_failed" if is_reader_selection_error else "operational_error"
+            diag_cat = (
+                "validation_failed"
+                if (is_reader_selection_error or is_missing_meta_provenance)
+                else "operational_error"
+            )
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
                 exc, stage=diag_stage, category=diag_cat
             )
@@ -1930,6 +1949,19 @@ class Launcher:
                 rec_terminal_outcome = "infrastructure_error"
                 rec_selected_reader = exc.reader_id or ""
                 stage2_halt_tag = f"stage2_halt:{exc.operation or 'parsing'}"
+                failed_stage = "ingestion"
+                recovery_opts = ["retry", "stop"]
+            elif is_metadata_error:
+                is_core_error = False
+                is_safety_path_error = False
+                err_cat = exc.error_code or "metadata_extraction_failed"
+                rec_terminal_outcome = (
+                    "validation_failed"
+                    if is_missing_meta_provenance
+                    else "infrastructure_error"
+                )
+                rec_selected_reader = exc.reader_id or ""
+                stage2_halt_tag = f"stage2_halt:{exc.operation or 'metadata_extraction'}"
                 failed_stage = "ingestion"
                 recovery_opts = ["retry", "stop"]
             elif isinstance(exc, AdapterError) and exc.error_code:
@@ -3081,6 +3113,9 @@ class Launcher:
         if hasattr(ingestion_pipe, "ingestion"):
             ingestion_pipe.ingestion.phased = True
         try:
+            from src.living_authenticity.knowledge.governance.audit.clock import (
+                local_now_iso,
+            )
             ingestion = ingestion_pipe.ingestion.ingest_text(
                 input_text,
                 source=source_label,
@@ -3089,6 +3124,7 @@ class Launcher:
                 input_provenance=input_provenance,
                 phased=True,
                 interactive_only=True,
+                registration_date=local_now_iso()[:10],
             )
         except Exception as ing_exc:
             from src.living_authenticity.security.diagnostic import (
@@ -3115,6 +3151,13 @@ class Launcher:
                 fail_ev["reader"] = fail_reader_class
             self._sink(fail_ev)
             raise
+        note_meta_obj = getattr(ingestion, "note_metadata", None)
+        if note_meta_obj is not None:
+            with self._lock:
+                self._live_metadata_note = (run_id, note_meta_obj)
+                self._live_metadata_staging_language = (
+                    "fa" if staging_language == "fa" else "en"
+                )
         self._sink(
             {
                 "kind": "stage_completed",
@@ -4464,6 +4507,12 @@ class Launcher:
             active_run_id = self._active_run_id
             reindex_in_progress = bool(self._reindex_in_progress)
             paused_run_snap = _snapshot_paused_run(self._paused_run)
+            live_meta_snap = self._live_metadata_note
+            live_meta_lang = (
+                "fa"
+                if self._live_metadata_staging_language == "fa"
+                else "en"
+            )
             pending_sync = self._pending_vault_sync
             pending_sync_snap = None
             if pending_sync is not None:
@@ -4481,6 +4530,28 @@ class Launcher:
                             "message": "Vault changes detected requiring synchronization approval",
                             "created_at": pending_sync.created_at,
                         }
+
+        metadata_preview: dict[str, str] | None = None
+        if live_meta_snap is not None:
+            preview_run_id, preview_note_meta = live_meta_snap
+            try:
+                from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
+                    NoteMetadata as _NoteMetadata,
+                    render_metadata_block as _render_meta_block,
+                )
+                if isinstance(preview_note_meta, _NoteMetadata):
+                    eff_lang = "fa" if live_meta_lang == "fa" else "en"
+                    rendered_block = _render_meta_block(
+                        preview_note_meta,
+                        staging_language=eff_lang,
+                    )
+                    metadata_preview = {
+                        "run_id": preview_run_id,
+                        "staging_language": eff_lang,
+                        "rendered_block": rendered_block,
+                    }
+            except Exception:
+                metadata_preview = None
 
         return {
             "app": APP_NAME,
@@ -4500,6 +4571,7 @@ class Launcher:
             "reindex_in_progress": reindex_in_progress,
             "paused_run": paused_run_snap,
             "pending_sync_approval": pending_sync_snap,
+            "metadata_preview": metadata_preview,
         }
 
     def update_config(self, updates: dict) -> dict:
@@ -4516,6 +4588,9 @@ class Launcher:
                 self._app_language = updates["app_language"]
             if "staging_language" in updates and updates["staging_language"] in LANGUAGE_MODES:
                 self._staging_language = updates["staging_language"]
+                self._live_metadata_staging_language = (
+                    "fa" if updates["staging_language"] == "fa" else "en"
+                )
             if "audit_language" in updates and updates["audit_language"] in LANGUAGE_MODES:
                 self._audit_language = updates["audit_language"]
 
@@ -5794,6 +5869,8 @@ class Launcher:
 
     def close(self) -> None:
         """Shut down background monitor threads and any app-started Ollama process."""
+        with self._lock:
+            self._live_metadata_note = None
         session_inst = getattr(self, "_vault_sync_session_instance", None)
         if session_inst is not None and session_inst is not _UNSET_SYNC_SESSION:
             session_inst.close()
