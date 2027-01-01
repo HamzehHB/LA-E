@@ -593,6 +593,116 @@ function MetadataExtractionLine({
   );
 }
 
+function isChunkingEvent(e: RunEvent): boolean {
+  return (
+    e.stage === "ingestion" &&
+    e.operation === "chunking" &&
+    e.kind === "status"
+  );
+}
+
+function ChunkingLine({
+  event,
+  auditLanguage,
+}: {
+  event: RunEvent;
+  auditLanguage: AppLanguage;
+}) {
+  const isRtl = auditLanguage === "fa";
+  const prefix = "[ingestion:chunking] ";
+  const renderMulti = (
+    template: string,
+    tokens: ReadonlyArray<{ token: string; value: string; dir: "ltr" | "rtl" }>,
+  ) => {
+    const nodes: Array<ReactElement | string> = [];
+    let rest = template;
+    let keyIdx = 0;
+    while (rest.length > 0) {
+      let earliestPos = -1;
+      let matched: { token: string; value: string; dir: "ltr" | "rtl" } | null = null;
+      for (const entry of tokens) {
+        const pos = rest.indexOf(entry.token);
+        if (pos !== -1 && (earliestPos === -1 || pos < earliestPos)) {
+          earliestPos = pos;
+          matched = entry;
+        }
+      }
+      if (!matched || earliestPos === -1) {
+        nodes.push(rest);
+        break;
+      }
+      if (earliestPos > 0) {
+        nodes.push(rest.slice(0, earliestPos));
+      }
+      nodes.push(
+        <bdi key={keyIdx++} dir={matched.dir}>
+          {matched.value}
+        </bdi>,
+      );
+      rest = rest.slice(earliestPos + matched.token.length);
+    }
+    return <>{nodes}</>;
+  };
+
+  let content: ReactElement;
+  const sizes = Array.isArray(event.chunk_sizes)
+    ? event.chunk_sizes.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+    : [];
+  if (event.phase === "started") {
+    content = <>{translate(auditLanguage, "ui.ingestion.chunkingStarted")}</>;
+  } else if (event.phase === "completed") {
+    const hasCount = typeof event.chunk_count === "number" && Number.isFinite(event.chunk_count);
+    const hasTotal =
+      typeof event.total_chunk_chars === "number" && Number.isFinite(event.total_chunk_chars);
+    if (hasCount && sizes.length > 0 && hasTotal) {
+      content = renderMulti(
+        translate(auditLanguage, "ui.ingestion.chunkingCompletedDetailed"),
+        [
+          { token: "{count}", value: String(event.chunk_count), dir: "ltr" },
+          { token: "{sizes}", value: sizes.join(", "), dir: "ltr" },
+          { token: "{total}", value: String(event.total_chunk_chars), dir: "ltr" },
+        ],
+      );
+    } else if (hasCount) {
+      content = renderMulti(
+        translate(auditLanguage, "ui.ingestion.chunkingCompleted"),
+        [{ token: "{count}", value: String(event.chunk_count), dir: "ltr" }],
+      );
+    } else {
+      content = <>{translate(auditLanguage, "ui.substep.chunking")}</>;
+    }
+  } else if (event.phase === "failed") {
+    const hasCode = Boolean(
+      event.error_code &&
+        Object.prototype.hasOwnProperty.call(ERROR_CODE_TO_KEY, event.error_code),
+    );
+    const codeKey = hasCode ? ERROR_CODE_TO_KEY[event.error_code!] : undefined;
+    const reason = codeKey
+      ? translate(auditLanguage, codeKey)
+      : translate(auditLanguage, "ingestion.error.chunking_failed");
+    content = renderMulti(
+      translate(auditLanguage, "ui.ingestion.chunkingFailed"),
+      [{ token: "{reason}", value: reason, dir: isRtl ? "rtl" : "ltr" }],
+    );
+  } else {
+    content = <>{event.phase || event.kind}</>;
+  }
+
+  return (
+    <span
+      className="ev-body"
+      data-testid="chunking-line"
+      data-phase={event.phase || undefined}
+      data-chunk-count={typeof event.chunk_count === "number" ? String(event.chunk_count) : undefined}
+      data-chunk-sizes={sizes.length > 0 ? sizes.join(",") : undefined}
+      dir={isRtl ? "rtl" : "ltr"}
+    >
+      <bdi dir="ltr">{prefix}</bdi>
+      {content}
+    </span>
+  );
+}
+
 function OllamaRuntimeLine({ event, auditLanguage }: { event: RunEvent; auditLanguage: AppLanguage }) {
   const status = event.runtime_status || "";
   const model = event.model || "—";
@@ -988,6 +1098,8 @@ export function CurrentAudit() {
                   <ParsingLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isMetadataExtractionEvent(e) ? (
                   <MetadataExtractionLine event={e} auditLanguage={state.auditLanguage} />
+                ) : isChunkingEvent(e) ? (
+                  <ChunkingLine event={e} auditLanguage={state.auditLanguage} />
                 ) : e.operation === "ollama_runtime" ? (
                   <OllamaRuntimeLine event={e} auditLanguage={state.auditLanguage} />
                 ) : isLlmSynthesisLifecycleEvent(e) ? (

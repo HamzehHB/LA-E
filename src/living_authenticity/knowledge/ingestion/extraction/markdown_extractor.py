@@ -46,6 +46,26 @@ def _orig_span(span_list, idx, length):
     return start, end
 
 
+def _is_colon_label_line(text: str, label: str) -> bool:
+    """Return True if the first non-empty line is a colon label matching ``label``.
+
+    ATX headings (starting with ``#``) never match.
+    """
+    if not text or not label:
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            return False
+        if ":" not in stripped:
+            return False
+        head = stripped.split(":", 1)[0]
+        return _norm(head) == _norm(label.rstrip(":"))
+    return False
+
+
 def _strip_label_line(body: str, label: str) -> str:
     """Remove the leading label line (e.g. "Observation:") from a section body.
 
@@ -79,6 +99,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
         parser=None,
         metadata=None,
         input_provenance=None,
+        chunks=None,
         **kwargs,
     ):
         if not cleaned_text.strip():
@@ -89,6 +110,16 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
         input_hash = getattr(input_provenance, "input_hash", "") or (
             metadata.get("input_hash", "") if isinstance(metadata, dict) else ""
         )
+        if chunks is not None:
+            return self._from_chunks(
+                source,
+                original_text,
+                cleaned_text,
+                normalized_text,
+                chunks,
+                input_id=input_id,
+                input_hash=input_hash,
+            )
         if parsed is not None and parser is not None:
             units = self._from_parsed(
                 source, original_text, cleaned_text, normalized_text, parser,
@@ -100,6 +131,82 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
             source, original_text, cleaned_text, normalized_text,
             input_id=input_id, input_hash=input_hash,
         )
+
+    def _from_chunks(
+        self,
+        source,
+        original_text,
+        cleaned_text,
+        normalized_text,
+        chunks,
+        input_id="",
+        input_hash="",
+    ):
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            Chunk,
+            project_cleaned_span_to_original,
+            project_normalized_span_to_cleaned,
+        )
+
+        norm_source = normalized_text if normalized_text is not None else cleaned_text
+        units = []
+        pos = 0
+        for item in chunks:
+            if not isinstance(item, Chunk):
+                continue
+            label = item.section or ""
+            section_kind = getattr(item, "section_kind", "") or ""
+            if label and _norm(label) in _METADATA_LABELS:
+                if section_kind == "colon_label":
+                    continue
+                if section_kind != "heading" and _is_colon_label_line(item.text, label):
+                    continue
+            norm_body = item.text.strip()
+            if not norm_body:
+                continue
+            # Single deterministic text-source rule: project normalized chunk span back to
+            # cleaned_text so short single-chunk notes keep exact baseline unit IDs
+            # (preserving double spaces, NFC, LF, and Persian ZWNJ).
+            proj = project_normalized_span_to_cleaned(
+                cleaned_text,
+                norm_source,
+                item.start_offset,
+                item.end_offset,
+            )
+            if proj is not None:
+                c_start, c_end = proj
+                cleaned_body = cleaned_text[c_start:c_end].strip()
+                orig_proj = (
+                    project_cleaned_span_to_original(original_text, cleaned_text, c_start, c_end)
+                    if original_text
+                    else None
+                )
+                orig_body = (
+                    original_text[orig_proj[0]:orig_proj[1]].strip()
+                    if orig_proj is not None
+                    else cleaned_body
+                )
+            else:
+                cleaned_body = norm_body
+                orig_body = cleaned_body
+            if not cleaned_body:
+                continue
+            chunk_units = self._split(
+                source,
+                orig_body,
+                norm_body,
+                cleaned_body,
+                label,
+                pos,
+                "labeled_section" if label else "paragraph_fallback",
+                input_id=input_id,
+                input_hash=input_hash,
+                chunk_id=item.chunk_id,
+            )
+            for u in chunk_units:
+                units.append(u)
+                pos += 1
+        return units
 
     def _from_parsed(self, source, original_text, cleaned_text, normalized_text, parser,
                      input_id="", input_hash=""):
@@ -130,11 +237,13 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
                 pos += 1
         return units
 
-    def _split(self, source, orig, norm_sec, body, label, pos,
-               input_id="", input_hash=""):
+    def _split(self, source, orig, norm_sec, body, label, pos, default_basis="labeled_section",
+               input_id="", input_hash="", chunk_id=""):
         body = _strip_label_line(body, label)
         orig_body = _strip_label_line(orig, label) if orig else body
         norm_body = _strip_label_line(norm_sec, label) if norm_sec else body
+        if not body.strip():
+            return []
         blks = _blocks(body)
         if len(blks) > 1:
             orig_blks = _blocks(orig_body)
@@ -150,6 +259,7 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
                     "section_sub_idea",
                     input_id=input_id,
                     input_hash=input_hash,
+                    chunk_id=chunk_id,
                 )
                 for k, b in enumerate(blks)
             ]
@@ -168,12 +278,13 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
                     "independent_list_items",
                     input_id=input_id,
                     input_hash=input_hash,
+                    chunk_id=chunk_id,
                 )
                 for k, it in enumerate(items)
             ]
         return [self._unit(
-            source, orig_body, norm_body, body, label, pos, "labeled_section",
-            input_id=input_id, input_hash=input_hash,
+            source, orig_body, norm_body, body, label, pos, default_basis,
+            input_id=input_id, input_hash=input_hash, chunk_id=chunk_id,
         )]
 
     def _from_blocks(self, source, original_text, cleaned_text, normalized_text,
@@ -214,10 +325,10 @@ class MarkdownKnowledgeExtractor(KnowledgeUnitExtractor):
 
     @staticmethod
     def _unit(source, orig, norm, body, label, pos, basis,
-              input_id="", input_hash=""):
+              input_id="", input_hash="", chunk_id=""):
         return KnowledgeUnit(
             id=make_unit_id(source, pos, body), source=source,
             original_text=orig if orig else body, cleaned_text=body,
             normalized_text=norm if norm else body, meaning=body, context=label or "",
             proposed_type="", position=pos, boundary_basis=basis,
-            input_id=input_id, input_hash=input_hash)
+            input_id=input_id, input_hash=input_hash, chunk_id=chunk_id)

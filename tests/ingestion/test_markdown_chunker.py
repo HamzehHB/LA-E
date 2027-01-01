@@ -36,26 +36,26 @@ PERSIAN_NOTE = (
 )
 
 
-def test_markdown_chunker_splits_labeled_sections():
-    chunker = MarkdownChunker()
-    sections = chunker.split(ENGLISH_NOTE)
+def test_markdown_chunker_excludes_metadata_and_keeps_content_sections():
+    sections = MarkdownChunker().split(ENGLISH_NOTE)
 
-    assert len(sections) >= 2
-    assert any(section.startswith("Observation:") for section in sections)
-    assert any(section.startswith("Relations:") for section in sections)
-    assert any("[[Peace]]" in section for section in sections)
+    assert len(sections) == 1
+    assert sections[0].startswith("Observation:")
+    assert not any(section.startswith("Relations:") for section in sections)
+    assert not any(section.startswith("Tags:") for section in sections)
+    assert not any(section.startswith("Origin:") for section in sections)
+    assert not any(section.startswith("Questions:") for section in sections)
 
 
-def test_markdown_chunker_supports_persian_zwnj_labels():
+def test_markdown_chunker_supports_persian_zwnj_labels_and_excludes_relations():
     assert "\u200c" in PERSIAN_NOTE
 
     sections = MarkdownChunker().split(PERSIAN_NOTE)
 
-    assert len(sections) == 3
+    assert len(sections) == 2
     assert sections[0].startswith("مشاهده مطرح\u200cشده:")
     assert sections[1].startswith("نمونه\u200cهای مطرح\u200cشده:")
-    assert sections[2].startswith("ارتباطات:")
-    assert "[[سیستم بقا]]" in sections[2]
+    assert not any(section.startswith("ارتباطات:") for section in sections)
 
 
 def test_markdown_chunker_keeps_url_lines_inside_sections():
@@ -69,14 +69,14 @@ def test_markdown_chunker_keeps_url_lines_inside_sections():
 
     sections = MarkdownChunker().split(note)
 
-    assert len(sections) == 2
+    assert len(sections) == 1
     assert "https://example.com" in sections[0]
-    assert sections[1].startswith("Origin:")
+    assert not any(section.startswith("Origin:") for section in sections)
 
 
 def test_markdown_chunker_does_not_split_on_bare_url_lines():
     note = (
-        "Origin:\n"
+        "Observation:\n"
         "https://example.com/source\n"
         "Personal observation.\n"
     )

@@ -860,4 +860,38 @@ describe("SSE CRLF chunk-boundary parsing", () => {
       });
     }
   });
+
+  it("parseSseFrame preserves chunking privacy-safe summary fields", () => {
+    const payload = {
+      seq: 21,
+      run_seq: 7,
+      kind: "status",
+      run_id: "r-chunk",
+      stage: "ingestion",
+      operation: "chunking",
+      phase: "completed",
+      chunk_count: 2,
+      chunk_sizes: [120, 85],
+      min_chunk_chars: 85,
+      max_chunk_chars: 120,
+      total_chunk_chars: 205,
+      oversized_chunk_count: 0,
+      overlap_chars: 0,
+      message: "ok",
+      timestamp: "2026-12-31T00:00:00Z",
+    };
+    const parsed = parseSseFrame(`id: 21\nevent: message\ndata: ${JSON.stringify(payload)}`);
+    expect(parsed.type).toBe("event");
+    if (parsed.type === "event") {
+      expect(parsed.event).toMatchObject({
+        operation: "chunking",
+        phase: "completed",
+        chunk_count: 2,
+        chunk_sizes: [120, 85],
+        total_chunk_chars: 205,
+        oversized_chunk_count: 0,
+        overlap_chars: 0,
+      });
+    }
+  });
 });

@@ -399,6 +399,7 @@ class Launcher:
         self._audit_language = "en"
         self._live_metadata_note: tuple[str, Any] | None = None
         self._live_metadata_staging_language: str = "en"
+        self._live_chunk_preview: tuple[str, tuple[Any, ...], str] | None = None
         self._paused_run: dict[str, Any] | None = None
         self._pending_approval = None
         self._pending_consent = None
@@ -1372,6 +1373,7 @@ class Launcher:
             run_id = "run-" + uuid.uuid4().hex[:12]
             self._active_run_id = run_id
             self._live_metadata_note = None
+            self._live_chunk_preview = None
         return self._dispatch_run(
             run_id=run_id,
             input_text=input_text,
@@ -1503,6 +1505,7 @@ class Launcher:
                     if not self._active_run_id:
                         self._active_run_id = run_id
                     self._live_metadata_note = None
+                    self._live_chunk_preview = None
                     self._live_metadata_staging_language = (
                         "fa" if staging_language == "fa" else "en"
                     )
@@ -1846,6 +1849,9 @@ class Launcher:
             from src.living_authenticity.knowledge.ingestion.cleaning.normalizer import (
                 NormalizationError,
             )
+            from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+                ChunkingError,
+            )
             from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
                 MetadataExtractionError,
             )
@@ -1873,17 +1879,22 @@ class Launcher:
             is_missing_meta_provenance = (
                 is_metadata_error and exc.error_code == "missing_input_provenance"
             )
+            is_chunking_error = isinstance(exc, ChunkingError)
+            is_chunking_empty = (
+                is_chunking_error and exc.error_code == "chunking_empty_content"
+            )
             is_stage2_error = (
                 is_reader_error
                 or is_cleaning_error
                 or is_normalization_error
                 or is_parsing_error
                 or is_metadata_error
+                or is_chunking_error
             )
             diag_stage = "ingestion" if is_stage2_error else "infrastructure"
             diag_cat = (
                 "validation_failed"
-                if (is_reader_selection_error or is_missing_meta_provenance)
+                if (is_reader_selection_error or is_missing_meta_provenance or is_chunking_empty)
                 else "operational_error"
             )
             safe_stop_reason, safe_errors = safe_exception_diagnostic(
@@ -1962,6 +1973,19 @@ class Launcher:
                 )
                 rec_selected_reader = exc.reader_id or ""
                 stage2_halt_tag = f"stage2_halt:{exc.operation or 'metadata_extraction'}"
+                failed_stage = "ingestion"
+                recovery_opts = ["retry", "stop"]
+            elif is_chunking_error:
+                is_core_error = False
+                is_safety_path_error = False
+                err_cat = exc.error_code or "chunking_failed"
+                rec_terminal_outcome = (
+                    "validation_failed"
+                    if is_chunking_empty
+                    else "infrastructure_error"
+                )
+                rec_selected_reader = exc.reader_id or ""
+                stage2_halt_tag = f"stage2_halt:{exc.operation or 'chunking'}"
                 failed_stage = "ingestion"
                 recovery_opts = ["retry", "stop"]
             elif isinstance(exc, AdapterError) and exc.error_code:
@@ -3152,11 +3176,19 @@ class Launcher:
             self._sink(fail_ev)
             raise
         note_meta_obj = getattr(ingestion, "note_metadata", None)
+        chunk_records_obj = getattr(ingestion, "chunk_records", None)
         if note_meta_obj is not None:
             with self._lock:
                 self._live_metadata_note = (run_id, note_meta_obj)
                 self._live_metadata_staging_language = (
                     "fa" if staging_language == "fa" else "en"
+                )
+        if isinstance(chunk_records_obj, (list, tuple)) and chunk_records_obj:
+            with self._lock:
+                self._live_chunk_preview = (
+                    run_id,
+                    tuple(chunk_records_obj),
+                    "fa" if staging_language == "fa" else "en",
                 )
         self._sink(
             {
@@ -4513,6 +4545,7 @@ class Launcher:
                 if self._live_metadata_staging_language == "fa"
                 else "en"
             )
+            live_chunk_snap = self._live_chunk_preview
             pending_sync = self._pending_vault_sync
             pending_sync_snap = None
             if pending_sync is not None:
@@ -4553,6 +4586,47 @@ class Launcher:
             except Exception:
                 metadata_preview = None
 
+        chunk_preview: dict[str, Any] | None = None
+        if live_chunk_snap is not None:
+            cp_run_id, cp_chunks, cp_lang = live_chunk_snap
+            try:
+                from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+                    Chunk as _Chunk,
+                )
+
+                def _detect_dir(text: str, fallback: str) -> str:
+                    for ch in text:
+                        code = ord(ch)
+                        if (
+                            0x0590 <= code <= 0x08FF
+                            or 0xFB1D <= code <= 0xFDFF
+                            or 0xFE70 <= code <= 0xFEFF
+                        ):
+                            return "rtl"
+                        if ch.isalpha():
+                            return "ltr"
+                    return "rtl" if fallback == "fa" else "ltr"
+
+                items: list[dict[str, Any]] = []
+                for c in cp_chunks:
+                    if isinstance(c, _Chunk):
+                        items.append({
+                            "chunk_id": c.chunk_id,
+                            "position": c.position,
+                            "section": c.section,
+                            "char_count": c.char_count,
+                            "dir": _detect_dir(c.text, cp_lang),
+                            "text": c.text,
+                        })
+                if items:
+                    chunk_preview = {
+                        "run_id": cp_run_id,
+                        "chunk_count": len(items),
+                        "items": items,
+                    }
+            except Exception:
+                chunk_preview = None
+
         return {
             "app": APP_NAME,
             "version": VERSION,
@@ -4572,6 +4646,7 @@ class Launcher:
             "paused_run": paused_run_snap,
             "pending_sync_approval": pending_sync_snap,
             "metadata_preview": metadata_preview,
+            "chunk_preview": chunk_preview,
         }
 
     def update_config(self, updates: dict) -> dict:
@@ -5871,6 +5946,7 @@ class Launcher:
         """Shut down background monitor threads and any app-started Ollama process."""
         with self._lock:
             self._live_metadata_note = None
+            self._live_chunk_preview = None
         session_inst = getattr(self, "_vault_sync_session_instance", None)
         if session_inst is not None and session_inst is not _UNSET_SYNC_SESSION:
             session_inst.close()

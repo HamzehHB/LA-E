@@ -5,3 +5,4 @@ bge_m3:
   dimension: 1024
   normalize: true
   batch_size: 16
+  max_chunk_chars: 1600

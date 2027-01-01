@@ -139,8 +139,8 @@ flowchart TD
     S2 --> S3["3. Cleaning<br/><code>cleaning</code>"]
     S3 --> S4["4. Normalization<br/><code>normalization</code>"]
     S4 --> S5["5. Parsing<br/><code>parsing</code>"]
-    S5 --> S6["6. Chunking<br/><code>chunking</code>"]
-    S6 --> S7["7. Metadata Extraction<br/><code>metadata_extraction</code>"]
+    S5 --> S6["6. Metadata Extraction<br/><code>metadata_extraction</code>"]
+    S6 --> S7["7. Chunking<br/><code>chunking</code>"]
     S7 --> S8["8. Knowledge Unit Extraction<br/><code>extraction</code>"]
 ```
 
@@ -160,18 +160,14 @@ flowchart TD
 5. **Parsing (`parsing`):**
    * Parses frontmatter YAML, markdown headings, wiki-links (`[[...]]`), and tags (`#...`).
    * Emits `status` event: `note_type`, `relations_count`, `tags_count`, `run_id`.
-6. **Chunking (`chunking`):**
-   * Operates on cleaned and normalized content (`text_for_analysis`).
-   * When a chunker accepts `parsed` or `**kwargs`, the parsed AST is passed (`chunker.split(text_for_analysis, parsed=parsed)`).
-   * Legacy or third-party chunkers with `split(text)` receive only `text_for_analysis`.
-   * When parsing is optional or yields no parsed structure (e.g. plain text), chunking proceeds normally on `text_for_analysis`.
-   * **Dual Architectural Role of Chunking:**
-     1. *One-Input-to-Multiple-Outputs Decomposition:* Enables a single complex input containing multiple distinct ideas to decompose into multiple independent `KnowledgeUnit`s and downstream outputs.
-     2. *Multi-Modal Retrieval Readiness:* Provides bounded, coherent segments essential for **lexical**, **semantic**, and future **hybrid** retrieval.
-   * Emits `status` event: `chunk_count`, `chunker`, `run_id`.
-7. **Metadata Extraction (`metadata_extraction`):**
-   * Extracts structured source and input metadata (`source`, `file_name`, `extension`, `reader`, `chunk_count`, `input_id`, `input_hash`).
-   * Emits `status` event: `source`, `reader`, `run_id`.
+6. **Metadata Extraction (`metadata_extraction`):**
+   * Extracts structured source and note metadata (`NoteMetadata`: `input_id`, `input_hash`, `source_type`, `reader_id`, `title`, `relations`, `tags`, `origin_kind`, `origin_source`, `registration_date`, `related_concepts`, `alternative_title`, `open_questions`, with `chunk_count=None` until Chunking completes).
+   * Emits privacy-safe `status` event (presence booleans, counts, `origin_kind`, `pending_fields` — never raw text or titles).
+7. **Chunking (`chunking`):**
+   * Runs after Metadata Extraction on cleaned/normalized content (`text_for_analysis`), excluding YAML frontmatter, metadata sections, and open questions.
+   * Splits structurally (headings/labeled sections -> paragraphs -> lines/list items -> EN/FA sentences -> whitespace) while keeping words, `[[links]]`, fenced code blocks, and ZWNJ intact, with overlap `0` and single configured `max_chunk_chars` (`Config/models.yaml`).
+   * Updates `NoteMetadata.chunk_count` strictly through `complete_metadata(note_metadata, "chunking", {"chunk_count": len(chunk_records)})`.
+   * Emits privacy-safe `status` event: `chunk_count`, `chunk_sizes`, `min_chunk_chars`, `max_chunk_chars`, `total_chunk_chars`, `oversized_chunk_count`, `chunker`, `run_id`.
 8. **Knowledge Unit Extraction & Provenance Recording (`extraction`):**
    * Constructs structured, non-authoritative analytical `KnowledgeUnit` instances (analytical representation only; never authoritative knowledge or state mutation).
    * Preserves `input_id` and `input_hash` provenance directly on each unit and within `IngestionResult.metadata` without conflating input-level hashes with unit-level content hashes.

@@ -249,7 +249,31 @@ def load_models(config_dir: Path | str | None = None) -> dict:
             f"'{active}.batch_size' must be a positive integer."
         )
 
+    if "max_chunk_chars" in model:
+        max_chunk_chars = model.get("max_chunk_chars")
+        if (
+            not isinstance(max_chunk_chars, int)
+            or isinstance(max_chunk_chars, bool)
+            or max_chunk_chars <= 0
+        ):
+            raise ConfigError(
+                f"Invalid configuration in {source}: "
+                f"'{active}.max_chunk_chars' must be a positive integer."
+            )
+
     return data
+
+
+def get_max_chunk_chars(models: dict | None = None, default: int = 1600) -> int:
+    """Return the single configured ``max_chunk_chars`` limit for the active embedding model."""
+    data = models if isinstance(models, dict) else MODELS
+    embedding = data.get("embedding") if isinstance(data, dict) else None
+    active = embedding.get("active") if isinstance(embedding, dict) else None
+    model = data.get(active) if (isinstance(data, dict) and isinstance(active, str)) else None
+    val = model.get("max_chunk_chars") if isinstance(model, dict) else None
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return int(default)
 
 
 def load_llm(config_dir: Path | str | None = None) -> dict:

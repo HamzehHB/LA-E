@@ -202,6 +202,23 @@ export interface MetadataPreview {
   rendered_block: string;
 }
 
+/** @category transport — single ephemeral read-only chunk item */
+export interface ChunkPreviewItem {
+  chunk_id: string;
+  position: number;
+  section: string;
+  char_count: number;
+  dir: "ltr" | "rtl";
+  text: string;
+}
+
+/** @category transport — ephemeral read-only chunk preview from backend */
+export interface ChunkPreview {
+  run_id: string;
+  chunk_count: number;
+  items: ChunkPreviewItem[];
+}
+
 /** @category transport — GET /api/state response */
 export interface StateResponse {
   app: string;
@@ -246,6 +263,7 @@ export interface StateResponse {
   } | null;
   pending_sync_approval?: PendingSyncApprovalInfo | null;
   metadata_preview?: MetadataPreview | null;
+  chunk_preview?: ChunkPreview | null;
 }
 
 /** @category transport — Vault change diff */
@@ -481,6 +499,13 @@ export interface RunEvent {
   has_open_questions?: boolean;
   open_questions_count?: number;
   chunk_count?: number | null;
+  chunk_sizes?: number[];
+  min_chunk_chars?: number;
+  max_chunk_chars?: number;
+  total_chunk_chars?: number;
+  max_chunk_chars_limit?: number;
+  oversized_chunk_count?: number;
+  overlap_chars?: number;
   pending_fields?: string[];
   resumed_from_run_id?: string;
   input_hash?: string;

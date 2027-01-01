@@ -181,6 +181,7 @@ export function ProcessingResult() {
     pendingSyncApproval,
     liveDecideVaultSync,
     liveMetadataPreview,
+    liveChunkPreview,
   } = useStore();
 
   const t = (k: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
@@ -1030,6 +1031,76 @@ export function ProcessingResult() {
             >
               {liveMetadataPreview.rendered_block}
             </pre>
+          </div>
+        )}
+      {liveChunkPreview &&
+        liveChunkPreview.items.length > 0 &&
+        (!state.run.run_id || liveChunkPreview.run_id === state.run.run_id) && (
+          <div
+            className="chunk-preview-card"
+            data-testid="chunk-preview"
+            aria-label={t("ui.chunkPreview.title")}
+            style={{
+              marginTop: "0.75rem",
+              padding: "0.75rem",
+              borderRadius: "6px",
+              border: "1px solid var(--border-color, #444)",
+              background: "var(--card-bg, rgba(255,255,255,0.03))",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "0.5rem",
+                marginBottom: "0.5rem",
+                flexWrap: "wrap",
+              }}
+            >
+              <strong data-testid="chunk-preview-title">
+                {t("ui.chunkPreview.title")} ({liveChunkPreview.chunk_count})
+              </strong>
+              <span className="badge-chip" data-testid="chunk-preview-badge">
+                {t("ui.chunkPreview.readOnlyBadge")}
+              </span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+              {liveChunkPreview.items.map((item) => (
+                <div
+                  key={item.chunk_id || item.position}
+                  data-testid="chunk-preview-item"
+                  style={{
+                    padding: "0.5rem",
+                    borderRadius: "4px",
+                    border: "1px solid var(--border-color, #333)",
+                  }}
+                >
+                  <div
+                    className="muted"
+                    style={{ fontSize: "0.75rem", marginBottom: "0.25rem" }}
+                  >
+                    {t("ui.chunkPreview.chunkMeta", {
+                      index: item.position + 1,
+                      chars: item.char_count,
+                    })}
+                    {item.section ? ` · ${item.section}` : ""}
+                  </div>
+                  <pre
+                    data-testid="chunk-preview-item-text"
+                    dir={item.dir}
+                    style={{
+                      margin: 0,
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    {item.text}
+                  </pre>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

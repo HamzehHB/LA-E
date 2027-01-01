@@ -11,32 +11,16 @@ PERSIAN_NOTE = """
 - تجربه آرامش با احساس اتلاف وقت اشتباه گرفته می‌شود.
 - فرد حتی در نبود فشار یا وظیفه بیرونی برای خود تنش ایجاد می‌کند.
 - نبود دغدغه ممکن است به جای آرامش، احساس بی‌قراری ایجاد کند.
-
-ارتباطات:
-[[سیستم بقا]]
-[[سیستم آرامش]]
-
-#peace
-#survival
-
-Origin:
-مشاهده مبتنی بر تجربه شخصی و فرهنگی 2025/05/12
-
-وضعیت:
-مستقل
-
-تعارض با مدل فعلی:
-ندارد
-
-سؤال‌های باز:
-چگونه می‌توان توانایی تجربه آرامش در امور ساده را بازآموخت و بر بینش شخص تاثیر گذاشت؟
 """
 
 
-def test_paragraph_chunker_splits_on_blank_lines():
+def test_paragraph_chunker_packs_short_single_section_and_splits_when_limited():
     chunker = ParagraphChunker()
-    chunks = chunker.split(PERSIAN_NOTE)
+    short_chunks = chunker.chunk(PERSIAN_NOTE, max_chunk_chars=1600)
+    assert len(short_chunks) == 1
+    assert "مشاهده مطرح‌شده" in short_chunks[0].text
+    assert "نمونه‌های مطرح‌شده" in short_chunks[0].text
 
-    assert len(chunks) >= 2
-    assert any("مشاهده مطرح‌شده" in chunk for chunk in chunks)
-    assert any("[[سیستم بقا]]" in chunk for chunk in chunks)
+    limited_chunks = chunker.chunk(PERSIAN_NOTE, max_chunk_chars=220)
+    assert len(limited_chunks) >= 2
+    assert all(c.char_count <= 220 for c in limited_chunks)

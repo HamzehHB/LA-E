@@ -195,6 +195,126 @@ _KNOWN_LABELS = (
     | _ADDITIONAL_LABELS
 )
 
+# Metadata sections whose extent is bounded by the shared value-end rule
+# (see ``_metadata_value_end``). Content labels keep running to the next label.
+_METADATA_SECTION_LABELS = (
+    _RELATION_LABELS
+    | _TAG_LABELS
+    | _ORIGIN_LABELS
+    | _REGISTRATION_DATE_LABELS
+    | _RELATED_CONCEPT_LABELS
+    | _ALTERNATIVE_TITLE_LABELS
+    | _QUESTION_LABELS
+    | _STATUS_LABELS
+    | _CONFLICT_LABELS
+)
+_SINGLE_VALUE_LINE_LABELS = _ORIGIN_LABELS | _REGISTRATION_DATE_LABELS
+
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•+]|\d+[.)])[ \t]+\S")
+_LINK_LINE_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*•+]|\d+[.)])[ \t]+)?(?:\[\[[^\[\]\n]+\]\][ \t,;،]*)+$"
+)
+_TAG_LINE_RE = re.compile(r"^[ \t]*#[^\s#]+(?:[ \t]+#[^\s#]+)*[ \t]*$")
+
+
+def _matches_metadata_value_shape(key: str, line: str) -> bool:
+    """Return True if ``line`` (after a blank line) still belongs to metadata ``key``."""
+    stripped = line.strip()
+    if key in _RELATION_LABELS:
+        return bool(_LINK_LINE_RE.match(stripped) or _LIST_ITEM_RE.match(stripped))
+    if key in _TAG_LABELS:
+        return bool(_TAG_LINE_RE.match(stripped))
+    if key in _QUESTION_LABELS:
+        return stripped.endswith(("?", "؟"))
+    if key in _CONFLICT_LABELS:
+        return stripped.startswith("[[")
+    return False
+
+
+def _metadata_value_end(
+    text: str,
+    masked: str,
+    match: re.Match[str],
+    section_end: int,
+) -> int:
+    """Shared rule: return the offset where a metadata section's values end.
+
+    1. The first contiguous block after the label belongs to the section.
+    2. An ATX heading (or a fenced code block) always ends it; a new label
+       already ends it via ``section_end``.
+    3. After a blank line, each following line continues the section only if
+       it matches that label's value shape (``_matches_metadata_value_shape``).
+    4. Origin and registration date take exactly one value line.
+
+    Content (non-metadata) labels return ``section_end`` unchanged.
+    """
+    key = _normalize_label(match.group("label"))
+    if key not in _METADATA_SECTION_LABELS:
+        return section_end
+    single = key in _SINGLE_VALUE_LINE_LABELS
+    has_inline = bool((match.group("rest") or "").strip())
+
+    pos = match.end()
+    if pos < section_end and text[pos] == "\n":
+        pos += 1
+    if single and has_inline:
+        return min(pos, section_end)
+
+    seen_value = has_inline
+    after_blank = False
+    shape_mode = False
+    while pos < section_end:
+        nl = text.find("\n", pos, section_end)
+        line_end = section_end if nl == -1 else nl
+        next_start = section_end if nl == -1 else nl + 1
+        orig_line = text[pos:line_end]
+        masked_line = masked[pos:line_end]
+        if not orig_line.strip():
+            if seen_value:
+                after_blank = True
+            pos = next_start
+            continue
+        if not masked_line.strip() or HEADING_PATTERN.match(masked_line):
+            return pos
+        if not seen_value:
+            seen_value = True
+            if single:
+                return next_start
+        elif after_blank or shape_mode:
+            if not _matches_metadata_value_shape(key, masked_line):
+                return pos
+            shape_mode = True
+            after_blank = False
+        pos = next_start
+    return section_end
+
+
+def _section_layout(text: str) -> list[tuple[str, int, int, re.Match[str] | None]]:
+    """Single source of section extents for ``parse`` and ``section_boundaries``.
+
+    Returns ``(label, start, end, match)``; unlabeled spans have ``label == ""``
+    and ``match is None``. Text after a metadata section's values becomes an
+    unlabeled span so it is never lost or absorbed into metadata.
+    """
+    matches = _iter_label_matches(text)
+    if not matches:
+        return [("", 0, len(text), None)]
+    masked = _mask_fenced_code_blocks(text)
+    layout: list[tuple[str, int, int, re.Match[str] | None]] = []
+    first = matches[0]
+    if first.start() > 0 and text[: first.start()].strip():
+        layout.append(("", 0, first.start(), None))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        label = match.group("label").strip()
+        value_end = _metadata_value_end(text, masked, match, end)
+        if value_end < end and text[value_end:end].strip():
+            layout.append((label, match.start(), value_end, match))
+            layout.append(("", value_end, end, None))
+        else:
+            layout.append((label, match.start(), end, match))
+    return layout
+
 
 def _iter_label_matches(text: str) -> list[re.Match[str]]:
     """Return matches for recognized canonical Obsidian section headers only.
@@ -253,10 +373,12 @@ class ObsidianParser(BaseParser):
         alternative_title = ""
         registration_date = ""
 
-        unlabeled_prefix = sections[0][1] if sections and sections[0][0] == "" else ""
+        unlabeled_parts: list[str] = []
 
         for label, content in sections:
             if label == "":
+                if content.strip():
+                    unlabeled_parts.append(content.strip())
                 continue
 
             key = _normalize_label(label)
@@ -312,8 +434,8 @@ class ObsidianParser(BaseParser):
             tags = self._extract_tags(non_code_body)
 
         body = "\n\n".join(part for part in body_parts if part)
-        if not body and unlabeled_prefix.strip():
-            body = unlabeled_prefix.strip()
+        if not body and unlabeled_parts:
+            body = "\n\n".join(unlabeled_parts)
 
         additional_notes = "\n\n".join(part for part in additional_parts if part)
         title = self._title_from_body(body)
@@ -381,23 +503,15 @@ class ObsidianParser(BaseParser):
         return headings
 
     def _split_sections(self, text: str) -> list[tuple[str, str]]:
-        matches = _iter_label_matches(text)
-        if not matches:
-            return [("", text)]
-
         sections: list[tuple[str, str]] = []
-        first = matches[0]
-        if first.start() > 0:
-            prefix = text[: first.start()]
-            if prefix.strip():
-                sections.append(("", prefix))
-
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        for label, start, end, match in _section_layout(text):
+            if match is None:
+                sections.append(("", text[start:end]))
+                continue
             rest = match.group("rest") or ""
             following = text[match.end() : end]
             content = rest + (("\n" + following) if following else "")
-            sections.append((match.group("label").strip(), content))
+            sections.append((label, content))
         return sections
 
     def section_boundaries(self, text: str) -> list[tuple[str, int, int]]:
@@ -420,27 +534,10 @@ class ObsidianParser(BaseParser):
 
         _frontmatter, body_offset, _issues = self._extract_leading_frontmatter(text)
         body_source = text[body_offset:]
-        matches = _iter_label_matches(body_source)
-        if not matches:
-            return [("", body_offset, len(text))]
-
-        boundaries: list[tuple[str, int, int]] = []
-        first = matches[0]
-        if first.start() > 0:
-            prefix = body_source[: first.start()]
-            if prefix.strip():
-                boundaries.append(("", body_offset, body_offset + first.start()))
-
-        for index, match in enumerate(matches):
-            start = body_offset + match.start()
-            end = (
-                body_offset + matches[index + 1].start()
-                if index + 1 < len(matches)
-                else len(text)
-            )
-            boundaries.append((match.group("label").strip(), start, end))
-
-        return boundaries
+        return [
+            (label, body_offset + start, body_offset + end)
+            for label, start, end, _match in _section_layout(body_source)
+        ]
 
     def _extract_wikilinks(self, text: str) -> list[str]:
         return [

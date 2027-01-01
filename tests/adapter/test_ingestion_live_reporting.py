@@ -1369,3 +1369,120 @@ def test_live_metadata_preview_follows_staging_language_and_stays_private(
         assert secret_question not in content
     assert list(staging_root.rglob("*.md")) == []
 
+
+def test_live_chunking_summary_privacy_and_ephemeral_preview(tmp_path):
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    secret_body = "private-chunk-preview-marker"
+    text = (
+        "Observation:\n"
+        f"{secret_body} explains deterministic bounded chunking for retrieval readiness.\n"
+    )
+    run_id = "run-chunk-live-privacy"
+    launcher._run_thread(run_id=run_id, input_text=text, mode_value="examples")
+
+    events = [e for e in launcher.events.since(0) if e.get("run_id") == run_id]
+    chunk_done = next(
+        e for e in events
+        if e.get("stage") == "ingestion"
+        and e.get("operation") == "chunking"
+        and e.get("phase") == "completed"
+    )
+    assert chunk_done["chunk_count"] == 1
+    assert isinstance(chunk_done["chunk_sizes"], list)
+    assert chunk_done["oversized_chunk_count"] == 0
+    assert chunk_done["overlap_chars"] == 0
+    assert secret_body not in json.dumps(chunk_done, ensure_ascii=False)
+    for ev in events:
+        assert secret_body not in json.dumps(ev, ensure_ascii=False)
+
+    state = launcher.state()
+    cp = state["chunk_preview"]
+    assert cp is not None
+    assert cp["run_id"] == run_id
+    assert cp["chunk_count"] == 1
+    assert secret_body in cp["items"][0]["text"]
+    assert cp["items"][0]["dir"] == "ltr"
+    assert list(staging_root.rglob("*.md")) == []
+
+
+@pytest.mark.parametrize(
+    "error_code,expected_partition,expected_outcome",
+    [
+        ("chunking_empty_content", "failed", "validation_failed"),
+        ("chunking_failed", "errors", "infrastructure_error"),
+        ("chunking_invalid_output", "errors", "infrastructure_error"),
+        ("chunking_content_loss", "errors", "infrastructure_error"),
+    ],
+)
+def test_live_chunking_error_routing(
+    tmp_path, error_code, expected_partition, expected_outcome
+):
+    from typing import Any, cast
+
+    from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+        ChunkingError,
+    )
+    from src.living_authenticity.knowledge.orchestration import EvidenceFirstPipeline
+
+    audit_root = tmp_path / "audit"
+    staging_root = tmp_path / "staging"
+    audit_root.mkdir()
+    staging_root.mkdir()
+
+    def _pipe_factory(sink):
+        pipe = EvidenceFirstPipeline(stage_observer=sink)
+
+        def _boom(*args, **kwargs):
+            raise ChunkingError(
+                "Chunking stopped because the main text is empty."
+                if error_code == "chunking_empty_content"
+                else "sanitized chunking error",
+                error_code=error_code,
+                source_type="chat_input",
+                reader_id="chat_input_reader",
+                reader_class="ChatInputReader",
+            )
+
+        pipe.ingestion._execute_chunking = cast(Any, _boom)
+        return pipe
+
+    launcher = Launcher(
+        paths={
+            "audit": {"root": str(audit_root)},
+            "staging": {"root": str(staging_root)},
+        },
+        pipeline_factory=_pipe_factory,
+        llm_config={"llm": {"provider": "disabled"}},
+    )
+    run_id = f"run-chunk-route-{error_code}"
+    launcher._run_thread(
+        run_id=run_id,
+        input_text="Observation:\nTesting adapter error routing for chunking failures.",
+        mode_value="examples",
+    )
+
+    audit_file = audit_root / expected_partition / "audit.jsonl"
+    assert audit_file.exists()
+    records = [
+        json.loads(line)
+        for line in audit_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rec = next(r for r in records if r.get("run_id") == run_id)
+    assert rec["terminal_outcome"] == expected_outcome
+    assert rec["validation_result"] == error_code
+    assert rec["selected_reader"] == "chat_input_reader"
+    assert "stage2_halt:chunking" in rec["provenance"]
+
+

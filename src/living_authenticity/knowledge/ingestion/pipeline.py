@@ -6,6 +6,16 @@ from pathlib import Path
 import threading
 from typing import Any, NoReturn
 
+from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+    DEFAULT_MAX_CHUNK_CHARS,
+    Chunk,
+    ChunkingAuditSummary,
+    ChunkingError,
+    ChunkingResult,
+    build_chunking_audit_summary,
+    make_chunk_record,
+    verify_chunking_preservation,
+)
 from src.living_authenticity.knowledge.ingestion.chunking.chunker_registry import (
     ChunkerRegistry,
 )
@@ -73,6 +83,7 @@ class IngestionResult:
     metadata: dict
     classifications: list[ClassificationResult] = field(default_factory=list)
     note_metadata: NoteMetadata | None = None
+    chunk_records: list[Chunk] = field(default_factory=list)
 
 
 class IngestionPipeline:
@@ -120,6 +131,7 @@ class IngestionPipeline:
         classifier: KnowledgeUnitClassifier | None = None,
         stage_observer: Callable | None = None,
         phased: bool = False,
+        max_chunk_chars: int | None = None,
     ):
         self.reader_registry = reader_registry
         self.chunker_registry = chunker_registry
@@ -131,6 +143,16 @@ class IngestionPipeline:
         self.classifier = classifier
         self.stage_observer = stage_observer
         self.phased = phased
+        if max_chunk_chars is None:
+            try:
+                from Config.settings import get_max_chunk_chars
+                self.max_chunk_chars = get_max_chunk_chars(default=DEFAULT_MAX_CHUNK_CHARS)
+            except Exception:
+                self.max_chunk_chars = DEFAULT_MAX_CHUNK_CHARS
+        elif type(max_chunk_chars) is int and max_chunk_chars > 0:
+            self.max_chunk_chars = max_chunk_chars
+        else:
+            raise ValueError("max_chunk_chars must be a positive integer")
         self._local = threading.local()
         self._last_observer_errors: list[dict] = []
         self._lock = threading.Lock()
@@ -1436,6 +1458,264 @@ class IngestionPipeline:
             registration_date=registration_date,
         )
 
+    def _execute_chunking(
+        self,
+        reading: ReadingResult,
+        text_for_analysis: str,
+        parsed: ParsedNote | None,
+        note_metadata: NoteMetadata,
+        *,
+        kind: str,
+        reader: BaseReader | None = None,
+        reader_id: str = "",
+        interactive_only: bool = False,
+        observer: Callable | None = None,
+        is_phased: bool = False,
+        prov_run_id: str = "",
+        run_errors: list[dict] | None = None,
+    ) -> ChunkingResult:
+        """Execute Stage 2 Chunking with strict privacy, exception isolation, and zero-loss check."""
+        from src.living_authenticity.knowledge.ingestion.chunking.markdown_chunker import (
+            MarkdownChunker,
+        )
+        from src.living_authenticity.knowledge.ingestion.chunking.paragraph_chunker import (
+            ParagraphChunker,
+        )
+
+        reader_name = type(reader).__name__ if reader is not None else reading.reader_class
+        resolved_reader_id = reader_id or reading.reader_id
+        source_type = reading.source_type
+        prov_extra: dict[str, Any] = {}
+        if note_metadata.input_id:
+            prov_extra["input_id"] = note_metadata.input_id
+        if note_metadata.input_hash:
+            prov_extra["input_hash"] = note_metadata.input_hash
+
+        if is_phased:
+            self._emit(
+                observer,
+                "status",
+                "Splitting content into bounded structural chunks",
+                operation="chunking",
+                phase="started",
+                extra={
+                    "reader": reader_name,
+                    "reader_id": resolved_reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                },
+                run_id=prov_run_id,
+                errors_collector=run_errors,
+            )
+
+        def _fail_chunking(
+            message: str,
+            *,
+            error_code: str = "chunking_failed",
+            chunker_name: str = "",
+        ) -> NoReturn:
+            err = ChunkingError(
+                message,
+                error_code=error_code,
+                source_type=source_type,
+                reader_id=resolved_reader_id,
+                reader_class=reader_name,
+            )
+            if is_phased:
+                extra_err: dict[str, Any] = {
+                    "error": str(err),
+                    "error_code": err.error_code,
+                    "reader": reader_name,
+                    "reader_id": resolved_reader_id,
+                    "source_type": source_type,
+                    **prov_extra,
+                }
+                if chunker_name:
+                    extra_err["chunker"] = chunker_name
+                self._emit(
+                    observer,
+                    "status",
+                    f"Chunking failed: {err}",
+                    operation="chunking",
+                    phase="failed",
+                    extra=extra_err,
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise err
+
+        try:
+            chunker = self.chunker_registry.get(kind)
+        except Exception as exc:
+            if is_phased:
+                self._emit(
+                    observer,
+                    "status",
+                    f"Chunking failed: {exc}",
+                    operation="chunking",
+                    phase="failed",
+                    extra={"error": str(exc), "error_code": "chunking_failed", **prov_extra},
+                    run_id=prov_run_id,
+                    errors_collector=run_errors,
+                )
+            raise
+
+        chunker_name = type(chunker).__name__
+        is_builtin = isinstance(chunker, (MarkdownChunker, ParagraphChunker))
+        chunk_records: list[Chunk] = []
+
+        if is_builtin:
+            chunk_exc_type: str | None = None
+            raw_records: Any = None
+            try:
+                raw_records = chunker.chunk(
+                    text_for_analysis,
+                    parsed=parsed,
+                    note_metadata=note_metadata,
+                    max_chunk_chars=self.max_chunk_chars,
+                )
+            except Exception as exc:
+                chunk_exc_type = type(exc).__name__
+            if chunk_exc_type is not None:
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' failed during chunking ({chunk_exc_type})",
+                    error_code="chunking_failed",
+                    chunker_name=chunker_name,
+                )
+            if not isinstance(raw_records, list) or not all(
+                isinstance(c, Chunk) for c in raw_records
+            ):
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' returned invalid chunk output",
+                    error_code="chunking_invalid_output",
+                    chunker_name=chunker_name,
+                )
+            chunk_records = raw_records
+            if not verify_chunking_preservation(text_for_analysis, chunk_records):
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' failed deterministic preservation check",
+                    error_code="chunking_content_loss",
+                    chunker_name=chunker_name,
+                )
+        else:
+            split_fn: Any = None
+            attr_exc_type: str | None = None
+            try:
+                split_fn = getattr(chunker, "split", None)
+            except Exception as exc:
+                attr_exc_type = type(exc).__name__
+            if attr_exc_type is not None:
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' failed during chunking ({attr_exc_type})",
+                    error_code="chunking_failed",
+                    chunker_name=chunker_name,
+                )
+            if not callable(split_fn):
+                _fail_chunking(
+                    f"Configured chunker '{chunker_name}' does not implement callable split()",
+                    error_code="chunking_failed",
+                    chunker_name=chunker_name,
+                )
+            accepts_parsed = False
+            try:
+                sig = inspect.signature(split_fn)
+                params = sig.parameters
+                accepts_parsed = "parsed" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (ValueError, TypeError):
+                accepts_parsed = False
+
+            raw_pieces: Any = None
+            call_exc_type: str | None = None
+            try:
+                if accepts_parsed:
+                    raw_pieces = split_fn(text_for_analysis, parsed=parsed)
+                else:
+                    raw_pieces = split_fn(text_for_analysis)
+            except Exception as exc:
+                if not interactive_only:
+                    if is_phased:
+                        self._emit(
+                            observer,
+                            "status",
+                            f"Chunking failed: {exc}",
+                            operation="chunking",
+                            phase="failed",
+                            extra={"error": str(exc), "chunker": chunker_name, **prov_extra},
+                            run_id=prov_run_id,
+                            errors_collector=run_errors,
+                        )
+                    raise
+                call_exc_type = type(exc).__name__
+            if call_exc_type is not None:
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' failed during chunking ({call_exc_type})",
+                    error_code="chunking_failed",
+                    chunker_name=chunker_name,
+                )
+            if not isinstance(raw_pieces, (list, tuple)) or not all(
+                type(p) is str for p in raw_pieces
+            ):
+                _fail_chunking(
+                    f"Chunker '{chunker_name}' returned non-string chunk output",
+                    error_code="chunking_invalid_output",
+                    chunker_name=chunker_name,
+                )
+            cursor = 0
+            for piece in raw_pieces:
+                if not piece.strip():
+                    continue
+                pos_idx = text_for_analysis.find(piece, cursor)
+                if pos_idx == -1:
+                    start_off = cursor
+                    end_off = min(len(text_for_analysis), cursor + len(piece))
+                else:
+                    start_off = pos_idx
+                    end_off = pos_idx + len(piece)
+                    cursor = end_off
+                chunk_records.append(
+                    make_chunk_record(
+                        text=piece,
+                        start_offset=start_off,
+                        end_offset=end_off,
+                        position=len(chunk_records),
+                        section="",
+                        input_id=note_metadata.input_id,
+                        input_hash=note_metadata.input_hash,
+                    )
+                )
+
+        if interactive_only and not chunk_records:
+            _fail_chunking(
+                "Chunking stopped because the main text is empty.",
+                error_code="chunking_empty_content",
+                chunker_name=chunker_name,
+            )
+
+        summary: ChunkingAuditSummary = build_chunking_audit_summary(
+            chunk_records,
+            max_chunk_chars_limit=self.max_chunk_chars,
+        )
+        self._emit(
+            observer,
+            "status",
+            f"Chunking completed: {summary.chunk_count} structural chunk(s) formed via {chunker_name}",
+            operation="chunking",
+            phase="completed",
+            extra={
+                "chunker": chunker_name,
+                "reader": reader_name,
+                "reader_id": resolved_reader_id,
+                "source_type": source_type,
+                **summary.to_dict(),
+                **prov_extra,
+            },
+            run_id=prov_run_id,
+            errors_collector=run_errors,
+        )
+        return ChunkingResult(chunks=tuple(chunk_records), summary=summary)
+
     def _process(
         self,
         reading: ReadingResult,
@@ -1523,70 +1803,32 @@ class IngestionPipeline:
         input_hash = note_metadata.input_hash
 
         # Sub-stage 7: Chunking (separate, later substage; owns chunk_count completion)
-        if is_phased:
-            self._emit(
-                obs,
-                "status",
-                f"Selecting chunker and splitting text for '{source}'",
-                operation="chunking",
-                phase="started",
-                extra={"source": source},
-                run_id=prov_run_id,
-                errors_collector=run_errors,
-            )
-        chunker_name = ""
-        try:
-            chunker = self.chunker_registry.get(kind)
-            chunker_name = type(chunker).__name__
-            accepts_parsed = False
-            try:
-                sig = inspect.signature(chunker.split)
-                params = sig.parameters
-                accepts_parsed = "parsed" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (ValueError, TypeError):
-                accepts_parsed = False
-
-            if accepts_parsed:
-                chunks = chunker.split(text_for_analysis, parsed=parsed)
-            else:
-                chunks = chunker.split(text_for_analysis)
-        except Exception as exc:
-            if is_phased:
-                extra_err = {"error": str(exc)}
-                if chunker_name:
-                    extra_err["chunker"] = chunker_name
-                self._emit(
-                    obs,
-                    "status",
-                    f"Chunking failed: {exc}",
-                    operation="chunking",
-                    phase="failed",
-                    extra=extra_err,
-                    run_id=prov_run_id,
-                    errors_collector=run_errors,
-                )
-            raise
+        chunking_result = self._execute_chunking(
+            reading,
+            text_for_analysis,
+            parsed,
+            note_metadata,
+            kind=kind,
+            reader=reader,
+            reader_id=reader_id,
+            interactive_only=interactive_only,
+            observer=obs,
+            is_phased=is_phased,
+            prov_run_id=prov_run_id,
+            run_errors=run_errors,
+        )
+        chunk_records = list(chunking_result.chunks)
+        chunks = [c.text for c in chunk_records]
         note_metadata = complete_metadata(
-            note_metadata, "chunking", {"chunk_count": len(chunks)}
+            note_metadata, "chunking", {"chunk_count": len(chunk_records)}
         )
         metadata["note_metadata"] = note_metadata.to_dict()
         metadata["metadata_summary"] = build_metadata_audit_summary(note_metadata).to_dict()
-        if len(chunks) > 0:
-            metadata["chunk_count"] = len(chunks)
-        self._emit(
-            obs,
-            "status",
-            f"Chunking completed: {len(chunks)} structural chunk(s) formed via {chunker_name}",
-            operation="chunking",
-            phase="completed",
-            extra={"chunk_count": len(chunks), "chunker": chunker_name},
-            run_id=prov_run_id,
-            errors_collector=run_errors,
-        )
+        metadata["chunking_summary"] = chunking_result.summary.to_dict()
+        if len(chunk_records) > 0:
+            metadata["chunk_count"] = len(chunk_records)
 
-        # Sub-stage 8: Knowledge Unit Extraction & Provenance Recording
+        # Sub-stage 8: Knowledge Unit Extraction & Provenance Recording (one splitting pass)
         if is_phased:
             self._emit(
                 obs,
@@ -1602,6 +1844,7 @@ class IngestionPipeline:
             accepts_extra = False
             accepts_parsed = True
             accepts_parser = True
+            accepts_chunks = False
             try:
                 sig = inspect.signature(extractor.extract)
                 params = sig.parameters
@@ -1613,10 +1856,12 @@ class IngestionPipeline:
                 )
                 accepts_parsed = "parsed" in params or has_var_kw
                 accepts_parser = "parser" in params or has_var_kw
+                accepts_chunks = "chunks" in params or has_var_kw
             except (ValueError, TypeError):
                 accepts_extra = False
                 accepts_parsed = True
                 accepts_parser = True
+                accepts_chunks = False
 
             extract_kwargs: dict[str, Any] = {
                 "source": source,
@@ -1631,6 +1876,16 @@ class IngestionPipeline:
             if accepts_extra:
                 extract_kwargs["metadata"] = metadata
                 extract_kwargs["input_provenance"] = input_provenance
+            if accepts_chunks:
+                from src.living_authenticity.knowledge.ingestion.chunking.markdown_chunker import (
+                    MarkdownChunker,
+                )
+                from src.living_authenticity.knowledge.ingestion.chunking.paragraph_chunker import (
+                    ParagraphChunker,
+                )
+                active_chunker = self.chunker_registry.get(kind)
+                if isinstance(active_chunker, (MarkdownChunker, ParagraphChunker)):
+                    extract_kwargs["chunks"] = chunk_records
 
             knowledge_units = extractor.extract(**extract_kwargs)
 
@@ -1687,4 +1942,5 @@ class IngestionPipeline:
             metadata=metadata,
             classifications=classifications,
             note_metadata=note_metadata,
+            chunk_records=chunk_records,
         )

@@ -2117,18 +2117,40 @@ class TestParsingSubstage:
         assert question_marker not in res.knowledge_units[0].original_text
         assert question_marker not in res.knowledge_units[0].meaning
 
-        # Questions-only input creates ZERO KnowledgeUnits (never falls back to blocks)
+        # Questions-only input:
+        # - interactive_only=True fails closed with chunking_empty_content ("main text is empty")
+        # - interactive_only=False preserves empty-content compatibility with zero units
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            ChunkingError,
+        )
+
         only_q_text = f"Open questions:\n{question_marker}?\n"
+        with pytest.raises(ChunkingError) as q_exc:
+            pipe.ingest_text(
+                only_q_text,
+                source="chat_input:inp-open-q-2",
+                kind="chat_input",
+                input_provenance=prov,
+                phased=True,
+                interactive_only=True,
+            )
+        assert q_exc.value.error_code == "chunking_empty_content"
+        assert "main text is empty" in str(q_exc.value).lower()
+        assert q_exc.value.__cause__ is None
+        assert q_exc.value.__context__ is None
+
         res_only_q = pipe.ingest_text(
             only_q_text,
             source="chat_input:inp-open-q-2",
             kind="chat_input",
             input_provenance=prov,
             phased=True,
-            interactive_only=True,
+            interactive_only=False,
         )
         assert res_only_q.knowledge_units == []
+        assert res_only_q.chunk_records == []
         assert res_only_q.note_metadata is not None
+        assert res_only_q.note_metadata.chunk_count == 0
         assert res_only_q.note_metadata.open_questions == (f"{question_marker}?",)
 
     @pytest.mark.parametrize(
@@ -2175,5 +2197,51 @@ class TestParsingSubstage:
         for u in res.knowledge_units:
             assert forbidden_marker not in u.meaning
             assert forbidden_marker not in u.original_text
+
+    def test_chunking_custom_failure_isolated_and_summary_privacy(self):
+        import traceback
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            ChunkingError,
+        )
+        from src.living_authenticity.knowledge.input.processor import InputProvenance
+
+        marker = "chunk-secret-exception-marker"
+        prov = InputProvenance(
+            input_id="inp-chunk-err-1",
+            input_hash="e" * 64,
+            source_type="chat_input",
+            resolved_type="text",
+            byte_length=50,
+            char_length=50,
+            timestamp="2026-12-31T00:00:00Z",
+            operating_mode="examples",
+            run_id="run-chunk-err-1",
+            input_type="text",
+        )
+
+        class ThrowingChunker:
+            def split(self, text: str) -> list[str]:
+                raise RuntimeError(f"leaked {marker}")
+
+        events = []
+        pipe = _pipeline(stage_observer=events.append)
+        pipe.chunker_registry.register("chat_input", ThrowingChunker())
+        with pytest.raises(ChunkingError) as exc_info:
+            pipe.ingest_text(
+                f"Observation:\n{marker} body text.",
+                kind="chat_input",
+                input_provenance=prov,
+                phased=True,
+                interactive_only=True,
+            )
+        err = exc_info.value
+        assert err.error_code == "chunking_failed"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert marker not in str(err)
+        assert marker not in "".join(traceback.format_exception(type(err), err, err.__traceback__))
+        assert not any(e.get("operation") == "extraction" for e in events)
+        for ev in events:
+            assert marker not in str(ev)
 
 

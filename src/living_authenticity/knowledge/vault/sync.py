@@ -787,6 +787,55 @@ class VaultSyncSession:
                             "indexed_vectors": self._indexed_vectors,
                             "last_synced_at": self._last_synced_at,
                         }
+                    from Config.settings import get_max_chunk_chars
+                    from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+                        check_store_chunking_compatibility,
+                    )
+                    active_max_chunk = (
+                        int(getattr(self._pipeline.ingestion, "max_chunk_chars", 0) or 0)
+                        if (self._pipeline is not None and hasattr(self._pipeline, "ingestion"))
+                        else 0
+                    ) or get_max_chunk_chars()
+                    chunk_compat = check_store_chunking_compatibility(
+                        meta_existing, active_max_chunk, v_count_existing
+                    )
+                    if not chunk_compat["compatible"]:
+                        self._reindex_required = True
+                        self._embedding_status = emb_compat["status"]
+                        self._embedding_error_code = chunk_compat["error_code"]
+                        self._error_message = chunk_compat["reason"]
+                        self._status = SYNC_STATE_REINDEX_REQUIRED
+                        self._indexed_vectors = v_count_existing
+                        self._indexed_notes = len((meta_existing.get("manifest") or {}).get("entries", {})) if isinstance(meta_existing.get("manifest"), dict) else 0
+                        self._last_synced_at = str(meta_existing.get("last_synced_at", "") or "")
+                        self._emit(
+                            kind="warning",
+                            stage="synchronization",
+                            message=chunk_compat["reason"],
+                            metadata={
+                                "vault_id": self._vault_id,
+                                "status": self._status,
+                                "error_code": chunk_compat["error_code"],
+                                "reindex_required": True,
+                                "stored_chunking": chunk_compat["stored"],
+                                "active_chunking": chunk_compat["active"],
+                            },
+                        )
+                        return {
+                            "authorized": True,
+                            "vault_id": self._vault_id,
+                            "status": SYNC_STATE_REINDEX_REQUIRED,
+                            "fresh": False,
+                            "reindex_required": True,
+                            "embedding_status": emb_compat["status"],
+                            "error_code": chunk_compat["error_code"],
+                            "error": chunk_compat["reason"],
+                            "stored_chunking": chunk_compat["stored"],
+                            "active_chunking": chunk_compat["active"],
+                            "indexed_notes": self._indexed_notes,
+                            "indexed_vectors": self._indexed_vectors,
+                            "last_synced_at": self._last_synced_at,
+                        }
                     self._reindex_required = False
                     self._embedding_status = emb_compat["status"]
                     self._embedding_error_code = ""
@@ -2079,6 +2128,36 @@ class VaultSyncSession:
                 "stored_embedding": emb_compat_rec["stored"],
                 "active_embedding": emb_compat_rec["active"],
             }
+        from Config.settings import get_max_chunk_chars
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            check_store_chunking_compatibility,
+        )
+        active_max_chunk = (
+            int(getattr(self._pipeline.ingestion, "max_chunk_chars", 0) or 0)
+            if (self._pipeline is not None and hasattr(self._pipeline, "ingestion"))
+            else 0
+        ) or get_max_chunk_chars()
+        chunk_compat_rec = check_store_chunking_compatibility(
+            prev_meta, active_max_chunk, v_count_rec
+        )
+        if not chunk_compat_rec["compatible"]:
+            self._reindex_required = True
+            self._embedding_status = emb_compat_rec["status"]
+            self._embedding_error_code = chunk_compat_rec["error_code"]
+            self._error_message = chunk_compat_rec["reason"]
+            self._status = SYNC_STATE_REINDEX_REQUIRED
+            return {
+                "authorized": self._authorized,
+                "vault_id": self._vault_id,
+                "status": SYNC_STATE_REINDEX_REQUIRED,
+                "fresh": False,
+                "reindex_required": True,
+                "embedding_status": emb_compat_rec["status"],
+                "error_code": chunk_compat_rec["error_code"],
+                "error": chunk_compat_rec["reason"],
+                "stored_chunking": chunk_compat_rec["stored"],
+                "active_chunking": chunk_compat_rec["active"],
+            }
         self._reindex_required = False
         self._embedding_status = emb_compat_rec["status"]
         self._embedding_error_code = ""
@@ -2168,8 +2247,18 @@ class VaultSyncSession:
         core_digest = compute_core_vector_digest(core_rows) if core_rows else ""
         core_record_ids = sorted(str(r.get("id", "")) for r in core_rows)
 
+        from Config.settings import get_max_chunk_chars
         from src.living_authenticity.embedding.identity import extract_embedder_identity
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            extract_chunking_identity,
+        )
         emb_id_commit = extract_embedder_identity(self._embedder) if self._embedder is not None else {}
+        active_max_chunk_commit = (
+            int(getattr(self._pipeline.ingestion, "max_chunk_chars", 0) or 0)
+            if (self._pipeline is not None and hasattr(self._pipeline, "ingestion"))
+            else 0
+        ) or get_max_chunk_chars()
+        chunk_id_commit = extract_chunking_identity(active_max_chunk_commit)
         new_meta = {
             "vault_id": self._vault_id,
             "last_synced_at": self._last_synced_at,
@@ -2179,6 +2268,8 @@ class VaultSyncSession:
             "embedding_model": emb_id_commit.get("embedding_model", ""),
             "embedding_model_fingerprint": emb_id_commit.get("embedding_model_fingerprint", ""),
             "embedding_dimension": emb_id_commit.get("embedding_dimension", getattr(self._embedder, "dimension", 1024)),
+            "chunking_version": chunk_id_commit["chunking_version"],
+            "chunking_max_chars": chunk_id_commit["chunking_max_chars"],
             "status": SYNC_STATE_FRESH,
             "manifest": commit_snapshot,
             "core_hash": active_core_hash,

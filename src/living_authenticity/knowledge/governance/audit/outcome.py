@@ -88,6 +88,7 @@ class AuditRecord:
     input_hash_source: str = ""
     selected_reader: str = ""
     metadata_summary: dict = field(default_factory=dict)
+    chunking_summary: dict = field(default_factory=dict)
     narrative: str = ""
     narrative_language: str = "en"
     resumed_from_run_id: str = ""
@@ -110,6 +111,12 @@ class AuditRecord:
                            tuple(self.retrieval_candidates))
         object.__setattr__(self, "errors", tuple(self.errors))
         object.__setattr__(self, "warnings", tuple(self.warnings))
+        from src.living_authenticity.knowledge.ingestion.chunking.base_chunker import (
+            sanitize_chunking_summary,
+        )
+        object.__setattr__(
+            self, "chunking_summary", sanitize_chunking_summary(self.chunking_summary)
+        )
         from src.living_authenticity.knowledge.ingestion.metadata.extractor import (
             sanitize_metadata_summary,
         )
@@ -290,6 +297,8 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
 
     raw_meta_summary = info.get("metadata_summary")
     safe_meta_summary: dict = raw_meta_summary if isinstance(raw_meta_summary, dict) else {}
+    raw_chunk_summary = info.get("chunking_summary")
+    safe_chunk_summary: dict = raw_chunk_summary if isinstance(raw_chunk_summary, dict) else {}
 
     return AuditRecord(
         record_id=_text("record_id"),
@@ -299,6 +308,7 @@ def build_audit_record(request, outcome, revalidation=None, execution=None,
         input_hash_source=_text("input_hash_source"),
         selected_reader=_text("selected_reader"),
         metadata_summary=safe_meta_summary,
+        chunking_summary=safe_chunk_summary,
         proposal_hash=request.proposal_hash,
         query_unit_id=request.query_unit_id,
         query_source=request.query_source,

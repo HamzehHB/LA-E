@@ -11324,4 +11324,132 @@ describe("Part B — model folder validation errors, Ollama runtime Current Audi
       },
     );
   });
+
+  describe("Stage 2 chunking SSE-to-UI and ephemeral chunk preview", () => {
+    it("renders ChunkingLine with count/sizes and suppresses raw event.message on empty-content failure", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-chunk-fail",
+        version: "0.1.0",
+      };
+      const runId = "run-chunk-sse-fail";
+      const rawMarker = "chunk-ui-raw-marker-never-render";
+      const encoder = new TextEncoder();
+      const frames = [
+        `id: 1\nevent: message\ndata: ${JSON.stringify({ seq: 1, run_seq: 1, kind: "run_started", run_id: runId, stage: "input", message: "started", timestamp: "2026-12-31T12:00:01Z" })}\n\n`,
+        `id: 2\nevent: message\ndata: ${JSON.stringify({ seq: 2, run_seq: 2, kind: "stage_completed", run_id: runId, stage: "input", message: "ok", timestamp: "2026-12-31T12:00:02Z" })}\n\n`,
+        `id: 3\nevent: message\ndata: ${JSON.stringify({ seq: 3, run_seq: 3, kind: "stage_started", run_id: runId, stage: "ingestion", message: "ing", timestamp: "2026-12-31T12:00:03Z" })}\n\n`,
+        `id: 4\nevent: message\ndata: ${JSON.stringify({ seq: 4, run_seq: 4, kind: "status", run_id: runId, stage: "ingestion", operation: "chunking", phase: "started", message: "started", timestamp: "2026-12-31T12:00:04Z" })}\n\n`,
+        `id: 5\nevent: message\ndata: ${JSON.stringify({ seq: 5, run_seq: 5, kind: "status", run_id: runId, stage: "ingestion", operation: "chunking", phase: "failed", error_code: "chunking_empty_content", message: rawMarker, timestamp: "2026-12-31T12:00:05Z" })}\n\n`,
+      ].map((f) => encoder.encode(f));
+      let closed = false;
+      const sseBody = {
+        getReader: () => ({
+          read: async () => (closed || frames.length === 0 ? { done: true as const, value: undefined } : { done: false as const, value: frames.shift()! }),
+          cancel: async () => { closed = true; },
+        }),
+      } as unknown as ReadableStream<Uint8Array>;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) return { ok: true, body: sseBody } as Response;
+          if (url === "/api/health") return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-chunk-fail" }) } as Response;
+          if (url === "/api/state") return { ok: true, json: async () => ({ instance_id: "inst-chunk-fail", modes: { app_language: "en", audit_language: "en", staging_language: "en" }, folders: {}, llm: {}, active_run_id: "", paused_run: null }) } as Response;
+          if (url === "/api/journals") return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <Workflow />
+          </StoreProvider>,
+        );
+        await vi.waitFor(() => {
+          expect(screen.getAllByTestId("chunking-line")).toHaveLength(2);
+        });
+        const lines = screen.getAllByTestId("chunking-line");
+        expect(lines[1]).toHaveAttribute("data-phase", "failed");
+        expect(lines[1].textContent).toContain("main text is empty");
+        expect(lines[1].textContent).not.toContain(rawMarker);
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+
+    it("renders ephemeral read-only chunk preview with per-chunk bidi dir and app_language labels", async () => {
+      (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__ = {
+        token: "test-token",
+        instanceId: "inst-chunk-prev",
+        version: "0.1.0",
+      };
+      const runId = "run-chunk-prev";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).startsWith("/api/events")) {
+            return {
+              ok: true,
+              body: {
+                getReader: () => ({
+                  read: async () => ({ done: true as const, value: undefined }),
+                  cancel: async () => {},
+                }),
+              } as unknown as ReadableStream<Uint8Array>,
+            } as Response;
+          }
+          if (url === "/api/health") return { ok: true, json: async () => ({ app: "living-authenticity", version: "0.1.0", instance_id: "inst-chunk-prev" }) } as Response;
+          if (url === "/api/state") {
+            return {
+              ok: true,
+              json: async () => ({
+                instance_id: "inst-chunk-prev",
+                modes: { source_mode: "examples", retrieval_mode: "lexical", app_language: "en", staging_language: "fa", audit_language: "en" },
+                folders: {},
+                llm: {},
+                active_run_id: runId,
+                paused_run: null,
+                chunk_preview: {
+                  run_id: runId,
+                  chunk_count: 2,
+                  items: [
+                    { chunk_id: "chk-1", position: 0, section: "Observation", char_count: 14, dir: "ltr", text: "English chunk." },
+                    { chunk_id: "chk-2", position: 1, section: "مشاهده", char_count: 12, dir: "rtl", text: "قطعه فارسی." },
+                  ],
+                },
+              }),
+            } as Response;
+          }
+          if (url === "/api/journals") return { ok: true, json: async () => ({ audits: [], staging: [] }) } as Response;
+          return { ok: true, json: async () => ({}) } as Response;
+        }),
+      );
+
+      try {
+        render(
+          <StoreProvider>
+            <CurrentAudit />
+            <ProcessingResult />
+          </StoreProvider>,
+        );
+        await vi.waitFor(() => {
+          expect(screen.getByTestId("chunk-preview")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("chunk-preview-title").textContent).toContain("Chunk Preview (2)");
+        const texts = screen.getAllByTestId("chunk-preview-item-text");
+        expect(texts[0]).toHaveAttribute("dir", "ltr");
+        expect(texts[0].textContent).toBe("English chunk.");
+        expect(texts[1]).toHaveAttribute("dir", "rtl");
+        expect(texts[1].textContent).toBe("قطعه فارسی.");
+        expect(screen.queryByRole("region", { name: /Current Audit/i })).not.toBeInTheDocument();
+      } finally {
+        vi.unstubAllGlobals();
+        delete (window as unknown as Record<string, unknown>).__LAE_BOOTSTRAP__;
+      }
+    });
+  });
 });

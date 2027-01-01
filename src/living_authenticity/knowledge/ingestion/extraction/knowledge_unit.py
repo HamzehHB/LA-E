@@ -31,6 +31,7 @@ class KnowledgeUnit:
     core_hash: str = ""
     core_source_path: str = ""
     note_metadata: Any = None
+    chunk_id: str = ""
 
     def __init__(
         self,
@@ -51,6 +52,7 @@ class KnowledgeUnit:
         core_hash: str = "",
         core_source_path: str = "",
         note_metadata: Any = None,
+        chunk_id: str = "",
     ) -> None:
         self.id = id
         self.source = source
@@ -69,3 +71,4 @@ class KnowledgeUnit:
         self.core_hash = core_hash
         self.core_source_path = core_source_path
         self.note_metadata = note_metadata
+        self.chunk_id = chunk_id

@@ -13,6 +13,7 @@ import {
   type FolderPurpose,
   type InputSourceType,
   type InputType,
+  type ChunkPreview,
   type JournalItem,
   type MetadataPreview,
   type PendingSyncApprovalInfo,
@@ -221,6 +222,7 @@ interface Store {
   liveConsentRequest: { consent_id: string; message: string } | null;
   pendingSyncApproval: PendingSyncApprovalInfo | null;
   liveMetadataPreview: MetadataPreview | null;
+  liveChunkPreview: ChunkPreview | null;
 }
 
 export const StoreContext = createContext<Store | null>(null);
@@ -825,6 +827,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   >(null);
   const [pendingSyncApproval, setPendingSyncApproval] = useState<PendingSyncApprovalInfo | null>(null);
   const [liveMetadataPreview, setLiveMetadataPreview] = useState<MetadataPreview | null>(null);
+  const [liveChunkPreview, setLiveChunkPreview] = useState<ChunkPreview | null>(null);
   const lastInstanceIdRef = useRef<string>("");
   const currentRunIdRef = useRef<string>(live.available ? "" : "run-fixture-001");
   const isStoppedRef = useRef<boolean>(false);
@@ -922,6 +925,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setLiveApproval(null);
       setPendingSyncApproval(null);
       setLiveMetadataPreview(null);
+      setLiveChunkPreview(null);
     } else if (
       event.kind === "stopped" ||
       event.kind === "run_rejected" ||
@@ -1285,6 +1289,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         void live
           .state()
           .then((st) => {
+            const cp = st?.chunk_preview ?? null;
+            if (cp && Array.isArray(cp.items) && cp.items.length > 0) {
+              if (!expectedRid || !cp.run_id || cp.run_id === expectedRid) {
+                setLiveChunkPreview({
+                  run_id: String(cp.run_id || ""),
+                  chunk_count: typeof cp.chunk_count === "number" ? cp.chunk_count : cp.items.length,
+                  items: cp.items.map((item) => ({
+                    chunk_id: String(item.chunk_id || ""),
+                    position: Number(item.position || 0),
+                    section: String(item.section || ""),
+                    char_count: Number(item.char_count || 0),
+                    dir: item.dir === "rtl" ? "rtl" : "ltr",
+                    text: String(item.text || ""),
+                  })),
+                });
+              }
+            }
             const p = st?.metadata_preview ?? null;
             if (!p || typeof p.rendered_block !== "string") return;
             if (expectedRid && p.run_id && p.run_id !== expectedRid) return;
@@ -1569,6 +1590,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setLiveApproval(null);
     setPendingSyncApproval(null);
     setLiveMetadataPreview(null);
+    setLiveChunkPreview(null);
     setState((s) => ({
       ...s,
       runEvents: [],
@@ -1708,6 +1730,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               void live
                 .state()
                 .then((st) => {
+                  const cp = st?.chunk_preview ?? null;
+                  if (cp && Array.isArray(cp.items) && cp.items.length > 0) {
+                    setLiveChunkPreview({
+                      run_id: String(cp.run_id || ""),
+                      chunk_count: typeof cp.chunk_count === "number" ? cp.chunk_count : cp.items.length,
+                      items: cp.items.map((item) => ({
+                        chunk_id: String(item.chunk_id || ""),
+                        position: Number(item.position || 0),
+                        section: String(item.section || ""),
+                        char_count: Number(item.char_count || 0),
+                        dir: item.dir === "rtl" ? "rtl" : "ltr",
+                        text: String(item.text || ""),
+                      })),
+                    });
+                  }
                   const p = st?.metadata_preview ?? null;
                   if (p && typeof p.rendered_block === "string") {
                     setLiveMetadataPreview({
@@ -2029,6 +2066,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLiveError(null);
         setPendingSyncApproval(null);
         setLiveMetadataPreview(null);
+        setLiveChunkPreview(null);
         setState((s) => ({
           ...s,
           runEvents: [],
@@ -2316,6 +2354,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         try {
           await live.stopPausedRun(state.run.run_id);
           setLiveMetadataPreview(null);
+          setLiveChunkPreview(null);
           setState((s) => ({
             ...s,
             inputErrorCode: null,
@@ -2497,6 +2536,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       pendingSyncApproval,
       liveMetadataPreview,
+      liveChunkPreview,
       liveCancel: async () => {
         if (!live.available) {
           setLiveError("connection_unavailable");
@@ -2703,8 +2743,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (lastInstanceIdRef.current && lastInstanceIdRef.current !== st.instance_id) {
               setPendingSyncApproval(null);
               setLiveMetadataPreview(null);
+              setLiveChunkPreview(null);
             }
             lastInstanceIdRef.current = st.instance_id;
+          }
+          if (st?.chunk_preview && Array.isArray(st.chunk_preview.items) && st.chunk_preview.items.length > 0) {
+            setLiveChunkPreview({
+              run_id: String(st.chunk_preview.run_id || ""),
+              chunk_count: typeof st.chunk_preview.chunk_count === "number" ? st.chunk_preview.chunk_count : st.chunk_preview.items.length,
+              items: st.chunk_preview.items.map((item) => ({
+                chunk_id: String(item.chunk_id || ""),
+                position: Number(item.position || 0),
+                section: String(item.section || ""),
+                char_count: Number(item.char_count || 0),
+                dir: item.dir === "rtl" ? "rtl" : "ltr",
+                text: String(item.text || ""),
+              })),
+            });
+          } else {
+            setLiveChunkPreview(null);
           }
           if (st?.metadata_preview && typeof st.metadata_preview.rendered_block === "string") {
             setLiveMetadataPreview({
@@ -2800,6 +2857,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       liveConsentRequest,
       pendingSyncApproval,
       liveMetadataPreview,
+      liveChunkPreview,
       actionInFlight,
     ],
   );
@@ -2824,8 +2882,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (lastInstanceIdRef.current && lastInstanceIdRef.current !== st.instance_id) {
               setPendingSyncApproval(null);
               setLiveMetadataPreview(null);
+              setLiveChunkPreview(null);
             }
             lastInstanceIdRef.current = st.instance_id;
+          }
+          if (st?.chunk_preview && Array.isArray(st.chunk_preview.items) && st.chunk_preview.items.length > 0) {
+            setLiveChunkPreview({
+              run_id: String(st.chunk_preview.run_id || ""),
+              chunk_count: typeof st.chunk_preview.chunk_count === "number" ? st.chunk_preview.chunk_count : st.chunk_preview.items.length,
+              items: st.chunk_preview.items.map((item) => ({
+                chunk_id: String(item.chunk_id || ""),
+                position: Number(item.position || 0),
+                section: String(item.section || ""),
+                char_count: Number(item.char_count || 0),
+                dir: item.dir === "rtl" ? "rtl" : "ltr",
+                text: String(item.text || ""),
+              })),
+            });
+          } else {
+            setLiveChunkPreview(null);
           }
           if (st?.metadata_preview && typeof st.metadata_preview.rendered_block === "string") {
             setLiveMetadataPreview({
